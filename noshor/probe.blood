@@ -127,7 +127,17 @@ pub fn parse_probe_args(args: [str]) -> Option<ProbeOptions> {
     }
 
     let (host, port) = match (explicit_port) {
-        .Some(p) => (move raw_host, p)
+        .Some(p) => {
+            if (raw_host.len() >= 2 && raw_host.byte(0) == 0x5b && raw_host.byte(raw_host.len() - 1) == 0x5d) {
+                let inner = raw_host[1..(raw_host.len() - 1)]
+                if (inner.len() == 0) {
+                    return .None
+                }
+                (inner, p)
+            } else {
+                (move raw_host, p)
+            }
+        }
         .None => {
             match (split_host_port(raw_host, 22)) {
                 .Some(hp) => hp
