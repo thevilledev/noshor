@@ -1,0 +1,391 @@
+namespace core.seal
+
+/// AES-256-GCM key length in bytes (RFC 5647 §6.2; `aes256-gcm@openssh.com`).
+pub const KEY_LEN: u64 = 32
+
+/// AES-GCM nonce/IV length in bytes (RFC 5647 §7.1: 4-byte fixed || 8-byte counter).
+pub const IV_LEN: u64 = 12
+
+/// Full AES-GCM authentication tag length in bytes (RFC 5647 §6.3; truncated tags forbidden).
+pub const TAG_LEN: u64 = 16
+
+/// AES block alignment required for `packet_length` (RFC 5647 §7.2).
+pub const BLOCK_LEN: u64 = 16
+
+/// Default maximum packet invocations per key direction (`2^31 + 2^16`, strictly < `2^32`
+/// per NIST SP 800-38D §8.3 and aligned with the noshor rekey hard packet ceiling).
+pub const DEFAULT_MAX_INVOCATIONS: u64 = 2_147_549_184
+
+/// Absolute upper bound on AES-GCM invocations under one key (`2^32 - 1`, NIST SP 800-38D §8.3).
+pub const ABSOLUTE_MAX_INVOCATIONS: u64 = 4_294_967_295
+
+/// Errors returned by `aes256-gcm@openssh.com` sealing and opening (RFC 5647 §6–7).
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidKeyLength
+    InvalidIvLength
+    InvalidLimit
+    InvalidPacketLength
+    InvalidSealedLength
+    NonceLimitReached
+    KeyPoisoned
+    AuthFailed
+}
+
+/// Wraps `x + 1` mod 2^64 for the 64-bit GCM invocation counter (RFC 5647 §7.1).
+@overflow(wrap)
+priv fn inc_u64_wrap(x: u64) -> u64 {
+    x + 1
+}
+
+/// Reads a big-endian `u64` from `src[offset..offset+8]`.
+priv fn read_be_u64(src: [u8], offset: u64) -> u64 requires offset + 8 <= src.len {
+    let b0 = src[offset].to_u64()
+    let b1 = src[offset + 1].to_u64()
+    let b2 = src[offset + 2].to_u64()
+    let b3 = src[offset + 3].to_u64()
+    let b4 = src[offset + 4].to_u64()
+    let b5 = src[offset + 5].to_u64()
+    let b6 = src[offset + 6].to_u64()
+    let b7 = src[offset + 7].to_u64()
+    (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+}
+
+/// Builds the 12-byte GCM nonce `fixed[0..4] || be_u64(counter)` (RFC 5647 §7.1).
+priv fn build_nonce(fixed: [u8; 4], counter: u64) -> [u8; 12] {
+    [
+        fixed[0],
+        fixed[1],
+        fixed[2],
+        fixed[3],
+        ((counter >> 56) & 0xff).to_u8(),
+        ((counter >> 48) & 0xff).to_u8(),
+        ((counter >> 40) & 0xff).to_u8(),
+        ((counter >> 32) & 0xff).to_u8(),
+        ((counter >> 24) & 0xff).to_u8(),
+        ((counter >> 16) & 0xff).to_u8(),
+        ((counter >> 8) & 0xff).to_u8(),
+        (counter & 0xff).to_u8(),
+    ]
+}
+
+/// Encodes a `u32` as 4 big-endian bytes for the `packet_length` AAD (RFC 5647 §7.2).
+priv fn encode_be_u32(v: u32) -> [u8; 4] {
+    [
+        ((v >> 24) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        (v & 0xff).to_u8(),
+    ]
+}
+
+/// Decodes a 4-byte big-endian `u32`.
+priv fn decode_be_u32(b: [u8; 4]) -> u32 {
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+/// Linear outbound `aes256-gcm@openssh.com` cipher state (RFC 5647 §7.1–7.3).
+/// Must be explicitly wiped via `SealState.wipe`.
+pub linear struct SealState {
+    key: std.crypto.AesGcmKey
+    fixed_iv: [u8; 4]
+    counter: u64
+    invocations: u64
+    max_invocations: u64
+    poisoned: bool
+}
+
+impl std.Show for SealState {
+    pub fn show(s: SealState, mut out: str) {
+        out.push("<SealState:REDACTED>")
+    }
+}
+
+/// Creates a new outbound `aes256-gcm@openssh.com` state with `DEFAULT_MAX_INVOCATIONS`.
+pub fn SealState.new(key: [u8], iv: [u8]) -> SealState fails { Error } {
+    SealState.new_with_limit(key, iv, DEFAULT_MAX_INVOCATIONS)?
+}
+
+/// Creates a new outbound `aes256-gcm@openssh.com` state with an explicit invocation cap
+/// (`1 <= max_invocations <= ABSOLUTE_MAX_INVOCATIONS`).
+pub fn SealState.new_with_limit(
+    key: [u8],
+    iv: [u8],
+    max_invocations: u64,
+) -> SealState fails { Error } {
+    if (key.len() != KEY_LEN) {
+        fail .InvalidKeyLength
+    }
+    if (iv.len() != IV_LEN) {
+        fail .InvalidIvLength
+    }
+    if (max_invocations == 0 || max_invocations > ABSOLUTE_MAX_INVOCATIONS) {
+        fail .InvalidLimit
+    }
+    let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+        _ => fail .InvalidKeyLength
+    }
+    let fixed: [u8; 4] = [iv[0], iv[1], iv[2], iv[3]]
+    let counter = read_be_u64(iv, 4)
+    SealState {
+        key: move gcm_key
+        fixed_iv: fixed
+        counter: counter
+        invocations: 0
+        max_invocations: max_invocations
+        poisoned: false
+    }
+}
+
+/// Returns the number of packets sealed under this key so far.
+pub fn SealState.invocations(s: SealState) -> u64 {
+    s.invocations
+}
+
+/// Returns the configured invocation ceiling for this key.
+pub fn SealState.max_invocations(s: SealState) -> u64 {
+    s.max_invocations
+}
+
+/// Returns the current 64-bit invocation counter value.
+pub fn SealState.counter(s: SealState) -> u64 {
+    s.counter
+}
+
+/// Returns true iff this state has been poisoned by an error or limit exhaustion.
+pub fn SealState.is_poisoned(s: SealState) -> bool {
+    s.poisoned
+}
+
+/// Wipes the key schedule and IV state, consuming the linear `SealState`.
+pub fn SealState.wipe(move s: SealState) {
+    let SealState { key, fixed_iv, counter: _, invocations: _, max_invocations: _, poisoned: _ } = move s
+    key.wipe()
+    std.mem.volatile_zero(mut fixed_iv)
+}
+
+/// Seals one SSH binary packet body (`padding_length || payload || random_padding`) per
+/// RFC 5647 §7.2–7.3, appending `uint32 packet_length || ciphertext || tag(16)` to `out`.
+/// `packet_length` is authenticated as AAD and sent in plaintext.
+pub fn SealState.seal_packet(
+    mut s: SealState,
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if (s.poisoned) {
+        fail .KeyPoisoned
+    }
+    if (s.invocations >= s.max_invocations) {
+        s.poisoned = true
+        fail .NonceLimitReached
+    }
+    let plen = plain.len()
+    if (plen < BLOCK_LEN || (plen % BLOCK_LEN) != 0 || plen > 0xffff_ffff) {
+        fail .InvalidPacketLength
+    }
+    if (s.key.rounds() != 14) {
+        s.poisoned = true
+        fail .KeyPoisoned
+    }
+    let aad = encode_be_u32(plen.to_u32())
+    let nonce = build_nonce(s.fixed_iv, s.counter)
+    defer { std.mem.volatile_zero(mut nonce) }
+
+    let start_len = out.len()
+    out.push_bytes(aad)
+    s.key.seal(nonce, aad, plain, mut out) catch {
+        _ => {
+            out.truncate_zeroize(start_len)
+            s.poisoned = true
+            fail .InvalidPacketLength
+        }
+    }
+    s.counter = inc_u64_wrap(s.counter)
+    s.invocations += 1
+}
+
+/// Linear inbound `aes256-gcm@openssh.com` cipher state (RFC 5647 §7.1–7.3).
+/// Must be explicitly wiped via `OpenState.wipe`.
+pub linear struct OpenState {
+    key: std.crypto.AesGcmKey
+    fixed_iv: [u8; 4]
+    counter: u64
+    invocations: u64
+    max_invocations: u64
+    poisoned: bool
+}
+
+impl std.Show for OpenState {
+    pub fn show(s: OpenState, mut out: str) {
+        out.push("<OpenState:REDACTED>")
+    }
+}
+
+/// Creates a new inbound `aes256-gcm@openssh.com` state with `DEFAULT_MAX_INVOCATIONS`.
+pub fn OpenState.new(key: [u8], iv: [u8]) -> OpenState fails { Error } {
+    OpenState.new_with_limit(key, iv, DEFAULT_MAX_INVOCATIONS)?
+}
+
+/// Creates a new inbound `aes256-gcm@openssh.com` state with an explicit invocation cap
+/// (`1 <= max_invocations <= ABSOLUTE_MAX_INVOCATIONS`).
+pub fn OpenState.new_with_limit(
+    key: [u8],
+    iv: [u8],
+    max_invocations: u64,
+) -> OpenState fails { Error } {
+    if (key.len() != KEY_LEN) {
+        fail .InvalidKeyLength
+    }
+    if (iv.len() != IV_LEN) {
+        fail .InvalidIvLength
+    }
+    if (max_invocations == 0 || max_invocations > ABSOLUTE_MAX_INVOCATIONS) {
+        fail .InvalidLimit
+    }
+    let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+        _ => fail .InvalidKeyLength
+    }
+    let fixed: [u8; 4] = [iv[0], iv[1], iv[2], iv[3]]
+    let counter = read_be_u64(iv, 4)
+    OpenState {
+        key: move gcm_key
+        fixed_iv: fixed
+        counter: counter
+        invocations: 0
+        max_invocations: max_invocations
+        poisoned: false
+    }
+}
+
+/// Returns the number of packets opened under this key so far.
+pub fn OpenState.invocations(s: OpenState) -> u64 {
+    s.invocations
+}
+
+/// Returns the configured invocation ceiling for this key.
+pub fn OpenState.max_invocations(s: OpenState) -> u64 {
+    s.max_invocations
+}
+
+/// Returns the current 64-bit invocation counter value.
+pub fn OpenState.counter(s: OpenState) -> u64 {
+    s.counter
+}
+
+/// Returns true iff this state has been poisoned by an authentication failure or limit exhaustion.
+pub fn OpenState.is_poisoned(s: OpenState) -> bool {
+    s.poisoned
+}
+
+/// Wipes the key schedule and IV state, consuming the linear `OpenState`.
+pub fn OpenState.wipe(move s: OpenState) {
+    let OpenState { key, fixed_iv, counter: _, invocations: _, max_invocations: _, poisoned: _ } = move s
+    key.wipe()
+    std.mem.volatile_zero(mut fixed_iv)
+}
+
+/// Authenticates and decrypts one SSH binary packet per RFC 5647 §7.2–7.3.
+/// `aad_len_bytes` is the 4-byte plaintext `packet_length` from the wire; `sealed` is
+/// `ciphertext(packet_length) || tag(16)`. On tag failure, wipes all temporary buffers,
+/// poisons the key state, and appends zero bytes to `out`.
+pub fn OpenState.open_packet(
+    mut s: OpenState,
+    aad_len_bytes: [u8; 4],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if (s.poisoned) {
+        fail .KeyPoisoned
+    }
+    if (s.invocations >= s.max_invocations) {
+        s.poisoned = true
+        fail .NonceLimitReached
+    }
+    let packet_length = decode_be_u32(aad_len_bytes).to_u64()
+    if (packet_length < BLOCK_LEN || (packet_length % BLOCK_LEN) != 0) {
+        s.poisoned = true
+        fail .InvalidPacketLength
+    }
+    if (sealed.len() < TAG_LEN || sealed.len() - TAG_LEN != packet_length) {
+        s.poisoned = true
+        fail .InvalidSealedLength
+    }
+    let nonce = build_nonce(s.fixed_iv, s.counter)
+    defer { std.mem.volatile_zero(mut nonce) }
+
+    let tmp = std.bytes.Bytes.with_capacity(packet_length)
+    defer { tmp.zeroize() }
+
+    s.key.open(nonce, aad_len_bytes, sealed, mut tmp) catch {
+        _ => {
+            s.poisoned = true
+            fail .AuthFailed
+        }
+    }
+    out.push_bytes(tmp.view_of())
+    s.counter = inc_u64_wrap(s.counter)
+    s.invocations += 1
+}
+
+/// One-shot AES-256-GCM seal enforcing 32-byte key and 12-byte nonce (NIST SP 800-38D).
+/// Wipes the expanded key before returning.
+pub fn aes256_gcm_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if (key.len() != KEY_LEN) {
+        fail .InvalidKeyLength
+    }
+    if (nonce.len() != IV_LEN) {
+        fail .InvalidIvLength
+    }
+    let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+        _ => fail .InvalidKeyLength
+    }
+    defer { gcm_key.wipe() }
+    if (gcm_key.rounds() != 14) {
+        fail .InvalidKeyLength
+    }
+    let start_len = out.len()
+    gcm_key.seal(nonce, aad, plain, mut out) catch {
+        _ => {
+            out.truncate_zeroize(start_len)
+            fail .InvalidPacketLength
+        }
+    }
+}
+
+/// One-shot AES-256-GCM open enforcing 32-byte key, 12-byte nonce, and full 16-byte tag
+/// (NIST SP 800-38D). Releases zero plaintext on tag failure and wipes key/temp buffers.
+pub fn aes256_gcm_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if (key.len() != KEY_LEN) {
+        fail .InvalidKeyLength
+    }
+    if (nonce.len() != IV_LEN) {
+        fail .InvalidIvLength
+    }
+    if (sealed.len() < TAG_LEN) {
+        fail .InvalidSealedLength
+    }
+    let gcm_key = std.crypto.AesGcmKey.new(key) catch {
+        _ => fail .InvalidKeyLength
+    }
+    defer { gcm_key.wipe() }
+
+    let tmp = std.bytes.Bytes.with_capacity(sealed.len() - TAG_LEN)
+    defer { tmp.zeroize() }
+
+    gcm_key.open(nonce, aad, sealed, mut tmp) catch {
+        _ => fail .AuthFailed
+    }
+    out.push_bytes(tmp.view_of())
+}

@@ -1,0 +1,550 @@
+namespace core.packet
+
+/// Minimum uncompressed payload capacity required by RFC 4253 §6.1 and RFC 10042 §3.
+pub const MAX_PAYLOAD_LEN: u64 = 32_768
+
+/// Maximum total binary packet size on the wire (RFC 4253 §6.1).
+pub const MAX_TOTAL_PACKET_LEN: u64 = 35_000
+
+/// Minimum random padding length in bytes (RFC 4253 §6).
+pub const MIN_PADDING_LEN: u64 = 4
+
+/// Maximum random padding length in bytes (RFC 4253 §6).
+pub const MAX_PADDING_LEN: u64 = 255
+
+/// Block alignment for unencrypted packets (RFC 4253 §6: max(8, cipher_block_size)).
+pub const UNENCRYPTED_BLOCK_LEN: u64 = 8
+
+/// Block alignment for `aes256-gcm@openssh.com` encrypted `packet_length` (RFC 5647 §7.2).
+pub const ENCRYPTED_BLOCK_LEN: u64 = 16
+
+/// Minimum unencrypted `packet_length`: `4 + packet_length >= 16` (RFC 4253 §6).
+pub const MIN_UNENCRYPTED_PACKET_LEN: u64 = 12
+
+/// Maximum unencrypted `packet_length`: `4 + packet_length <= 35000` (RFC 4253 §6.1).
+pub const MAX_UNENCRYPTED_PACKET_LEN: u64 = 34_996
+
+/// Minimum encrypted `packet_length` for `aes256-gcm@openssh.com` (RFC 5647 §7.2).
+pub const MIN_ENCRYPTED_PACKET_LEN: u64 = 16
+
+/// Maximum encrypted `packet_length` for `aes256-gcm@openssh.com`:
+/// multiple of 16 with `4 + packet_length + 16 <= 35000` (RFC 4253 §6.1; RFC 5647 §7.2).
+pub const MAX_ENCRYPTED_PACKET_LEN: u64 = 34_976
+
+/// SSH transport message numbers relevant to strict KEX enforcement (`draft-ietf-sshm-strict-kex-03` §3).
+pub const MSG_IGNORE: u8 = 2
+pub const MSG_UNIMPLEMENTED: u8 = 3
+pub const MSG_DEBUG: u8 = 4
+pub const MSG_KEXINIT: u8 = 20
+pub const MSG_NEWKEYS: u8 = 21
+
+/// Errors produced by SSH binary packet framing and decoding (RFC 4253 §6; RFC 5647 §7).
+@derive(Copy, Eq, Show)
+pub enum Error {
+    PayloadTooLarge
+    PacketTooSmall
+    PacketTooLarge
+    BadAlignment
+    BadPaddingLength
+    AuthFailed
+    NonceLimitReached
+    SequenceOverflow
+    StrictKexViolation
+    RandomFailed
+    ConnectionClosed
+}
+
+/// Wraps `x + 1` mod 2^32 for SSH packet sequence numbers (RFC 4253 §6.4).
+@overflow(wrap)
+priv fn inc_u32_wrap(x: u32) -> u32 {
+    x + 1
+}
+
+/// Computes random padding length for an unencrypted packet (RFC 4253 §6).
+/// Ensures `(4 + 1 + payload_len + pad_len) % 8 == 0` and `4 <= pad_len <= 11`.
+pub fn unencrypted_padding_len(payload_len: u64) -> u64 {
+    let rem = (5 + payload_len) % UNENCRYPTED_BLOCK_LEN
+    let pad = if (rem == 0) { UNENCRYPTED_BLOCK_LEN } else { UNENCRYPTED_BLOCK_LEN - rem }
+    if (pad < MIN_PADDING_LEN) {
+        pad + UNENCRYPTED_BLOCK_LEN
+    } else {
+        pad
+    }
+}
+
+/// Computes random padding length for an `aes256-gcm@openssh.com` packet (RFC 5647 §7.2).
+/// Ensures `(1 + payload_len + pad_len) % 16 == 0` and `4 <= pad_len <= 19`.
+pub fn encrypted_padding_len(payload_len: u64) -> u64 {
+    let rem = (1 + payload_len) % ENCRYPTED_BLOCK_LEN
+    let pad = if (rem == 0) { ENCRYPTED_BLOCK_LEN } else { ENCRYPTED_BLOCK_LEN - rem }
+    if (pad < MIN_PADDING_LEN) {
+        pad + ENCRYPTED_BLOCK_LEN
+    } else {
+        pad
+    }
+}
+
+/// Linear outbound cipher mode. Transitions from `Plain` to `Encrypted` on first `NEWKEYS`
+/// and never returns to `Plain`.
+linear enum SendCipher {
+    Plain
+    Encrypted { state: core.seal.SealState }
+}
+
+/// Linear inbound cipher mode. Transitions from `Plain` to `Encrypted` on first `NEWKEYS`
+/// and never returns to `Plain`.
+linear enum RecvCipher {
+    Plain
+    Encrypted { state: core.seal.OpenState }
+}
+
+priv fn wipe_send_cipher(move c: SendCipher) {
+    match (move c) {
+        .Plain => {}
+        .Encrypted { state } => state.wipe()
+    }
+}
+
+priv fn wipe_recv_cipher(move c: RecvCipher) {
+    match (move c) {
+        .Plain => {}
+        .Encrypted { state } => state.wipe()
+    }
+}
+
+/// Result of one incremental decode step on an inbound byte chunk.
+pub struct DecodeStep {
+    pub consumed: u64
+    pub payload: Option<Vec<u8>>
+}
+
+/// Linear outbound SSH binary packet framer (RFC 4253 §6; RFC 5647 §7.2–7.3).
+/// Must be explicitly consumed with `PacketWriter.wipe`.
+pub linear struct PacketWriter {
+    cipher: SendCipher
+    seq: u32
+    strict_kex: bool
+    initial_kex_done: bool
+    bytes_sent: u64
+    packets_sent: u64
+    closed: bool
+}
+
+/// Creates an outbound packet writer in unencrypted pre-NEWKEYS state.
+pub fn PacketWriter.new(strict_kex: bool) -> PacketWriter {
+    PacketWriter {
+        cipher: .Plain
+        seq: 0
+        strict_kex: strict_kex
+        initial_kex_done: false
+        bytes_sent: 0
+        packets_sent: 0
+        closed: false
+    }
+}
+
+/// Enables strict KEX sequence-number enforcement (`draft-ietf-sshm-strict-kex-03` §3).
+pub fn PacketWriter.enable_strict_kex(mut w: PacketWriter) {
+    w.strict_kex = true
+}
+
+/// Returns true iff `aes256-gcm@openssh.com` encryption is active.
+pub fn PacketWriter.is_encrypted(w: PacketWriter) -> bool {
+    match (w.cipher) {
+        .Plain => false
+        .Encrypted { state: _ } => true
+    }
+}
+
+/// Returns the current outbound SSH packet sequence number.
+pub fn PacketWriter.seq(w: PacketWriter) -> u32 {
+    w.seq
+}
+
+/// Returns the number of wire bytes sent since the last `NEWKEYS`.
+pub fn PacketWriter.bytes_sent(w: PacketWriter) -> u64 {
+    w.bytes_sent
+}
+
+/// Returns the number of packets sent since the last `NEWKEYS`.
+pub fn PacketWriter.packets_sent(w: PacketWriter) -> u64 {
+    w.packets_sent
+}
+
+/// Installs a new `aes256-gcm@openssh.com` key on `SSH_MSG_NEWKEYS` (RFC 4253 §7.3;
+/// `draft-ietf-sshm-strict-kex-03` §3.3). Wipes any previous key, resets per-key counters,
+/// and resets `seq` to 0 when strict KEX is active. Unencrypted sending is permanently disabled.
+pub fn PacketWriter.activate_cipher(mut w: PacketWriter, move state: core.seal.SealState) {
+    let old = std.mem.replace(mut w.cipher, .Encrypted { state: move state })
+    wipe_send_cipher(move old)
+    w.initial_kex_done = true
+    if (w.strict_kex) {
+        w.seq = 0
+    }
+    w.bytes_sent = 0
+    w.packets_sent = 0
+}
+
+/// Wipes active key material and consumes the linear `PacketWriter`.
+pub fn PacketWriter.wipe(move w: PacketWriter) {
+    let PacketWriter {
+        cipher,
+        seq: _,
+        strict_kex: _,
+        initial_kex_done: _,
+        bytes_sent: _,
+        packets_sent: _,
+        closed: _,
+    } = move w
+    wipe_send_cipher(move cipher)
+}
+
+/// Encodes (and seals if encrypted) one SSH binary packet into `out` (RFC 4253 §6; RFC 5647 §7.2).
+/// Random padding is drawn exclusively from `std.sys.Random` and fails closed.
+pub fn PacketWriter.write_packet(
+    mut w: PacketWriter,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    if (w.closed) {
+        fail .ConnectionClosed
+    }
+    if (payload.len() > MAX_PAYLOAD_LEN) {
+        fail .PayloadTooLarge
+    }
+    if (w.strict_kex && !w.initial_kex_done && w.seq == 0xffff_ffff) {
+        w.closed = true
+        fail .SequenceOverflow
+    }
+    let encrypted = w.is_encrypted()
+    let pad_len = if (encrypted) {
+        encrypted_padding_len(payload.len())
+    } else {
+        unencrypted_padding_len(payload.len())
+    }
+    let padding = std.sys.Random.bytes(pad_len) catch {
+        _ => {
+            w.closed = true
+            fail .RandomFailed
+        }
+    }
+    if (padding.len() != pad_len) {
+        w.closed = true
+        fail .RandomFailed
+    }
+
+    let packet_len = 1 + payload.len() + pad_len
+    let body = std.bytes.Bytes.with_capacity(packet_len)
+    defer { body.zeroize() }
+    body.push_byte(pad_len.to_u8())
+    body.push_bytes(payload)
+    body.push_bytes(padding.view_of())
+
+    let before_len = out.len()
+    let prev = std.mem.replace(mut w.cipher, .Plain)
+    match (move prev) {
+        .Plain => {
+            out.push_u32_be(packet_len.to_u32())
+            out.push_bytes(body.view_of())
+        }
+        .Encrypted { state } => {
+            let seal_err: Option<Error> = .None
+            state.seal_packet(body.view_of(), mut out) catch {
+                core.seal.Error.NonceLimitReached => {
+                    w.closed = true
+                    seal_err = .Some(.NonceLimitReached)
+                }
+                core.seal.Error.InvalidKeyLength
+                | core.seal.Error.InvalidIvLength
+                | core.seal.Error.InvalidLimit
+                | core.seal.Error.InvalidPacketLength
+                | core.seal.Error.InvalidSealedLength
+                | core.seal.Error.KeyPoisoned
+                | core.seal.Error.AuthFailed => {
+                    w.closed = true
+                    seal_err = .Some(.ConnectionClosed)
+                }
+            }
+            let dropped = std.mem.replace(mut w.cipher, .Encrypted { state: move state })
+            wipe_send_cipher(move dropped)
+            if (seal_err is .Some(e)) {
+                fail e
+            }
+        }
+    }
+    let wire_len = out.len() - before_len
+    w.seq = inc_u32_wrap(w.seq)
+    w.bytes_sent += wire_len
+    w.packets_sent += 1
+}
+
+/// Linear inbound SSH binary packet decoder (RFC 4253 §6; RFC 5647 §7.2–7.3).
+/// Accepts arbitrary chunk splits (including 1 byte at a time) with bounded internal buffering.
+/// Must be explicitly consumed with `PacketReader.wipe`.
+pub linear struct PacketReader {
+    cipher: RecvCipher
+    seq: u32
+    strict_kex: bool
+    initial_kex_done: bool
+    bytes_received: u64
+    packets_received: u64
+    buf: std.bytes.Bytes
+    closed: bool
+}
+
+/// Creates an inbound packet reader in unencrypted pre-NEWKEYS state.
+pub fn PacketReader.new(strict_kex: bool) -> PacketReader {
+    PacketReader {
+        cipher: .Plain
+        seq: 0
+        strict_kex: strict_kex
+        initial_kex_done: false
+        bytes_received: 0
+        packets_received: 0
+        buf: std.bytes.Bytes.new()
+        closed: false
+    }
+}
+
+/// Enables strict KEX enforcement (`draft-ietf-sshm-strict-kex-03` §3).
+pub fn PacketReader.enable_strict_kex(mut r: PacketReader) {
+    r.strict_kex = true
+}
+
+/// Returns true iff `aes256-gcm@openssh.com` decryption is active.
+pub fn PacketReader.is_encrypted(r: PacketReader) -> bool {
+    match (r.cipher) {
+        .Plain => false
+        .Encrypted { state: _ } => true
+    }
+}
+
+/// Returns true iff the reader has been closed due to a fatal protocol or authentication error.
+pub fn PacketReader.is_closed(r: PacketReader) -> bool {
+    r.closed
+}
+
+/// Returns the current inbound SSH packet sequence number.
+pub fn PacketReader.seq(r: PacketReader) -> u32 {
+    r.seq
+}
+
+/// Returns the number of wire bytes decoded since the last `NEWKEYS`.
+pub fn PacketReader.bytes_received(r: PacketReader) -> u64 {
+    r.bytes_received
+}
+
+/// Returns the number of packets decoded since the last `NEWKEYS`.
+pub fn PacketReader.packets_received(r: PacketReader) -> u64 {
+    r.packets_received
+}
+
+/// Returns the number of incomplete frame bytes currently buffered.
+pub fn PacketReader.buffered_len(r: PacketReader) -> u64 {
+    r.buf.len()
+}
+
+/// Installs a new `aes256-gcm@openssh.com` key on `SSH_MSG_NEWKEYS` (RFC 4253 §7.3;
+/// `draft-ietf-sshm-strict-kex-03` §3.3). Wipes any previous key, resets per-key counters,
+/// and resets `seq` to 0 when strict KEX is active. Unencrypted receiving is permanently disabled.
+pub fn PacketReader.activate_cipher(mut r: PacketReader, move state: core.seal.OpenState) {
+    let old = std.mem.replace(mut r.cipher, .Encrypted { state: move state })
+    wipe_recv_cipher(move old)
+    r.initial_kex_done = true
+    if (r.strict_kex) {
+        r.seq = 0
+    }
+    r.bytes_received = 0
+    r.packets_received = 0
+}
+
+/// Wipes buffered bytes and active key material, consuming the linear `PacketReader`.
+pub fn PacketReader.wipe(move r: PacketReader) {
+    let PacketReader {
+        cipher,
+        seq: _,
+        strict_kex: _,
+        initial_kex_done: _,
+        bytes_received: _,
+        packets_received: _,
+        buf,
+        closed: _,
+    } = move r
+    buf.zeroize()
+    wipe_recv_cipher(move cipher)
+}
+
+/// Validates a 4-byte big-endian `packet_length` header and returns total wire frame size.
+priv fn validate_header(hdr: [u8; 4], encrypted: bool) -> u64 fails { Error } {
+    let plen = (hdr[0].to_u64() << 24) | (hdr[1].to_u64() << 16) | (hdr[2].to_u64() << 8) | hdr[3].to_u64()
+    if (encrypted) {
+        if (plen < MIN_ENCRYPTED_PACKET_LEN) {
+            fail .PacketTooSmall
+        }
+        if (plen > MAX_ENCRYPTED_PACKET_LEN) {
+            fail .PacketTooLarge
+        }
+        if ((plen % ENCRYPTED_BLOCK_LEN) != 0) {
+            fail .BadAlignment
+        }
+        4 + plen + core.seal.TAG_LEN
+    } else {
+        if (plen < MIN_UNENCRYPTED_PACKET_LEN) {
+            fail .PacketTooSmall
+        }
+        if (plen > MAX_UNENCRYPTED_PACKET_LEN) {
+            fail .PacketTooLarge
+        }
+        if (((4 + plen) % UNENCRYPTED_BLOCK_LEN) != 0) {
+            fail .BadAlignment
+        }
+        4 + plen
+    }
+}
+
+/// Validates decrypted/unencrypted packet body (`padding_length || payload || padding`)
+/// and extracts the payload bytes (RFC 4253 §6).
+priv fn extract_payload(body: [u8]) -> Vec<u8> fails { Error } {
+    if (body.len() < 1 + MIN_PADDING_LEN) {
+        fail .PacketTooSmall
+    }
+    let pad_len = body[0].to_u64()
+    if (pad_len < MIN_PADDING_LEN || pad_len > MAX_PADDING_LEN) {
+        fail .BadPaddingLength
+    }
+    if (pad_len + 1 > body.len()) {
+        fail .BadPaddingLength
+    }
+    let payload_len = body.len() - 1 - pad_len
+    if (payload_len > MAX_PAYLOAD_LEN) {
+        fail .PayloadTooLarge
+    }
+    let out = Vec.with_capacity<u8>(payload_len)
+    for i in 0..payload_len {
+        out.push(body[1 + i])
+    }
+    out
+}
+
+/// Feeds bytes from `chunk` into the reader until either `chunk` is exhausted or one complete
+/// SSH packet is decoded. Returns the number of bytes consumed from `chunk` and an optional
+/// decoded payload. Stops immediately at packet boundaries so the caller can invoke
+/// `activate_cipher` right after `SSH_MSG_NEWKEYS`.
+pub fn PacketReader.step(mut r: PacketReader, chunk: [u8]) -> DecodeStep fails { Error } {
+    if (r.closed) {
+        fail .ConnectionClosed
+    }
+    let pos: u64 = 0
+    if (r.buf.len() < 4) {
+        let need = 4 - r.buf.len()
+        let avail = chunk.len() - pos
+        let take = if (avail < need) { avail } else { need }
+        if (take > 0) {
+            r.buf.push_bytes(chunk[pos..(pos + take)])
+            pos += take
+        }
+        if (r.buf.len() < 4) {
+            return DecodeStep { consumed: pos, payload: .None }
+        }
+    }
+
+    let raw_hdr = r.buf.view_of()
+    let hdr: [u8; 4] = [raw_hdr[0], raw_hdr[1], raw_hdr[2], raw_hdr[3]]
+    let encrypted = r.is_encrypted()
+    let total_needed = validate_header(hdr, encrypted) catch {
+        e => {
+            r.closed = true
+            r.buf.zeroize()
+            r.buf.clear()
+            fail e
+        }
+    }
+
+    if (r.buf.len() < total_needed) {
+        let need = total_needed - r.buf.len()
+        let avail = chunk.len() - pos
+        let take = if (avail < need) { avail } else { need }
+        if (take > 0) {
+            r.buf.push_bytes(chunk[pos..(pos + take)])
+            pos += take
+        }
+        if (r.buf.len() < total_needed) {
+            return DecodeStep { consumed: pos, payload: .None }
+        }
+    }
+
+    if (r.strict_kex && !r.initial_kex_done && r.seq == 0xffff_ffff) {
+        r.closed = true
+        r.buf.zeroize()
+        r.buf.clear()
+        fail .SequenceOverflow
+    }
+
+    let body = std.bytes.Bytes.new()
+    defer {
+        body.zeroize()
+        r.buf.zeroize()
+        r.buf.clear()
+    }
+
+    let prev = std.mem.replace(mut r.cipher, .Plain)
+    match (move prev) {
+        .Plain => {
+            let frame = r.buf.view_of()
+            body.push_bytes(frame[4..total_needed])
+        }
+        .Encrypted { state } => {
+            let open_err: Option<Error> = .None
+            let frame = r.buf.view_of()
+            state.open_packet(hdr, frame[4..total_needed], mut body) catch {
+                core.seal.Error.NonceLimitReached => {
+                    r.closed = true
+                    open_err = .Some(.NonceLimitReached)
+                }
+                core.seal.Error.InvalidKeyLength
+                | core.seal.Error.InvalidIvLength
+                | core.seal.Error.InvalidLimit
+                | core.seal.Error.InvalidPacketLength
+                | core.seal.Error.InvalidSealedLength
+                | core.seal.Error.KeyPoisoned
+                | core.seal.Error.AuthFailed => {
+                    r.closed = true
+                    open_err = .Some(.AuthFailed)
+                }
+            }
+            let dropped = std.mem.replace(mut r.cipher, .Encrypted { state: move state })
+            wipe_recv_cipher(move dropped)
+            if (open_err is .Some(e)) {
+                fail e
+            }
+        }
+    }
+
+    let payload = extract_payload(body.view_of()) catch {
+        e => {
+            r.closed = true
+            fail e
+        }
+    }
+
+    if (r.strict_kex && !r.initial_kex_done) {
+        if (r.seq == 0) {
+            if (payload.len() == 0 || payload[0] != MSG_KEXINIT) {
+                r.closed = true
+                fail .StrictKexViolation
+            }
+        }
+        if (payload.len() > 0) {
+            let mtype = payload[0]
+            if (mtype == MSG_IGNORE || mtype == MSG_UNIMPLEMENTED || mtype == MSG_DEBUG) {
+                r.closed = true
+                fail .StrictKexViolation
+            }
+        }
+    }
+
+    r.seq = inc_u32_wrap(r.seq)
+    r.bytes_received += total_needed
+    r.packets_received += 1
+    DecodeStep { consumed: pos, payload: .Some(move payload) }
+}

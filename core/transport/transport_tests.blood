@@ -1,0 +1,187 @@
+namespace core.transport
+
+test "banner format, parse, limits, pre-banner lines, and byte-boundary splits" {
+    let mine = format_banner("0.1.0")?
+    assert mine == "SSH-2.0-noshor_0.1.0\r\n"
+
+    // Exact 255-byte banner (253 + CRLF) accepted; 256-byte rejected.
+    let pad_ok = ""
+    for _ in 0..245 {
+        pad_ok.push("a")
+    }
+    let line255 = "SSH-2.0-$pad_ok\r\n"
+    assert line255.len() == 255
+    let r255 = BannerReader.new(false)
+    let s255 = r255.step(std.bytes.of_str(line255))?
+    assert s255.consumed == 255
+    assert s255.banner is .Some(_)
+
+    let line256 = "SSH-2.0-${pad_ok}b\r\n"
+    assert line256.len() == 256
+    let r256 = BannerReader.new(false)
+    let e256 = try {
+        let _ = r256.step(std.bytes.of_str(line256))?
+        BannerError.AlreadyComplete
+    } catch {
+        e => e
+    }
+    assert e256 == .TooLong
+
+    // Reject non-SSH-2.0, bare LF, NUL, and pre-banner when disallowed.
+    let bad_banners: Vec<str> = [
+        "SSH-1.99-OpenSSH_10.7\r\n",
+        "SSH-2.0-noshor_0.1.0\n",
+        "SSH-2.0-bad-dash\r\n",
+        "SSH-2.0-\r\n",
+        "SSH-2.0-foo\x00bar\r\n",
+        "Welcome to host\r\nSSH-2.0-OpenSSH_10.7\r\n",
+    ]
+    for i in 0..bad_banners.len() {
+        let rb = BannerReader.new(false)
+        let res = try rb.step(std.bytes.of_str(bad_banners[i]))
+        assert res.is_err()
+    }
+
+    // Server pre-banner lines allowed for client role up to MAX_PRE_BANNER_LINES.
+    let stream_str = "Welcome line 1\r\nWelcome line 2\r\nSSH-2.0-OpenSSH_10.7p2 comment here\r\nEXTRA"
+    let stream = std.bytes.of_str(stream_str)
+    let expected_consumed = stream.len() - 5
+
+    // Split at EVERY single byte boundary!
+    for split in 0..=stream.len() {
+        let r = BannerReader.new(true)
+        let s1 = r.step(stream[0..split])?
+        let total_consumed = s1.consumed
+        let found = s1.banner
+        if (found is .None) {
+            let s2 = r.step(stream[split..stream.len()])?
+            total_consumed += s2.consumed
+            found = s2.banner
+        }
+        assert total_consumed == expected_consumed
+        assert r.pre_lines_seen() == 2
+        let .Some(b) = found else { assert false; return }
+        assert b.raw == "SSH-2.0-OpenSSH_10.7p2 comment here"
+        assert b.software == "OpenSSH_10.7p2"
+        assert b.comments == "comment here"
+    }
+}
+
+test "sanitize_peer_text strips C0, DEL, and C1 control characters" {
+    let dirty = "hello\x00\x07\x1b[31m\x7f\u{0085}\u{009b}world!"
+    assert sanitize_peer_text(dirty) == "hello[31mworld!"
+}
+
+test "transport messages round trip, limits, and trailing byte rejection" {
+    // DISCONNECT
+    let d_out = std.bytes.Bytes.new()
+    encode_disconnect(
+        DisconnectMsg {
+            reason: .KeyExchangeFailed
+            description: "bad\x1b[2J kex"
+            language_tag: "en"
+        },
+        mut d_out,
+    )?
+    let d_msg = decode_message(d_out.view_of())?
+    let .Disconnect { msg: dm } = d_msg else { assert false; return }
+    assert dm.reason == .KeyExchangeFailed
+    assert dm.safe_description() == "bad[2J kex"
+    assert dm.language_tag == "en"
+
+    // Trailing byte on DISCONNECT rejected.
+    d_out.push_byte(0x99)
+    let d_err = try {
+        let _ = decode_message(d_out.view_of())?
+        MessageError.EmptyPayload
+    } catch {
+        e => e
+    }
+    assert d_err == .WireError { err: .TrailingBytes }
+
+    // IGNORE
+    let i_out = std.bytes.Bytes.new()
+    encode_ignore([1, 2, 3, 4], mut i_out)?
+    let .Ignore { msg: im } = decode_message(i_out.view_of())? else { assert false; return }
+    assert im.data == [1, 2, 3, 4]
+
+    // UNIMPLEMENTED
+    let u_out = std.bytes.Bytes.new()
+    encode_unimplemented(42, mut u_out)
+    let .Unimplemented { msg: um } = decode_message(u_out.view_of())? else { assert false; return }
+    assert um.seq_num == 42
+
+    // DEBUG
+    let g_out = std.bytes.Bytes.new()
+    encode_debug(
+        DebugMsg {
+            always_display: true
+            message: "ok\x07"
+            language_tag: ""
+        },
+        mut g_out,
+    )?
+    let .Debug { msg: gm } = decode_message(g_out.view_of())? else { assert false; return }
+    assert gm.always_display
+    assert gm.safe_message() == "ok"
+}
+
+test "rekey tracker soft triggers, hard ceilings, and reset on NEWKEYS" {
+    // 1) Byte limits: 1 GiB soft, 2 GiB hard.
+    let t = RekeyTracker.new(100)
+    assert t.record_send(REKEY_SOFT_BYTES - 1, 100) == .Ok
+    assert t.record_send(1, 100) == .SoftTrigger
+    // Stall timer: 59s -> still SoftTrigger, 60s -> HardLimitExceeded.
+    assert t.check(159) == .SoftTrigger
+    assert t.check(160) == .HardLimitExceeded
+
+    // 2) Byte hard limit (2 GiB) in recv direction even before 60s stall.
+    let t2 = RekeyTracker.new(200)
+    assert t2.record_recv(REKEY_SOFT_BYTES, 200) == .SoftTrigger
+    assert t2.record_recv(REKEY_SOFT_BYTES - 1, 210) == .SoftTrigger
+    assert t2.record_recv(1, 210) == .HardLimitExceeded
+
+    // 3) Time soft trigger at 3600s and reset when BOTH directions complete NEWKEYS.
+    let t3 = RekeyTracker.new(1000)
+    assert t3.check(4599) == .Ok
+    assert t3.check(4600) == .SoftTrigger
+    t3.on_send_newkeys(4605)
+    // Only send rekeyed so far: still SoftTrigger until recv NEWKEYS completes.
+    assert t3.check(4605) == .SoftTrigger
+    t3.on_recv_newkeys(4606)
+    assert t3.check(4606) == .Ok
+    assert t3.send_bytes() == 0
+    assert t3.recv_bytes() == 0
+    assert t3.check(4606 + REKEY_SOFT_SECS - 1) == .Ok
+    assert t3.check(4606 + REKEY_SOFT_SECS) == .SoftTrigger
+
+    // 4) Packet count limits: 2^31 soft, 2^31 + 2^16 hard (RFC 4344 §3.1; KEX-12).
+    let t4 = RekeyTracker.new(5000)
+    t4.send_packets = REKEY_SOFT_PACKETS - 1
+    assert t4.check(5000) == .Ok
+    assert t4.record_send(64, 5000) == .SoftTrigger
+    t4.send_packets = REKEY_HARD_PACKETS - 1
+    assert t4.check(5005) == .SoftTrigger
+    assert t4.record_send(64, 5005) == .HardLimitExceeded
+
+    let t5 = RekeyTracker.new(6000)
+    t5.recv_packets = REKEY_SOFT_PACKETS - 1
+    assert t5.record_recv(64, 6000) == .SoftTrigger
+    t5.recv_packets = REKEY_HARD_PACKETS - 1
+    assert t5.record_recv(64, 6005) == .HardLimitExceeded
+}
+
+test "transport fuzz banner and message parsers" {
+    verify.property(verify.TrialOptions { seed: 505, trials: 400, name: "banner_fuzz" }) { mut t =>
+        let raw = t.bytes(512)
+        let r = BannerReader.new(true)
+        let _ = (try r.step(raw)).is_ok()
+        true
+    }
+
+    verify.property(verify.TrialOptions { seed: 606, trials: 400, name: "message_fuzz" }) { mut t =>
+        let raw = t.bytes(512)
+        let _ = (try decode_message(raw)).is_ok()
+        true
+    }
+}

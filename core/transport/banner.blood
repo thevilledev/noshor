@@ -1,0 +1,255 @@
+namespace core.transport
+
+/// Maximum SSH identification string length including CRLF (RFC 4253 §4.2).
+pub const MAX_BANNER_LEN: u64 = 255
+
+/// Maximum number of pre-banner lines accepted from a server before `SSH-2.0-` (RFC 4253 §4.2).
+pub const MAX_PRE_BANNER_LINES: u64 = 16
+
+/// Maximum length of any single pre-banner line including CRLF.
+pub const MAX_PRE_BANNER_LINE_LEN: u64 = 255
+
+/// Errors produced when formatting or parsing SSH-2.0 identification strings (RFC 4253 §4.2).
+@derive(Copy, Eq, Show)
+pub enum BannerError {
+    TooLong
+    InvalidVersion
+    InvalidSoftwareVersion
+    InvalidCharacter
+    InvalidLineEnding
+    PreBannerNotAllowed
+    TooManyPreBannerLines
+    InvalidUtf8
+    AlreadyComplete
+    ReaderClosed
+}
+
+/// Removes ASCII C0 control characters (0x00..=0x1F), DEL (0x7F), and Unicode C1 control
+/// characters (U+0080..=U+009F) from peer-supplied text before display (`docs/spec.md` §9 SEC-5).
+pub fn sanitize_peer_text(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let pos: u64 = 0
+    while (pos < n) {
+        let dec = std.text.decode_char(s, pos)
+        let cp = dec.c
+        let next = pos + dec.len
+        let is_ctrl = cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)
+        if (!is_ctrl) {
+            out.push(s[pos..next])
+        }
+        pos = next
+    }
+    out
+}
+
+/// Returns true iff `b` is legal in `softwareversion` (RFC 4253 §4.2: printable US-ASCII
+/// excluding whitespace and minus sign '-').
+priv fn is_valid_software_byte(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7e && b != 0x2d
+}
+
+/// Formats our SSH-2.0 identification string `SSH-2.0-noshor_<version>\r\n` (RFC 4253 §4.2).
+pub fn format_banner(version: str) -> str fails { BannerError } {
+    if (version.len() == 0) {
+        fail .InvalidSoftwareVersion
+    }
+    for i in 0..version.len() {
+        if (!is_valid_software_byte(version.byte(i))) {
+            fail .InvalidSoftwareVersion
+        }
+    }
+    let line = "SSH-2.0-noshor_$version\r\n"
+    if (line.len() > MAX_BANNER_LEN) {
+        fail .TooLong
+    }
+    line
+}
+
+/// Parsed SSH-2.0 identification string (RFC 4253 §4.2).
+/// `raw` omits the trailing CRLF and is used directly as `V_C` / `V_S` in the exchange hash.
+@derive(Eq, Show)
+pub struct Banner {
+    pub raw: str
+    pub software: str
+    pub comments: str
+}
+
+/// Returns a control-character-sanitized representation of the peer banner for logging/display.
+pub fn Banner.display_text(b: Banner) -> str {
+    sanitize_peer_text(b.raw)
+}
+
+/// Parses a single `SSH-2.0-...` identification line (without trailing CRLF) (RFC 4253 §4.2).
+priv fn parse_ssh_banner_line(line: [u8]) -> Banner fails { BannerError } {
+    // Must be <= 253 bytes before CRLF so total with CRLF <= 255.
+    if (line.len() + 2 > MAX_BANNER_LEN) {
+        fail .TooLong
+    }
+    // Check no NUL, CR, or LF inside line.
+    for i in 0..line.len() {
+        let b = line[i]
+        if (b == 0x00 || b == 0x0d || b == 0x0a) {
+            fail .InvalidCharacter
+        }
+    }
+    let raw = std.text.from_utf8_slice(line) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    if (!raw.starts_with("SSH-2.0-")) {
+        fail .InvalidVersion
+    }
+    let rest = raw[8..raw.len()]
+    if (rest.len() == 0) {
+        fail .InvalidSoftwareVersion
+    }
+    // Split softwareversion and optional SP comments.
+    let sp_idx = rest.len()
+    for i in 0..rest.len() {
+        if (rest.byte(i) == 0x20) {
+            sp_idx = i
+            break
+        }
+    }
+    if (sp_idx == 0) {
+        fail .InvalidSoftwareVersion
+    }
+    for i in 0..sp_idx {
+        if (!is_valid_software_byte(rest.byte(i))) {
+            fail .InvalidSoftwareVersion
+        }
+    }
+    let software = rest[0..sp_idx].clone()
+    let comments = if (sp_idx < rest.len()) {
+        rest[(sp_idx + 1)..rest.len()].clone()
+    } else {
+        ""
+    }
+    Banner {
+        raw: move raw
+        software: move software
+        comments: move comments
+    }
+}
+
+/// Result of one incremental banner-parsing step.
+pub struct BannerStep {
+    pub consumed: u64
+    pub banner: Option<Banner>
+}
+
+/// Incremental, bounded SSH-2.0 identification string reader (RFC 4253 §4.2).
+/// Supports arbitrary byte-boundary splits and bounded server pre-banner lines.
+pub struct BannerReader {
+    allow_pre_lines: bool
+    pre_lines_seen: u64
+    line_buf: std.bytes.Bytes
+    done: bool
+    closed: bool
+}
+
+/// Creates a banner reader. Pass `allow_pre_lines: true` when reading a server banner (client role)
+/// and `false` when reading a client banner (server role) per RFC 4253 §4.2.
+pub fn BannerReader.new(allow_pre_lines: bool) -> BannerReader {
+    BannerReader {
+        allow_pre_lines: allow_pre_lines
+        pre_lines_seen: 0
+        line_buf: std.bytes.Bytes.new()
+        done: false
+        closed: false
+    }
+}
+
+/// Returns true iff a valid SSH-2.0 banner has been parsed.
+pub fn BannerReader.is_done(r: BannerReader) -> bool {
+    r.done
+}
+
+/// Returns the number of pre-banner lines skipped so far.
+pub fn BannerReader.pre_lines_seen(r: BannerReader) -> u64 {
+    r.pre_lines_seen
+}
+
+/// Feeds bytes from `chunk` until either `chunk` is exhausted or the `SSH-2.0-...` line
+/// terminated by `\r\n` is complete. Stops immediately after `\r\n` so remaining bytes
+/// in `chunk` belong to the binary packet layer.
+pub fn BannerReader.step(mut r: BannerReader, chunk: [u8]) -> BannerStep fails { BannerError } {
+    if (r.done) {
+        fail .AlreadyComplete
+    }
+    if (r.closed) {
+        fail .ReaderClosed
+    }
+    let pos: u64 = 0
+    while (pos < chunk.len()) {
+        let b = chunk[pos]
+        pos += 1
+        if (b == 0x00) {
+            r.closed = true
+            r.line_buf.clear()
+            fail .InvalidCharacter
+        }
+        r.line_buf.push_byte(b)
+        let cur_len = r.line_buf.len()
+        if (cur_len > MAX_BANNER_LEN) {
+            r.closed = true
+            r.line_buf.clear()
+            fail .TooLong
+        }
+        if (b == 0x0a) {
+            // Require CRLF per RFC 4253 §4.2.
+            if (cur_len < 2 || r.line_buf.view_of()[cur_len - 2] != 0x0d) {
+                r.closed = true
+                r.line_buf.clear()
+                fail .InvalidLineEnding
+            }
+            let content = r.line_buf.view_of()[0..(cur_len - 2)]
+            let is_ssh_prefix = content.len() >= 4
+                && content[0] == 0x53
+                && content[1] == 0x53
+                && content[2] == 0x48
+                && content[3] == 0x2d
+            if (is_ssh_prefix) {
+                let banner = parse_ssh_banner_line(content) catch {
+                    e => {
+                        r.closed = true
+                        r.line_buf.clear()
+                        fail e
+                    }
+                }
+                r.line_buf.clear()
+                r.done = true
+                return BannerStep { consumed: pos, banner: .Some(move banner) }
+            }
+            // Non-"SSH-" line: only allowed as server pre-banner line (RFC 4253 §4.2).
+            if (!r.allow_pre_lines) {
+                r.closed = true
+                r.line_buf.clear()
+                fail .PreBannerNotAllowed
+            }
+            if (r.pre_lines_seen >= MAX_PRE_BANNER_LINES) {
+                r.closed = true
+                r.line_buf.clear()
+                fail .TooManyPreBannerLines
+            }
+            // Validate pre-banner line is UTF-8 and contains no interior CR.
+            for j in 0..content.len() {
+                if (content[j] == 0x0d) {
+                    r.closed = true
+                    r.line_buf.clear()
+                    fail .InvalidLineEnding
+                }
+            }
+            std.bytes.validate_utf8(content) catch {
+                std.Malformed { .. } => {
+                    r.closed = true
+                    r.line_buf.clear()
+                    fail .InvalidUtf8
+                }
+            }
+            r.pre_lines_seen += 1
+            r.line_buf.clear()
+        }
+    }
+    BannerStep { consumed: pos, banner: .None }
+}

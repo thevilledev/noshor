@@ -1,0 +1,385 @@
+namespace core.wire
+
+/// Default maximum SSH string length when no tighter per-field cap applies (RFC 4253 §6.1).
+pub const MAX_STRING_LEN: u64 = 35_000
+
+/// Maximum algorithm/identifier name length (RFC 4251 §6).
+pub const MAX_NAME_LEN: u64 = 64
+
+/// Default maximum byte length of an SSH name-list (RFC 4251 §5).
+pub const MAX_NAME_LIST_LEN: u64 = 8_192
+
+/// Default maximum number of names in an SSH name-list.
+pub const MAX_NAME_LIST_COUNT: u64 = 64
+
+/// Default maximum byte length of an SSH mpint (RFC 4251 §5).
+pub const MAX_MPINT_LEN: u64 = 1_024
+
+/// Maximum value representable in an SSH uint32 length prefix (RFC 4251 §5).
+pub const MAX_U32_LEN: u64 = 0xffff_ffff
+
+/// Errors produced when reading or writing SSH wire types (RFC 4251 §5).
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnexpectedEof
+    TrailingBytes
+    LengthExceeded
+    InvalidUtf8
+    InvalidNameList
+    InvalidMpint
+    NegativeMpint
+    ZeroMpint
+    IntegerOverflow
+}
+
+/// Non-trapping cursor over an untrusted SSH wire byte slice (RFC 4251 §5).
+@derive(Copy, Eq, Show)
+pub struct Cursor {
+    pos: u64
+}
+
+/// Creates a cursor positioned at the start of a byte slice.
+pub fn Cursor.new() -> Cursor {
+    Cursor { pos: 0 }
+}
+
+/// Returns the current byte offset of the cursor.
+pub fn Cursor.pos(c: Cursor) -> u64 {
+    c.pos
+}
+
+/// Returns the number of unread bytes remaining in `data`.
+pub fn Cursor.remaining(c: Cursor, data: [u8]) -> u64 {
+    if (c.pos >= data.len()) {
+        return 0
+    }
+    data.len() - c.pos
+}
+
+/// Returns true iff all bytes in `data` have been consumed.
+pub fn Cursor.is_eof(c: Cursor, data: [u8]) -> bool {
+    c.pos == data.len()
+}
+
+/// Verifies that no trailing bytes remain in `data` (RFC 4251 §5).
+pub fn Cursor.finish(c: Cursor, data: [u8]) fails { Error } {
+    if (c.pos != data.len()) {
+        fail .TrailingBytes
+    }
+}
+
+/// Reads a single SSH `byte` (RFC 4251 §5).
+pub fn Cursor.read_byte(mut c: Cursor, data: [u8]) -> u8 fails { Error } {
+    if (c.remaining(data) < 1) {
+        fail .UnexpectedEof
+    }
+    let b = data[c.pos]
+    c.pos += 1
+    b
+}
+
+/// Reads an SSH `boolean` (RFC 4251 §5: 0 is false, any non-zero byte is true).
+pub fn Cursor.read_bool(mut c: Cursor, data: [u8]) -> bool fails { Error } {
+    let b = c.read_byte(data)?
+    b != 0
+}
+
+/// Reads an SSH big-endian `uint32` (RFC 4251 §5).
+pub fn Cursor.read_u32(mut c: Cursor, data: [u8]) -> u32 fails { Error } {
+    if (c.remaining(data) < 4) {
+        fail .UnexpectedEof
+    }
+    let p = c.pos
+    let b0 = data[p].to_u32()
+    let b1 = data[p + 1].to_u32()
+    let b2 = data[p + 2].to_u32()
+    let b3 = data[p + 3].to_u32()
+    c.pos = p + 4
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Reads an SSH big-endian `uint64` (RFC 4251 §5).
+pub fn Cursor.read_u64(mut c: Cursor, data: [u8]) -> u64 fails { Error } {
+    if (c.remaining(data) < 8) {
+        fail .UnexpectedEof
+    }
+    let p = c.pos
+    let b0 = data[p].to_u64()
+    let b1 = data[p + 1].to_u64()
+    let b2 = data[p + 2].to_u64()
+    let b3 = data[p + 3].to_u64()
+    let b4 = data[p + 4].to_u64()
+    let b5 = data[p + 5].to_u64()
+    let b6 = data[p + 6].to_u64()
+    let b7 = data[p + 7].to_u64()
+    c.pos = p + 8
+    (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+}
+
+/// Reads a zero-copy view of `n` raw bytes after checking bounds.
+pub fn Cursor.read_slice(mut c: Cursor, data: [u8], n: u64) -> [u8] from { data } fails { Error } {
+    if (c.remaining(data) < n) {
+        fail .UnexpectedEof
+    }
+    let start = c.pos
+    let end = start + n
+    c.pos = end
+    data[start..end]
+}
+
+/// Reads an SSH `string` as a zero-copy byte slice, enforcing `max_len` before slicing (RFC 4251 §5).
+pub fn Cursor.read_string_slice(mut c: Cursor, data: [u8], max_len: u64) -> [u8] from { data } fails { Error } {
+    let n = c.read_u32(data)?.to_u64()
+    if (n > max_len) {
+        fail .LengthExceeded
+    }
+    c.read_slice(data, n)?
+}
+
+/// Reads an SSH `string` into an owned `Vec<u8>`, enforcing `max_len` before allocating (RFC 4251 §5).
+pub fn Cursor.read_string_bytes(mut c: Cursor, data: [u8], max_len: u64) -> Vec<u8> fails { Error } {
+    let s = c.read_string_slice(data, max_len)?
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(s[i])
+    }
+    out
+}
+
+/// Reads an SSH `string` as valid UTF-8 text, enforcing `max_len` before allocating (RFC 4251 §5).
+pub fn Cursor.read_string_utf8(mut c: Cursor, data: [u8], max_len: u64) -> str fails { Error } {
+    let s = c.read_string_slice(data, max_len)?
+    std.text.from_utf8_slice(s) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+/// Returns true iff `b` is a valid character inside a single SSH name-list entry (RFC 4251 §5–6).
+/// Printable US-ASCII excluding comma (0x2C) and whitespace/control characters.
+priv fn is_valid_name_byte(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7e && b != 0x2c
+}
+
+/// Reads an SSH `name-list` (RFC 4251 §5), enforcing byte, count, and per-name limits.
+pub fn Cursor.read_name_list(
+    mut c: Cursor,
+    data: [u8],
+    max_bytes: u64,
+    max_names: u64,
+) -> Vec<str> fails { Error } {
+    let raw = c.read_string_slice(data, max_bytes)?
+    if (raw.len() == 0) {
+        return []
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b == 0x2c) {
+            let name_len = i - start
+            if (name_len == 0 || name_len > MAX_NAME_LEN) {
+                fail .InvalidNameList
+            }
+            if (out.len() >= max_names) {
+                fail .LengthExceeded
+            }
+            let name = std.text.from_utf8_slice(raw[start..i]) catch {
+                std.Malformed { .. } => fail .InvalidNameList
+            }
+            out.push(move name)
+            start = i + 1
+        } else if (!is_valid_name_byte(b)) {
+            fail .InvalidNameList
+        }
+    }
+    let tail_len = raw.len() - start
+    if (tail_len == 0 || tail_len > MAX_NAME_LEN) {
+        fail .InvalidNameList
+    }
+    if (out.len() >= max_names) {
+        fail .LengthExceeded
+    }
+    let last = std.text.from_utf8_slice(raw[start..raw.len()]) catch {
+        std.Malformed { .. } => fail .InvalidNameList
+    }
+    out.push(move last)
+    out
+}
+
+/// Validates that `raw` is a canonical signed big-endian two's-complement `mpint` body (RFC 4251 §5).
+pub fn is_canonical_mpint(raw: [u8]) -> bool {
+    let n = raw.len()
+    if (n == 0) {
+        return true
+    }
+    if (raw[0] == 0x00) {
+        if (n == 1) {
+            return false
+        }
+        return (raw[1] & 0x80) != 0
+    }
+    if (raw[0] == 0xff && n >= 2 && (raw[1] & 0x80) != 0) {
+        return false
+    }
+    true
+}
+
+/// Reads a canonical signed SSH `mpint` body (without the 4-byte length prefix) (RFC 4251 §5).
+pub fn Cursor.read_mpint_raw(mut c: Cursor, data: [u8], max_len: u64) -> Vec<u8> fails { Error } {
+    let raw = c.read_string_slice(data, max_len)?
+    if (!is_canonical_mpint(raw)) {
+        fail .InvalidMpint
+    }
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() {
+        out.push(raw[i])
+    }
+    out
+}
+
+/// Reads a non-negative canonical SSH `mpint` and returns minimal unsigned big-endian magnitude bytes
+/// (empty for zero) (RFC 4251 §5).
+pub fn Cursor.read_mpint_unsigned(mut c: Cursor, data: [u8], max_len: u64) -> Vec<u8> fails { Error } {
+    let raw = c.read_string_slice(data, max_len)?
+    if (!is_canonical_mpint(raw)) {
+        fail .InvalidMpint
+    }
+    if (raw.len() == 0) {
+        return []
+    }
+    if ((raw[0] & 0x80) != 0) {
+        fail .NegativeMpint
+    }
+    let start: u64 = if (raw[0] == 0x00) { 1 } else { 0 }
+    let mag_len = raw.len() - start
+    let out = Vec.with_capacity<u8>(mag_len)
+    for i in start..raw.len() {
+        out.push(raw[i])
+    }
+    out
+}
+
+/// Reads a strictly positive canonical SSH `mpint` as minimal unsigned big-endian magnitude bytes
+/// (RFC 4251 §5).
+pub fn Cursor.read_mpint_positive(mut c: Cursor, data: [u8], max_len: u64) -> Vec<u8> fails { Error } {
+    let mag = c.read_mpint_unsigned(data, max_len)?
+    if (mag.len() == 0) {
+        fail .ZeroMpint
+    }
+    mag
+}
+
+/// Writes an SSH `byte` (RFC 4251 §5).
+pub fn write_byte(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(v)
+}
+
+/// Writes an SSH `boolean` as 0x00 or 0x01 (RFC 4251 §5).
+pub fn write_bool(mut out: std.bytes.Bytes, v: bool) {
+    if (v) {
+        out.push_byte(1)
+    } else {
+        out.push_byte(0)
+    }
+}
+
+/// Writes an SSH big-endian `uint32` (RFC 4251 §5).
+pub fn write_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+/// Writes an SSH big-endian `uint64` (RFC 4251 §5).
+pub fn write_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_be(v)
+}
+
+/// Writes an SSH `string` from raw bytes (RFC 4251 §5).
+pub fn write_string_bytes(mut out: std.bytes.Bytes, data: [u8]) fails { Error } {
+    if (data.len() > MAX_U32_LEN) {
+        fail .IntegerOverflow
+    }
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+/// Writes an SSH `string` from UTF-8 text (RFC 4251 §5).
+pub fn write_string_str(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    if (s.len() > MAX_U32_LEN) {
+        fail .IntegerOverflow
+    }
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+/// Writes an SSH `name-list` after validating every entry (RFC 4251 §5–6).
+pub fn write_name_list(mut out: std.bytes.Bytes, names: [str]) fails { Error } {
+    if (names.len() == 0) {
+        out.push_u32_be(0)
+        return
+    }
+    if (names.len() > MAX_NAME_LIST_COUNT) {
+        fail .LengthExceeded
+    }
+    let total_len: u64 = 0
+    for i in 0..names.len() {
+        let name = names[i]
+        let nlen = name.len()
+        if (nlen == 0 || nlen > MAX_NAME_LEN) {
+            fail .InvalidNameList
+        }
+        for j in 0..nlen {
+            if (!is_valid_name_byte(name.byte(j))) {
+                fail .InvalidNameList
+            }
+        }
+        if (i > 0) {
+            total_len += 1
+        }
+        total_len += nlen
+        if (total_len > MAX_NAME_LIST_LEN) {
+            fail .LengthExceeded
+        }
+    }
+    out.push_u32_be(total_len.to_u32())
+    for i in 0..names.len() {
+        if (i > 0) {
+            out.push_byte(0x2c)
+        }
+        out.push_str(names[i])
+    }
+}
+
+/// Writes a canonical signed SSH `mpint` from already-encoded two's-complement bytes (RFC 4251 §5).
+pub fn write_mpint_raw(mut out: std.bytes.Bytes, raw: [u8]) fails { Error } {
+    if (!is_canonical_mpint(raw)) {
+        fail .InvalidMpint
+    }
+    if (raw.len() > MAX_U32_LEN) {
+        fail .IntegerOverflow
+    }
+    out.push_u32_be(raw.len().to_u32())
+    out.push_bytes(raw)
+}
+
+/// Writes an unsigned big-endian integer magnitude as a canonical SSH `mpint` (RFC 4251 §5).
+pub fn write_mpint_unsigned(mut out: std.bytes.Bytes, mag: [u8]) fails { Error } {
+    let start: u64 = 0
+    while (start < mag.len() && mag[start] == 0x00) {
+        start += 1
+    }
+    if (start == mag.len()) {
+        out.push_u32_be(0)
+        return
+    }
+    let trimmed = mag[start..mag.len()]
+    let need_zero = (trimmed[0] & 0x80) != 0
+    let wire_len = trimmed.len() + if (need_zero) { 1 } else { 0 }
+    if (wire_len > MAX_U32_LEN) {
+        fail .IntegerOverflow
+    }
+    out.push_u32_be(wire_len.to_u32())
+    if (need_zero) {
+        out.push_byte(0x00)
+    }
+    out.push_bytes(trimmed)
+}

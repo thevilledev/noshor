@@ -1,0 +1,257 @@
+namespace core.transport
+
+/// SSH transport layer message numbers (RFC 4253 §11).
+pub const MSG_DISCONNECT: u8 = 1
+pub const MSG_IGNORE: u8 = 2
+pub const MSG_UNIMPLEMENTED: u8 = 3
+pub const MSG_DEBUG: u8 = 4
+
+/// Maximum UTF-8 byte length of a DISCONNECT description or DEBUG message.
+pub const MAX_DESCRIPTION_LEN: u64 = 1_024
+
+/// Maximum byte length of an RFC 3066 language tag in DISCONNECT / DEBUG.
+pub const MAX_LANGUAGE_TAG_LEN: u64 = 64
+
+/// Maximum data length of an SSH_MSG_IGNORE payload (`MAX_PAYLOAD_LEN - 5`).
+pub const MAX_IGNORE_DATA_LEN: u64 = 32_763
+
+/// Errors produced when encoding or decoding transport messages (RFC 4253 §11).
+@derive(Copy, Eq, Show)
+pub enum MessageError {
+    EmptyPayload
+    UnknownMessageType
+    WireError { err: core.wire.Error }
+    LengthExceeded
+}
+
+/// Reason codes for `SSH_MSG_DISCONNECT` (RFC 4253 §11.1).
+@derive(Copy, Eq, Show)
+pub enum DisconnectReason {
+    HostNotAllowedToConnect
+    ProtocolError
+    KeyExchangeFailed
+    Reserved
+    MacError
+    CompressionError
+    ServiceNotAvailable
+    ProtocolVersionNotSupported
+    HostKeyNotVerifiable
+    ConnectionLost
+    ByApplication
+    TooManyConnections
+    AuthCancelledByUser
+    NoMoreAuthMethodsAvailable
+    IllegalUserName
+    Unknown { code: u32 }
+}
+
+/// Converts a `DisconnectReason` to its wire `uint32` code (RFC 4253 §11.1).
+pub fn DisconnectReason.to_u32(r: DisconnectReason) -> u32 {
+    match (r) {
+        .HostNotAllowedToConnect => 1
+        .ProtocolError => 2
+        .KeyExchangeFailed => 3
+        .Reserved => 4
+        .MacError => 5
+        .CompressionError => 6
+        .ServiceNotAvailable => 7
+        .ProtocolVersionNotSupported => 8
+        .HostKeyNotVerifiable => 9
+        .ConnectionLost => 10
+        .ByApplication => 11
+        .TooManyConnections => 12
+        .AuthCancelledByUser => 13
+        .NoMoreAuthMethodsAvailable => 14
+        .IllegalUserName => 15
+        .Unknown { code } => code
+    }
+}
+
+/// Converts a wire `uint32` code to a `DisconnectReason` (RFC 4253 §11.1).
+pub fn DisconnectReason.from_u32(code: u32) -> DisconnectReason {
+    match (code) {
+        1 => .HostNotAllowedToConnect
+        2 => .ProtocolError
+        3 => .KeyExchangeFailed
+        4 => .Reserved
+        5 => .MacError
+        6 => .CompressionError
+        7 => .ServiceNotAvailable
+        8 => .ProtocolVersionNotSupported
+        9 => .HostKeyNotVerifiable
+        10 => .ConnectionLost
+        11 => .ByApplication
+        12 => .TooManyConnections
+        13 => .AuthCancelledByUser
+        14 => .NoMoreAuthMethodsAvailable
+        15 => .IllegalUserName
+        other => .Unknown { code: other }
+    }
+}
+
+/// `SSH_MSG_DISCONNECT` (message 1, RFC 4253 §11.1).
+@derive(Eq, Show)
+pub struct DisconnectMsg {
+    pub reason: DisconnectReason
+    pub description: str
+    pub language_tag: str
+}
+
+/// Returns a control-character-sanitized disconnect description for safe display (`SEC-5`).
+pub fn DisconnectMsg.safe_description(m: DisconnectMsg) -> str {
+    sanitize_peer_text(m.description)
+}
+
+/// `SSH_MSG_IGNORE` (message 2, RFC 4253 §11.2).
+@derive(Eq, Show)
+pub struct IgnoreMsg {
+    pub data: Vec<u8>
+}
+
+/// `SSH_MSG_UNIMPLEMENTED` (message 3, RFC 4253 §11.4).
+@derive(Copy, Eq, Show)
+pub struct UnimplementedMsg {
+    pub seq_num: u32
+}
+
+/// `SSH_MSG_DEBUG` (message 4, RFC 4253 §11.3).
+@derive(Eq, Show)
+pub struct DebugMsg {
+    pub always_display: bool
+    pub message: str
+    pub language_tag: str
+}
+
+/// Returns a control-character-sanitized debug message for safe display (`SEC-5`).
+pub fn DebugMsg.safe_message(m: DebugMsg) -> str {
+    sanitize_peer_text(m.message)
+}
+
+/// Decoded SSH transport-layer administrative message (RFC 4253 §11).
+@derive(Eq, Show)
+pub enum TransportMessage {
+    Disconnect { msg: DisconnectMsg }
+    Ignore { msg: IgnoreMsg }
+    Unimplemented { msg: UnimplementedMsg }
+    Debug { msg: DebugMsg }
+}
+
+/// Encodes `SSH_MSG_DISCONNECT` (RFC 4253 §11.1).
+pub fn encode_disconnect(msg: DisconnectMsg, mut out: std.bytes.Bytes) fails { MessageError } {
+    if (msg.description.len() > MAX_DESCRIPTION_LEN || msg.language_tag.len() > MAX_LANGUAGE_TAG_LEN) {
+        fail .LengthExceeded
+    }
+    core.wire.write_byte(mut out, MSG_DISCONNECT)
+    core.wire.write_u32(mut out, msg.reason.to_u32())
+    core.wire.write_string_str(mut out, msg.description) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_str(mut out, msg.language_tag) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Encodes `SSH_MSG_IGNORE` (RFC 4253 §11.2).
+pub fn encode_ignore(data: [u8], mut out: std.bytes.Bytes) fails { MessageError } {
+    if (data.len() > MAX_IGNORE_DATA_LEN) {
+        fail .LengthExceeded
+    }
+    core.wire.write_byte(mut out, MSG_IGNORE)
+    core.wire.write_string_bytes(mut out, data) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Encodes `SSH_MSG_UNIMPLEMENTED` (RFC 4253 §11.4).
+pub fn encode_unimplemented(seq_num: u32, mut out: std.bytes.Bytes) {
+    core.wire.write_byte(mut out, MSG_UNIMPLEMENTED)
+    core.wire.write_u32(mut out, seq_num)
+}
+
+/// Encodes `SSH_MSG_DEBUG` (RFC 4253 §11.3).
+pub fn encode_debug(msg: DebugMsg, mut out: std.bytes.Bytes) fails { MessageError } {
+    if (msg.message.len() > MAX_DESCRIPTION_LEN || msg.language_tag.len() > MAX_LANGUAGE_TAG_LEN) {
+        fail .LengthExceeded
+    }
+    core.wire.write_byte(mut out, MSG_DEBUG)
+    core.wire.write_bool(mut out, msg.always_display)
+    core.wire.write_string_str(mut out, msg.message) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_str(mut out, msg.language_tag) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Decodes a transport message (`DISCONNECT`, `IGNORE`, `UNIMPLEMENTED`, `DEBUG`) from a
+/// complete SSH packet payload, enforcing field size caps and rejecting trailing bytes (RFC 4253 §11).
+pub fn decode_message(payload: [u8]) -> TransportMessage fails { MessageError } {
+    if (payload.len() == 0) {
+        fail .EmptyPayload
+    }
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype == MSG_DISCONNECT) {
+        let code = c.read_u32(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        let desc = c.read_string_utf8(payload, MAX_DESCRIPTION_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        let lang = c.read_string_utf8(payload, MAX_LANGUAGE_TAG_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        c.finish(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        return .Disconnect {
+            msg: DisconnectMsg {
+                reason: DisconnectReason.from_u32(code)
+                description: move desc
+                language_tag: move lang
+            }
+        }
+    }
+    if (mtype == MSG_IGNORE) {
+        let data = c.read_string_bytes(payload, MAX_IGNORE_DATA_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        c.finish(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        return .Ignore { msg: IgnoreMsg { data: move data } }
+    }
+    if (mtype == MSG_UNIMPLEMENTED) {
+        let seq_num = c.read_u32(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        c.finish(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        return .Unimplemented { msg: UnimplementedMsg { seq_num: seq_num } }
+    }
+    if (mtype == MSG_DEBUG) {
+        let always_display = c.read_bool(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        let message = c.read_string_utf8(payload, MAX_DESCRIPTION_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        let lang = c.read_string_utf8(payload, MAX_LANGUAGE_TAG_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        c.finish(payload) catch {
+            e => fail .WireError { err: e }
+        }
+        return .Debug {
+            msg: DebugMsg {
+                always_display: always_display
+                message: move message
+                language_tag: move lang
+            }
+        }
+    }
+    fail .UnknownMessageType
+}

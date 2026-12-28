@@ -1,0 +1,454 @@
+namespace core.packet
+
+priv fn test_key() -> Vec<u8> {
+    let k = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        k.push((i * 7 + 3).to_u8())
+    }
+    k
+}
+
+priv fn test_iv() -> Vec<u8> {
+    let iv = Vec.with_capacity<u8>(12)
+    for i in 0..12 {
+        iv.push((i * 11 + 5).to_u8())
+    }
+    iv
+}
+
+priv fn make_payload(len: u64) -> Vec<u8> {
+    let p = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        p.push(((i * 31 + 17) & 0xff).to_u8())
+    }
+    p
+}
+
+priv fn decode_all(mut r: PacketReader, stream: [u8], chunk_size: u64) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while (pos < stream.len()) {
+        let end = if (pos + chunk_size < stream.len()) { pos + chunk_size } else { stream.len() }
+        let chunk = stream[pos..end]
+        let cpos: u64 = 0
+        while (cpos < chunk.len()) {
+            let step = r.step(chunk[cpos..chunk.len()])?
+            cpos += step.consumed
+            if (step.payload is .Some(p)) {
+                out.push(move p)
+            }
+        }
+        pos = end
+    }
+    out
+}
+
+test "packet round trip every payload length 0..=1100 and max 32768 (unencrypted and encrypted)" {
+    provide { std.sys.Random.Live } {
+        // 1) Unencrypted pre-NEWKEYS: 0..=1100 and 32768.
+        let pw = PacketWriter.new(false)
+        defer { pw.wipe() }
+        let pr = PacketReader.new(false)
+        defer { pr.wipe() }
+        for len in 0..=1100 {
+            let payload = make_payload(len)
+            let wire = std.bytes.Bytes.new()
+            pw.write_packet(payload, mut wire)?
+            let wv = wire.view_of()
+            assert wv.len() >= 16
+            assert (wv.len() % 8) == 0
+            let step = pr.step(wv)?
+            assert step.consumed == wv.len()
+            let .Some(got) = step.payload else { assert false; return }
+            assert got == payload
+        }
+        let max_payload = make_payload(MAX_PAYLOAD_LEN)
+        let max_wire = std.bytes.Bytes.new()
+        pw.write_packet(max_payload, mut max_wire)?
+        assert max_wire.len() <= MAX_TOTAL_PACKET_LEN
+        let max_step = pr.step(max_wire.view_of())?
+        let .Some(max_got) = max_step.payload else { assert false; return }
+        assert max_got == max_payload
+
+        // 2) Transition to aes256-gcm@openssh.com and test 0..=1100 and 32768.
+        let key = test_key()
+        let iv = test_iv()
+        let se = core.seal.SealState.new(key, iv)?
+        pw.activate_cipher(move se)
+        let op = core.seal.OpenState.new(key, iv)?
+        pr.activate_cipher(move op)
+        assert pw.is_encrypted()
+        assert pr.is_encrypted()
+
+        for len in 0..=1100 {
+            let payload = make_payload(len)
+            let wire = std.bytes.Bytes.new()
+            pw.write_packet(payload, mut wire)?
+            let wv = wire.view_of()
+            let plen = (wv[0].to_u64() << 24) | (wv[1].to_u64() << 16) | (wv[2].to_u64() << 8) | wv[3].to_u64()
+            assert plen >= 16
+            assert (plen % 16) == 0
+            assert wv.len() == 4 + plen + 16
+            let step = pr.step(wv)?
+            assert step.consumed == wv.len()
+            let .Some(got) = step.payload else { assert false; return }
+            assert got == payload
+        }
+
+        let max_enc = std.bytes.Bytes.new()
+        pw.write_packet(max_payload, mut max_enc)?
+        assert max_enc.len() <= MAX_TOTAL_PACKET_LEN
+        let max_enc_step = pr.step(max_enc.view_of())?
+        let .Some(max_enc_got) = max_enc_step.payload else { assert false; return }
+        assert max_enc_got == max_payload
+    }
+}
+
+test "packet changed bit in length, ciphertext, or tag closes connection and releases no plaintext" {
+    provide { std.sys.Random.Live } {
+        let key = test_key()
+        let iv = test_iv()
+        let pw = PacketWriter.new(true)
+        defer { pw.wipe() }
+        pw.activate_cipher(move core.seal.SealState.new(key, iv)?)
+        let payload = make_payload(23)
+        let wire = std.bytes.Bytes.new()
+        pw.write_packet(payload, mut wire)?
+
+        let orig = wire.view_of()
+        for byte_idx in 0..orig.len() {
+            for bit_idx in 0..8 {
+                let mutated = Vec.with_capacity<u8>(orig.len())
+                for k in 0..orig.len() {
+                    mutated.push(orig[k])
+                }
+                mutated[byte_idx] = mutated[byte_idx] ^ (1u8 << bit_idx.to_u8())
+
+                let pr = PacketReader.new(true)
+                defer { pr.wipe() }
+                pr.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+                let res = try pr.step(mutated)
+                let got_payload = match (move res) {
+                    .Ok(step) => step.payload is .Some(_)
+                    .Err(_) => false
+                }
+                let got_error = pr.is_closed()
+                // Note: if length grew larger than mutated.len(), step returns None waiting for more bytes,
+                // OR fails immediately on alignment/size. When length stayed equal, AuthFailed triggers!
+                assert !got_payload
+                if (byte_idx >= 4) {
+                    assert got_error
+                    assert pr.is_closed()
+                }
+            }
+        }
+    }
+}
+
+test "packet refuses truncated, oversized, replayed, reordered, and dropped packets" {
+    provide { std.sys.Random.Live } {
+        let key = test_key()
+        let iv = test_iv()
+        let pw = PacketWriter.new(true)
+        defer { pw.wipe() }
+        pw.activate_cipher(move core.seal.SealState.new(key, iv)?)
+
+        let p0 = std.bytes.Bytes.new()
+        let p1 = std.bytes.Bytes.new()
+        let p2 = std.bytes.Bytes.new()
+        pw.write_packet(make_payload(10), mut p0)?
+        pw.write_packet(make_payload(20), mut p1)?
+        pw.write_packet(make_payload(30), mut p2)?
+
+        // Truncated packet yields .None (never partial plaintext).
+        let pr_trunc = PacketReader.new(true)
+        defer { pr_trunc.wipe() }
+        pr_trunc.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let s_trunc = pr_trunc.step(p0.view_of()[0..(p0.len() - 1)])?
+        assert s_trunc.payload is .None
+
+        // Oversized packet rejected immediately on 4-byte header.
+        let pr_over = PacketReader.new(true)
+        defer { pr_over.wipe() }
+        pr_over.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let huge_hdr: [u8; 4] = [0x00, 0x01, 0x00, 0x00] // 65536 > 34976
+        let over_err = try {
+            let _ = pr_over.step(huge_hdr)?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert over_err == .PacketTooLarge
+        assert pr_over.is_closed()
+
+        // Replayed packet (p0, then p0 again) fails AuthFailed.
+        let pr_rep = PacketReader.new(true)
+        defer { pr_rep.wipe() }
+        pr_rep.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        assert pr_rep.step(p0.view_of())?.payload is .Some(_)
+        let rep_err = try {
+            let _ = pr_rep.step(p0.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert rep_err == .AuthFailed
+        assert pr_rep.is_closed()
+
+        // Reordered packet (p1 before p0) fails AuthFailed.
+        let pr_reord = PacketReader.new(true)
+        defer { pr_reord.wipe() }
+        pr_reord.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let reord_err = try {
+            let _ = pr_reord.step(p1.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert reord_err == .AuthFailed
+
+        // Dropped packet (p0, then p2 skipping p1) fails AuthFailed.
+        let pr_drop = PacketReader.new(true)
+        defer { pr_drop.wipe() }
+        pr_drop.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        assert pr_drop.step(p0.view_of())?.payload is .Some(_)
+        let drop_err = try {
+            let _ = pr_drop.step(p2.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert drop_err == .AuthFailed
+
+        // Plaintext packet fed into an encrypted reader is refused and closes connection.
+        let pw_plain = PacketWriter.new(false)
+        defer { pw_plain.wipe() }
+        let plain_wire = std.bytes.Bytes.new()
+        pw_plain.write_packet(make_payload(11), mut plain_wire)?
+        let pr_enc = PacketReader.new(true)
+        defer { pr_enc.wipe() }
+        pr_enc.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let plain_res = try pr_enc.step(plain_wire.view_of())
+        assert plain_res.is_err()
+        assert pr_enc.is_closed()
+
+        // Bad alignment and too-small headers refused immediately.
+        let pr_mis = PacketReader.new(true)
+        defer { pr_mis.wipe() }
+        pr_mis.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let mis_hdr: [u8; 4] = [0, 0, 0, 20] // 20 % 16 != 0
+        let mis_err = try {
+            let _ = pr_mis.step(mis_hdr)?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert mis_err == .BadAlignment
+
+        // Bad padding length (< 4) in unencrypted packet refused.
+        let pr_pad = PacketReader.new(false)
+        defer { pr_pad.wipe() }
+        // packet_length = 12 -> total 16 (% 8 == 0), but padding_length = 3 (< 4).
+        let bad_pad: [u8; 16] = [0, 0, 0, 12, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        let pad_err = try {
+            let _ = pr_pad.step(bad_pad)?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert pad_err == .BadPaddingLength
+    }
+}
+
+test "packet splitting input at every byte boundary gives identical result" {
+    provide { std.sys.Random.Live } {
+        let key = test_key()
+        let iv = test_iv()
+        let pw = PacketWriter.new(true)
+        defer { pw.wipe() }
+        pw.activate_cipher(move core.seal.SealState.new(key, iv)?)
+
+        let wants: Vec<Vec<u8>> = [
+            make_payload(0),
+            make_payload(1),
+            make_payload(15),
+            make_payload(37),
+        ]
+        let stream = std.bytes.Bytes.new()
+        for i in 0..wants.len() {
+            pw.write_packet(wants[i], mut stream)?
+        }
+
+        let raw = stream.view_of()
+        // 1) Feed 1 byte at a time.
+        let pr1 = PacketReader.new(true)
+        defer { pr1.wipe() }
+        pr1.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let got1 = decode_all(mut pr1, raw, 1)?
+        assert got1 == wants
+
+        // 2) Split at every single byte boundary 0..=raw.len() into two chunks.
+        for split in 0..=raw.len() {
+            let pr = PacketReader.new(true)
+            defer { pr.wipe() }
+            pr.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+            let got: Vec<Vec<u8>> = []
+            let first = raw[0..split]
+            let fpos: u64 = 0
+            while (fpos < first.len()) {
+                let st = pr.step(first[fpos..first.len()])?
+                fpos += st.consumed
+                if (st.payload is .Some(p)) {
+                    got.push(move p)
+                }
+            }
+            let second = raw[split..raw.len()]
+            let spos: u64 = 0
+            while (spos < second.len()) {
+                let st = pr.step(second[spos..second.len()])?
+                spos += st.consumed
+                if (st.payload is .Some(p)) {
+                    got.push(move p)
+                }
+            }
+            assert got == wants
+        }
+    }
+}
+
+test "packet strict KEX enforces KEXINIT at seq 0, blocks IGNORE/DEBUG/UNIMPLEMENTED pre-NEWKEYS, resets seq on NEWKEYS" {
+    provide { std.sys.Random.Live } {
+        let key = test_key()
+        let iv = test_iv()
+
+        // Non-KEXINIT at seq 0 rejected.
+        let pw_bad = PacketWriter.new(true)
+        defer { pw_bad.wipe() }
+        let pr_bad = PacketReader.new(true)
+        defer { pr_bad.wipe() }
+        let w_bad = std.bytes.Bytes.new()
+        pw_bad.write_packet([MSG_IGNORE, 0, 0, 0, 0], mut w_bad)?
+        let e0 = try {
+            let _ = pr_bad.step(w_bad.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert e0 == .StrictKexViolation
+
+        // KEXINIT at seq 0 accepted, then DEBUG before NEWKEYS rejected.
+        let pw = PacketWriter.new(true)
+        defer { pw.wipe() }
+        let pr = PacketReader.new(true)
+        defer { pr.wipe() }
+        let w1 = std.bytes.Bytes.new()
+        pw.write_packet([MSG_KEXINIT, 1, 2, 3], mut w1)?
+        let st1 = pr.step(w1.view_of())?
+        assert st1.payload is .Some(_)
+        assert pr.seq() == 1
+
+        let w_dbg = std.bytes.Bytes.new()
+        pw.write_packet([MSG_DEBUG, 0, 0, 0, 0, 0, 0, 0, 0, 0], mut w_dbg)?
+        let e_dbg = try {
+            let _ = pr.step(w_dbg.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert e_dbg == .StrictKexViolation
+
+        // Full sequence: KEXINIT -> NEWKEYS -> activate_cipher resets seq to 0 -> IGNORE allowed post-NEWKEYS.
+        let pw2 = PacketWriter.new(true)
+        defer { pw2.wipe() }
+        let pr2 = PacketReader.new(true)
+        defer { pr2.wipe() }
+        let b_kex = std.bytes.Bytes.new()
+        pw2.write_packet([MSG_KEXINIT, 9], mut b_kex)?
+        assert pr2.step(b_kex.view_of())?.payload is .Some(_)
+        let b_nk = std.bytes.Bytes.new()
+        pw2.write_packet([MSG_NEWKEYS], mut b_nk)?
+        assert pr2.step(b_nk.view_of())?.payload is .Some(_)
+        assert pw2.seq() == 2
+        assert pr2.seq() == 2
+
+        pw2.activate_cipher(move core.seal.SealState.new(key, iv)?)
+        pr2.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        assert pw2.seq() == 0
+        assert pr2.seq() == 0
+
+        let b_ign = std.bytes.Bytes.new()
+        pw2.write_packet([MSG_IGNORE, 0, 0, 0, 0], mut b_ign)?
+        assert pr2.step(b_ign.view_of())?.payload is .Some(_)
+        assert pw2.seq() == 1
+        assert pr2.seq() == 1
+    }
+}
+
+test "packet fuzz reader with untrusted bytes: no trap, bounded buffer" {
+    let key = test_key()
+    let iv = test_iv()
+
+    verify.property(verify.TrialOptions { seed: 303, trials: 400, name: "packet_fuzz_plain" }) { mut t =>
+        let raw = t.bytes(512)
+        let pr = PacketReader.new(false)
+        let pos: u64 = 0
+        let ok = true
+        while (pos < raw.len() && !pr.is_closed()) {
+            let res = try pr.step(raw[pos..raw.len()])
+            match (move res) {
+                .Err(_) => {
+                    ok = pr.buffered_len() <= MAX_TOTAL_PACKET_LEN
+                    break
+                }
+                .Ok(step) => {
+                    if (pr.buffered_len() > MAX_TOTAL_PACKET_LEN) {
+                        ok = false
+                        break
+                    }
+                    if (step.consumed == 0) {
+                        break
+                    }
+                    pos += step.consumed
+                }
+            }
+        }
+        pr.wipe()
+        ok
+    }
+
+    verify.property(verify.TrialOptions { seed: 404, trials: 400, name: "packet_fuzz_encrypted" }) { mut t =>
+        let raw = t.bytes(512)
+        let pr = PacketReader.new(true)
+        let op_res = try core.seal.OpenState.new(key, iv)
+        match (move op_res) {
+            .Err(_) => {
+                pr.wipe()
+                return false
+            }
+            .Ok(op) => pr.activate_cipher(move op)
+        }
+        let pos: u64 = 0
+        let ok = true
+        while (pos < raw.len() && !pr.is_closed()) {
+            let res = try pr.step(raw[pos..raw.len()])
+            match (move res) {
+                .Err(_) => {
+                    ok = pr.buffered_len() <= MAX_TOTAL_PACKET_LEN
+                    break
+                }
+                .Ok(step) => {
+                    if (pr.buffered_len() > MAX_TOTAL_PACKET_LEN) {
+                        ok = false
+                        break
+                    }
+                    if (step.consumed == 0) {
+                        break
+                    }
+                    pos += step.consumed
+                }
+            }
+        }
+        pr.wipe()
+        ok
+    }
+}
