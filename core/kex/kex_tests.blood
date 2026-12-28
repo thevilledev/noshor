@@ -184,6 +184,75 @@ test "negotiation selects first client match and gives actionable errors on mism
     assert res_no_strict.is_err()
 }
 
+test "cross-paired strict KEX markers are rejected" {
+    let cookie: [u8; 16] = [9; 16]
+    let client_std = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-c"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let server_openssh = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-s-v00@openssh.com"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let r1 = try negotiate(client_std, server_openssh, .Client, Policy.default(), true)
+    assert r1.is_err()
+
+    let client_openssh = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-c-v00@openssh.com"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let server_std = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-s"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let r2 = try negotiate(client_openssh, server_std, .Client, Policy.default(), true)
+    assert r2.is_err()
+}
+
 test "fixed RFC 10042 transcript: mlkem1024nistp384-sha384 matches tools/gen_kex_transcripts.py" {
     let v_c = std.bytes.of_str("SSH-2.0-noshor_0.1.0")
     let v_s = std.bytes.of_str("SSH-2.0-noshor_0.1.0")

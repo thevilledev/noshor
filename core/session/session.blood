@@ -24,6 +24,7 @@ pub enum Error {
     PeerDisconnected { reason: core.transport.DisconnectReason, description: str }
     MissingServerHostKey
     MessageFailed { err: core.transport.MessageError }
+    RekeyLimitExceeded
 }
 
 /// Information about the server's cryptographically verified host key presented to
@@ -204,6 +205,10 @@ pub linear struct Session {
     pending_open: OptOpen
     server_host_keys: ServerHostKeys
     strict_kex_active: bool
+    rekey: core.transport.RekeyTracker
+    last_now_secs: u64
+    pending_recv_wire_bytes: u64
+    expect_ext_info: bool
 }
 
 /// Creates a new sans-I/O SSH client session.
@@ -237,6 +242,10 @@ pub fn Session.new_client(version: str, policy: core.kex.Policy) -> Session fail
         pending_open: .None
         server_host_keys: ServerHostKeys.empty()
         strict_kex_active: policy.require_strict_kex
+        rekey: core.transport.RekeyTracker.new(0)
+        last_now_secs: 0
+        pending_recv_wire_bytes: 0
+        expect_ext_info: false
     }
 }
 
@@ -279,6 +288,10 @@ pub fn Session.new_server(
         pending_open: .None
         server_host_keys: move host_keys
         strict_kex_active: policy.require_strict_kex
+        rekey: core.transport.RekeyTracker.new(0)
+        last_now_secs: 0
+        pending_recv_wire_bytes: 0
+        expect_ext_info: false
     }
 }
 
@@ -290,6 +303,7 @@ pub fn Session.session_id(s: Session) -> [u8] from { s } { s.session_id.view_of(
 pub fn Session.negotiated(s: Session) -> Option<core.kex.Negotiated> { s.negotiated }
 pub fn Session.writer_seq(s: Session) -> u32 { s.writer.seq() }
 pub fn Session.reader_seq(s: Session) -> u32 { s.reader.seq() }
+pub fn Session.rekey_tracker(s: Session) -> core.transport.RekeyTracker { s.rekey }
 
 /// Wipes all active, pending, and ephemeral secrets and consumes the linear `Session`.
 pub fn Session.wipe(move s: Session) {
@@ -318,6 +332,10 @@ pub fn Session.wipe(move s: Session) {
         pending_open,
         server_host_keys,
         strict_kex_active: _,
+        rekey: _,
+        last_now_secs: _,
+        pending_recv_wire_bytes: _,
+        expect_ext_info: _,
     } = move s
     writer.wipe()
     reader.wipe()
@@ -339,6 +357,19 @@ priv fn Session.close_and_clear_pending(mut s: Session) {
     wipe_opt_open(move po)
 }
 
+/// Truncates a wire `SSH_MSG_DISCONNECT` description to `MAX_DESCRIPTION_LEN` bytes
+/// on a valid UTF-8 character boundary so large diagnostics never suppress `DISCONNECT`.
+priv fn truncate_disconnect_description(desc: str) -> str {
+    if (desc.len() <= core.transport.MAX_DESCRIPTION_LEN) {
+        return desc.clone()
+    }
+    let cut = core.transport.MAX_DESCRIPTION_LEN
+    while (cut > 0 && (desc.byte(cut) & 0xc0) == 0x80) {
+        cut -= 1
+    }
+    desc[0..cut].clone()
+}
+
 /// Sends `SSH_MSG_DISCONNECT` best-effort and closes the session.
 priv fn Session.send_disconnect_and_close(
     mut s: Session,
@@ -349,7 +380,7 @@ priv fn Session.send_disconnect_and_close(
     let payload = std.bytes.Bytes.with_capacity(64)
     let msg = core.transport.DisconnectMsg {
         reason: reason
-        description: description.clone()
+        description: truncate_disconnect_description(description)
         language_tag: ""
     }
     let enc_ok = match (try core.transport.encode_disconnect(msg, mut payload)) {
@@ -429,6 +460,33 @@ pub fn Session.initiate_rekey(mut s: Session, mut out: std.bytes.Bytes)
     s.phase = .RekeyWaitPeerKexInit
 }
 
+/// Advances the session's monotonic clock (in seconds) and enforces KEX-12 rekey limits:
+/// initiates rekey on soft triggers (1 GiB, 1 hour, 2^31 packets) and disconnects with
+/// `SSH_DISCONNECT_KEY_EXCHANGE_FAILED` on hard ceilings (2 GiB, 2^31 + 2^16 packets,
+/// or 60 s stalled rekey).
+pub fn Session.tick(mut s: Session, now_secs: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Random } fails { Error }
+{
+    if (now_secs > s.last_now_secs) {
+        s.last_now_secs = now_secs
+    }
+    if (s.phase == .Closed || !s.initial_kex_done) {
+        return
+    }
+    match (s.rekey.check(s.last_now_secs)) {
+        .Ok => {}
+        .SoftTrigger => {
+            if (s.phase == .Established) {
+                s.initiate_rekey(mut out)?
+            }
+        }
+        .HardLimitExceeded => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "rekey hard limit exceeded", mut out)
+            fail .RekeyLimitExceeded
+        }
+    }
+}
+
 /// Encrypts and frames an upper-layer SSH payload packet into `out`.
 /// Forbidden before initial handshake completes, during rekey, or while awaiting host-key approval.
 pub fn Session.send_payload(mut s: Session, payload: [u8], mut out: std.bytes.Bytes)
@@ -446,10 +504,24 @@ pub fn Session.send_payload(mut s: Session, payload: [u8], mut out: std.bytes.By
         }
         fail .InvalidState
     }
+    let before = out.len()
     s.writer.write_packet(payload, mut out) catch {
         e => {
             s.close_and_clear_pending()
             fail .PacketFailed { err: e }
+        }
+    }
+    let wire_bytes = out.len() - before
+    match (s.rekey.record_send(wire_bytes, s.last_now_secs)) {
+        .Ok => {}
+        .SoftTrigger => {
+            if (s.phase == .Established) {
+                s.initiate_rekey(mut out)?
+            }
+        }
+        .HardLimitExceeded => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "rekey hard limit exceeded", mut out)
+            fail .RekeyLimitExceeded
         }
     }
 }
@@ -479,6 +551,7 @@ pub fn Session.approve_host_key(mut s: Session, mut out: std.bytes.Bytes)
         }
     }
     s.writer.activate_cipher(move seal_state)
+    s.rekey.on_send_newkeys(s.last_now_secs)
     s.phase = .WaitPeerNewKeys
 }
 
@@ -707,6 +780,7 @@ priv fn Session.handle_hybrid_init(
         }
     }
     s.writer.activate_cipher(move seal)
+    s.rekey.on_send_newkeys(s.last_now_secs)
     let old_open = std.mem.replace(mut s.pending_open, .Some { state: move open })
     wipe_opt_open(move old_open)
 
@@ -891,6 +965,7 @@ priv fn Session.handle_hybrid_reply(
             }
         }
         s.writer.activate_cipher(move seal)
+        s.rekey.on_send_newkeys(s.last_now_secs)
         s.phase = .WaitPeerNewKeys
     }
 }
@@ -938,7 +1013,8 @@ priv fn Session.dispatch_packet(
             s.send_disconnect_and_close(.ProtocolError, "non-KEX message before initial NEWKEYS", mut out)
             fail .UnexpectedMessage { msg_type: mtype }
         }
-        // Validate syntax and ignore cleanly.
+        // Validate syntax and ignore cleanly. Any packet after initial NEWKEYS ends the EXT_INFO window.
+        s.expect_ext_info = false
         let _ = core.transport.decode_message(payload.view_of()) catch {
             e => {
                 s.send_disconnect_and_close(.ProtocolError, "malformed transport message", mut out)
@@ -972,6 +1048,7 @@ priv fn Session.dispatch_packet(
         }
         .RekeyWaitPeerKexInit => {
             if (mtype == core.kex.MSG_KEXINIT) {
+                s.expect_ext_info = false
                 // Simultaneous rekey: we already sent our KEXINIT; negotiate immediately!
                 let pki = core.kex.decode_kexinit(payload.view_of()) catch {
                     e => {
@@ -982,13 +1059,21 @@ priv fn Session.dispatch_packet(
                 s.peer_kexinit = .Some(move pki)
                 s.peer_kexinit_bytes = move payload
                 s.start_kex_after_kexinit(false, mut out)?
-            } else {
-                // Peer data sent before peer saw our rekey KEXINIT is still valid under current inbound key.
-                if (mtype == core.kex.MSG_EXT_INFO) {
+            } else if (mtype == core.kex.MSG_NEWKEYS || mtype == core.kex.MSG_KEX_HYBRID_INIT || mtype == core.kex.MSG_KEX_HYBRID_REPLY) {
+                s.send_disconnect_and_close(.ProtocolError, "unexpected KEX message while awaiting rekey KEXINIT", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            } else if (mtype == core.kex.MSG_EXT_INFO) {
+                if (s.expect_ext_info) {
+                    s.expect_ext_info = false
                     events.push(.ExtInfo { payload: move payload })
                 } else {
-                    events.push(.Payload { data: move payload })
+                    s.send_disconnect_and_close(.ProtocolError, "unexpected SSH_MSG_EXT_INFO", mut out)
+                    fail .UnexpectedMessage { msg_type: mtype }
                 }
+            } else {
+                s.expect_ext_info = false
+                // Peer data sent before peer saw our rekey KEXINIT is still valid under current inbound key.
+                events.push(.Payload { data: move payload })
             }
         }
         .WaitHybridInit => {
@@ -1019,8 +1104,10 @@ priv fn Session.dispatch_packet(
                 }
             }
             s.reader.activate_cipher(move open_state)
+            s.rekey.on_recv_newkeys(s.last_now_secs)
             let was_initial = !s.initial_kex_done
             s.initial_kex_done = true
+            s.expect_ext_info = was_initial
             s.key_generation += 1
             s.phase = .Established
             let .Some(neg) = s.negotiated else {
@@ -1043,6 +1130,7 @@ priv fn Session.dispatch_packet(
         }
         .Established => {
             if (mtype == core.kex.MSG_KEXINIT) {
+                s.expect_ext_info = false
                 // Peer-initiated rekey: send our rekey KEXINIT and negotiate.
                 let pki = core.kex.decode_kexinit(payload.view_of()) catch {
                     e => {
@@ -1055,11 +1143,18 @@ priv fn Session.dispatch_packet(
                 s.send_kexinit(false, mut out)?
                 s.start_kex_after_kexinit(false, mut out)?
             } else if (mtype == core.kex.MSG_EXT_INFO) {
-                events.push(.ExtInfo { payload: move payload })
+                if (s.expect_ext_info) {
+                    s.expect_ext_info = false
+                    events.push(.ExtInfo { payload: move payload })
+                } else {
+                    s.send_disconnect_and_close(.ProtocolError, "unexpected SSH_MSG_EXT_INFO", mut out)
+                    fail .UnexpectedMessage { msg_type: mtype }
+                }
             } else if (mtype == core.kex.MSG_NEWKEYS || mtype == core.kex.MSG_KEX_HYBRID_INIT || mtype == core.kex.MSG_KEX_HYBRID_REPLY) {
                 s.send_disconnect_and_close(.ProtocolError, "unexpected KEX message outside key exchange", mut out)
                 fail .UnexpectedMessage { msg_type: mtype }
             } else {
+                s.expect_ext_info = false
                 events.push(.Payload { data: move payload })
             }
         }
@@ -1125,8 +1220,24 @@ pub fn Session.feed(
             }
         }
         pos += pstep.consumed
+        s.pending_recv_wire_bytes += pstep.consumed
         if (pstep.payload is .Some(payload)) {
+            let wire_bytes = s.pending_recv_wire_bytes
+            s.pending_recv_wire_bytes = 0
+            let was_encrypted = s.initial_kex_done
+            let is_newkeys = payload.len() > 0 && payload[0] == core.kex.MSG_NEWKEYS
+            if (was_encrypted && !is_newkeys) {
+                if (s.rekey.record_recv(wire_bytes, s.last_now_secs) == .HardLimitExceeded) {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "rekey hard limit exceeded", mut out)
+                    fail .RekeyLimitExceeded
+                }
+            }
             s.dispatch_packet(move payload, mut out, mut events)?
+            if (was_encrypted && !is_newkeys && s.phase == .Established) {
+                if (s.rekey.check(s.last_now_secs) == .SoftTrigger) {
+                    s.initiate_rekey(mut out)?
+                }
+            }
         } else if (pstep.consumed == 0) {
             break
         }

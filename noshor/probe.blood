@@ -326,9 +326,160 @@ priv fn emit_probe_failure(
     1
 }
 
-/// Executes `noshor probe`. Returns exit code 0 only if the handshake and host signature succeeded.
+/// Default overall handshake deadline for `noshor probe`: 10 seconds.
+pub const PROBE_TIMEOUT_NS: u64 = 10_000_000_000
+
+@derive(Copy)
+priv enum PollWait {
+    Ready
+    TimedOut
+    Failed
+}
+
+@derive(Copy)
+priv enum SendOutcome {
+    Sent
+    TimedOut
+    Failed
+}
+
+@derive(Copy)
+priv enum RecvOutcome {
+    Data { n: u64 }
+    Closed
+    TimedOut
+    Failed
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if (now >= deadline_ns) {
+        .None
+    } else {
+        .Some(deadline_ns - now)
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match (err.kind) {
+        .WouldBlock => true
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn wait_ready(
+    mut poller: std.sys.Poller,
+    raw_fd: i32,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> PollWait needs { std.sys.Poll, std.sys.Clock } {
+    let token = std.sys.Token { raw: 1 }
+    if ((try std.sys.Poll.modify(mut poller, raw_fd, token, interest)).is_err()) {
+        if ((try std.sys.Poll.register(mut poller, raw_fd, token, interest)).is_err()) {
+            return .Failed
+        }
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    while (true) {
+        let rem = match (remaining_ns(deadline_ns)) {
+            .Some(r) => r
+            .None => return .TimedOut
+        }
+        let n = match (try std.sys.Poll.wait(mut poller, mut evs, .Some(rem))) {
+            .Ok(got) => got
+            .Err(_) => return .Failed
+        }
+        if (n > 0) {
+            return .Ready
+        }
+        if (!poller.was_interrupted()) {
+            return .TimedOut
+        }
+    }
+    .TimedOut
+}
+
+priv fn send_all_deadline(
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    tx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> SendOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let offset: u64 = 0
+    while (offset < tx.len()) {
+        let f = std.os.from_raw(raw_fd)
+        let res = try std.sys.Net.send_from(f, tx, offset)
+        let _ = std.os.into_raw(move f)
+        match (res) {
+            .Ok(n) => {
+                if (n == 0) {
+                    return .Failed
+                }
+                offset += n
+            }
+            .Err(err) => {
+                if (is_retryable(err)) {
+                    match (wait_ready(mut poller, raw_fd, std.sys.Interest.of(.Writable), deadline_ns)) {
+                        .Ready => {}
+                        .TimedOut => return .TimedOut
+                        .Failed => return .Failed
+                    }
+                } else {
+                    return .Failed
+                }
+            }
+        }
+    }
+    .Sent
+}
+
+priv fn recv_some_deadline(
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    mut rx: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> RecvOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while (true) {
+        let f = std.os.from_raw(raw_fd)
+        let res = try std.sys.Net.recv_upto(f, mut rx, max_bytes)
+        let _ = std.os.into_raw(move f)
+        match (res) {
+            .Ok(n) => {
+                if (n == 0) {
+                    return .Closed
+                }
+                return .Data { n: n }
+            }
+            .Err(err) => {
+                if (is_retryable(err)) {
+                    match (wait_ready(mut poller, raw_fd, std.sys.Interest.of(.Readable), deadline_ns)) {
+                        .Ready => {}
+                        .TimedOut => return .TimedOut
+                        .Failed => return .Failed
+                    }
+                } else {
+                    return .Failed
+                }
+            }
+        }
+    }
+    .TimedOut
+}
+
+/// Executes `noshor probe` with the default 10-second handshake deadline.
 pub fn run_probe(opts: ProbeOptions) -> u8
-    needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns }
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    run_probe_with_timeout(opts, PROBE_TIMEOUT_NS)?
+}
+
+/// Executes `noshor probe` with an explicit handshake deadline in nanoseconds.
+/// Returns exit code 0 only if the handshake and host signature succeeded before timeout.
+pub fn run_probe_with_timeout(opts: ProbeOptions, timeout_ns: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let addr = match (resolve_target(opts.host, opts.port)) {
@@ -336,13 +487,36 @@ pub fn run_probe(opts: ProbeOptions) -> u8
         .None => return emit_probe_failure(opts, "could not resolve host '${opts.host}'", [], [])?
     }
 
-    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    let connect_secs = (timeout_ns / 1_000_000_000).to_i64()
+    let connect_nsecs = (timeout_ns % 1_000_000_000).to_i64()
+    let timeout = std.os.Timespec { sec: connect_secs, nsec: connect_nsecs }
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
     let fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
         .Ok(f) => f
         .Err(_) => return emit_probe_failure(opts, "failed to connect to ${opts.host}:${opts.port}", [], [])?
     }
-    defer {
+    if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
         let _closed = match (try std.sys.Net.close(move fd)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        return emit_probe_failure(opts, "failed to configure non-blocking socket", [], [])?
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let closing = std.os.from_raw(raw_fd)
+        let _closed = match (try std.sys.Net.close(move closing)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p
+        .Err(_) => return emit_probe_failure(opts, "failed to open socket poller", [], [])?
+    }
+    defer {
+        let _closed = match (try std.sys.Poll.close(mut poller)) {
             .Ok(_) => true
             .Err(_) => false
         }
@@ -366,8 +540,10 @@ pub fn run_probe(opts: ProbeOptions) -> u8
         return emit_probe_failure(opts, "failed to start SSH banner exchange", [], [])?
     }
     if (out.len() > 0) {
-        if ((try std.sys.Net.send(fd, out.view_of())).is_err()) {
-            return emit_probe_failure(opts, "failed to send SSH banner", [], [])?
+        match (send_all_deadline(raw_fd, mut poller, out, deadline_ns)) {
+            .Sent => {}
+            .TimedOut => return emit_probe_failure(opts, "timed out sending SSH banner to ${opts.host}:${opts.port}", [], [])?
+            .Failed => return emit_probe_failure(opts, "failed to send SSH banner", [], [])?
         }
         out.clear()
     }
@@ -377,12 +553,11 @@ pub fn run_probe(opts: ProbeOptions) -> u8
     while (total_reads < 128) {
         total_reads += 1
         rx.clear()
-        let n = match (try std.sys.Net.recv_upto(fd, mut rx, 16384)) {
-            .Ok(got) => got
-            .Err(_) => return emit_probe_failure(opts, "connection read error during SSH handshake", [], [])?
-        }
-        if (n == 0) {
-            return emit_probe_failure(opts, "server closed connection before key exchange completed", [], [])?
+        match (recv_some_deadline(raw_fd, mut poller, mut rx, 16384, deadline_ns)) {
+            .Data { n: _ } => {}
+            .Closed => return emit_probe_failure(opts, "server closed connection before key exchange completed", [], [])?
+            .TimedOut => return emit_probe_failure(opts, "timed out waiting for SSH handshake from ${opts.host}:${opts.port}", [], [])?
+            .Failed => return emit_probe_failure(opts, "connection read error during SSH handshake", [], [])?
         }
 
         let res = match (try session.feed(rx.view_of(), mut out)) {
@@ -390,10 +565,7 @@ pub fn run_probe(opts: ProbeOptions) -> u8
             .Err(e) => {
                 // Flush any DISCONNECT packet queued by session before returning error.
                 if (out.len() > 0) {
-                    let _sent = match (try std.sys.Net.send(fd, out.view_of())) {
-                        .Ok(_) => true
-                        .Err(_) => false
-                    }
+                    let _ = send_all_deadline(raw_fd, mut poller, out, deadline_ns)
                     out.clear()
                 }
                 let (emsg, co, so) = describe_session_error(e)
@@ -403,8 +575,10 @@ pub fn run_probe(opts: ProbeOptions) -> u8
 
         // Flush any outbound handshake packets (KEXINIT, HYBRID_INIT).
         if (out.len() > 0) {
-            if ((try std.sys.Net.send(fd, out.view_of())).is_err()) {
-                return emit_probe_failure(opts, "failed to send SSH handshake packet", [], [])?
+            match (send_all_deadline(raw_fd, mut poller, out, deadline_ns)) {
+                .Sent => {}
+                .TimedOut => return emit_probe_failure(opts, "timed out sending SSH handshake packet to ${opts.host}:${opts.port}", [], [])?
+                .Failed => return emit_probe_failure(opts, "failed to send SSH handshake packet", [], [])?
             }
             out.clear()
         }
@@ -418,10 +592,7 @@ pub fn run_probe(opts: ProbeOptions) -> u8
                     .Err(_) => false
                 }
                 if (out.len() > 0) {
-                    let _sent = match (try std.sys.Net.send(fd, out.view_of())) {
-                        .Ok(_) => true
-                        .Err(_) => false
-                    }
+                    let _ = send_all_deadline(raw_fd, mut poller, out, deadline_ns)
                     out.clear()
                 }
                 let rendered = format_probe_success(opts, info)

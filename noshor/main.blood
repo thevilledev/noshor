@@ -4,7 +4,7 @@ pub const VERSION: str = "0.1.0"
 
 /// Entry point for the noshor SSH client, server, and key tool.
 pub fn main() -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let args = std.os.args()
