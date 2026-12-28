@@ -1,0 +1,347 @@
+namespace core.sftp
+
+test "codec round-trips all SFTP v3 requests and responses" {
+    let attrs = FileAttrs {
+        size: .Some(123_456)
+        uid_gid: .Some((1000, 1000))
+        permissions: .Some(S_IFREG | 0o644)
+        acmodtime: .Some((1_700_000_000, 1_700_000_123))
+    }
+    let h: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+    let reqs: Vec<Request> = [
+        .Init { version: 3 }
+        .Open { id: 1, filename: "/test.bin", pflags: SSH_FXF_READ | SSH_FXF_CREAT, attrs: attrs }
+        .Close { id: 2, handle: h.clone() }
+        .Read { id: 3, handle: h.clone(), offset: 65_536, len: 32_768 }
+        .Write { id: 4, handle: h.clone(), offset: 0, data: [10u8, 20u8, 30u8] }
+        .Lstat { id: 5, path: "/a/b" }
+        .Fstat { id: 6, handle: h.clone() }
+        .Setstat { id: 7, path: "/a/b", attrs: attrs }
+        .Fsetstat { id: 8, handle: h.clone(), attrs: FileAttrs.empty() }
+        .Opendir { id: 9, path: "/dir" }
+        .Readdir { id: 10, handle: h.clone() }
+        .Remove { id: 11, filename: "/old" }
+        .Mkdir { id: 12, path: "/newdir", attrs: FileAttrs.empty() }
+        .Rmdir { id: 13, path: "/olddir" }
+        .Realpath { id: 14, path: "." }
+        .Stat { id: 15, path: "/x" }
+        .Rename { id: 16, oldpath: "/a", newpath: "/b" }
+    ]
+
+    for i in 0..reqs.len() {
+        let framed = encode_request(reqs[i].clone())?
+        let dec = FrameDecoder.new()
+        dec.push(framed.view_of())?
+        let .Some(body) = dec.next_frame()? else { fail SftpError.PacketTooSmall }
+        let got = decode_request_body(body.view_of())?
+        assert got == reqs[i]
+    }
+
+    let entries: Vec<NameEntry> = [
+        NameEntry { filename: "hello.txt", longname: "-rw-r--r-- 1 u g 5 Jan 1 00:00 hello.txt", attrs: attrs }
+    ]
+    let resps: Vec<Response> = [
+        .Version { version: 3 }
+        .Status { id: 1, code: SSH_FX_OK, message: "ok", language: "en" }
+        .Handle { id: 2, handle: h.clone() }
+        .Data { id: 3, data: [99u8, 98u8, 97u8] }
+        .Name { id: 4, entries: move entries }
+        .Attrs { id: 5, attrs: attrs }
+    ]
+
+    for i in 0..resps.len() {
+        let framed = encode_response(resps[i].clone())?
+        let dec = FrameDecoder.new()
+        dec.push(framed.view_of())?
+        let .Some(body) = dec.next_frame()? else { fail SftpError.PacketTooSmall }
+        let got = decode_response_body(body.view_of())?
+        assert got == resps[i]
+    }
+}
+
+test "FrameDecoder reassembles byte-by-byte and rejects bad lengths" {
+    let framed = encode_request(.Stat { id: 42, path: "/hello" })?
+    let dec = FrameDecoder.new()
+    let got: Option<Vec<u8>> = .None
+    for i in 0..framed.len() {
+        dec.push(framed.view_of()[i..(i + 1)])?
+        if (i + 1 < framed.len()) {
+            assert dec.next_frame()?.is_none()
+        } else {
+            got = dec.next_frame()?
+        }
+    }
+    let .Some(body) = got else { fail SftpError.PacketTooSmall }
+    assert decode_request_body(body.view_of())? == .Stat { id: 42, path: "/hello" }
+
+    // Zero length frame rejected.
+    let d0 = FrameDecoder.new()
+    d0.push([0u8, 0u8, 0u8, 0u8])?
+    assert (try d0.next_frame()).is_err()
+
+    // Huge length frame (0xFFFF_FFFF) rejected before waiting or allocating.
+    let d1 = FrameDecoder.new()
+    d1.push([0xffu8, 0xffu8, 0xffu8, 0xffu8])?
+    assert (try d1.next_frame()).is_err()
+
+    // Length just above MAX_PACKET_LEN rejected.
+    let d2 = FrameDecoder.new()
+    let too_big = (MAX_PACKET_LEN + 1).to_u32()
+    d2.push([
+        ((too_big >> 24) & 0xff).to_u8(),
+        ((too_big >> 16) & 0xff).to_u8(),
+        ((too_big >> 8) & 0xff).to_u8(),
+        (too_big & 0xff).to_u8(),
+    ])?
+    assert (try d2.next_frame()).is_err()
+}
+
+test "validate_untrusted_entry_name rejects hostile server names and accepts safe names" {
+    // Safe names
+    validate_untrusted_entry_name("file.txt")?
+    validate_untrusted_entry_name("..hidden")?
+    validate_untrusted_entry_name(".gitignore")?
+    validate_untrusted_entry_name("my file (1).tar.gz")?
+
+    // Hostile names
+    let bad: Vec<str> = [
+        ""
+        "."
+        ".."
+        "/etc/passwd"
+        "a/b"
+        "a\\b"
+        "../escape"
+        "foo\x00bar"
+        "foo\nbar"
+        "foo\rbar"
+        "foo\tbar"
+        "\x1b[31mred"
+        "del\x7fchar"
+    ]
+    for i in 0..bad.len() {
+        assert (try validate_untrusted_entry_name(bad[i])).is_err()
+    }
+
+    // Over-length name (> 255 bytes)
+    let long_name = std.bytes.Bytes.with_capacity(256)
+    for _i in 0..256 {
+        long_name.push_byte(0x61)
+    }
+    let long_str = std.bytes.to_str(long_name.view_of())?
+    assert (try validate_untrusted_entry_name(long_str)).is_err()
+}
+
+priv fn make_pattern(len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        v.push(((i * 31 + 17) & 0xff).to_u8())
+    }
+    move v
+}
+
+test "in-memory pipelined SFTP client/server transfers all boundary sizes" {
+    provide { std.sys.Random.Live } {
+    let sizes: Vec<u64> = [0, 1, 32_767, 32_768, 32_769, 65_535, 65_536, 65_537, 200_000]
+    for si in 0..sizes.len() {
+        let total = sizes[si]
+        let payload = make_pattern(total)
+
+        let cli = SftpClient.new(8)?
+        let srv = SftpServer.new(8)?
+
+        // Handshake
+        let init_pkt = cli.start_init()?
+        let srv_out: Vec<u8> = []
+        let sevs = srv.feed(init_pkt.view_of(), mut srv_out)?
+        assert sevs.len() == 1
+        let cevs = cli.feed(srv_out.view_of())?
+        assert cevs.len() == 1
+        assert cli.is_ready()
+        assert srv.is_ready()
+
+        // Open
+        let (_oid, open_pkt) = cli.send_open("/data.bin", SSH_FXF_READ, FileAttrs.empty())?
+        srv_out.clear()
+        let oevs = srv.feed(open_pkt.view_of(), mut srv_out)?
+        assert oevs.len() == 1
+        let handle = srv.alloc_handle(1, .File)?
+        match (oevs[0]) {
+            .Request { req: .Open { id, filename: _, pflags: _, attrs: _ } } => {
+                push_response(mut srv_out, .Handle { id: id, handle: handle.clone() })?
+            }
+            _ => { assert false }
+        }
+        let h_evs = cli.feed(srv_out.view_of())?
+        assert h_evs.len() == 1
+        let remote_handle: Vec<u8> = match (h_evs[0]) {
+            .Response { id: _, kind: _, resp: .Handle { id: _, handle: rh } } => rh.clone()
+            _ => {
+                assert false
+                []
+            }
+        }
+
+        // Pipelined reads across multiple chunks
+        let received: Vec<u8> = []
+        let next_off: u64 = 0
+        let done = false
+        while (!done) {
+            let wire_c2s: Vec<u8> = []
+            while (cli.can_send() && (next_off < total || (total == 0 && cli.in_flight() == 0))) {
+                let want: u32 = if (total == 0) {
+                    DEFAULT_CHUNK_SIZE
+                } else {
+                    let rem = total - next_off
+                    if (rem > DEFAULT_CHUNK_SIZE.to_u64()) { DEFAULT_CHUNK_SIZE } else { rem.to_u32() }
+                }
+                let (_rid, rpkt) = cli.send_read(remote_handle.view_of(), next_off, want)?
+                for k in 0..rpkt.len() { wire_c2s.push(rpkt[k]) }
+                if (total == 0) {
+                    break
+                }
+                next_off += want.to_u64()
+            }
+            // Send one trailing read to observe EOF after last chunk if not empty
+            if (total > 0 && next_off == total && cli.in_flight() == 0) {
+                let (_rid, rpkt) = cli.send_read(remote_handle.view_of(), next_off, DEFAULT_CHUNK_SIZE)?
+                for k in 0..rpkt.len() { wire_c2s.push(rpkt[k]) }
+            }
+
+            srv_out.clear()
+            let revs = srv.feed(wire_c2s.view_of(), mut srv_out)?
+            for ri in 0..revs.len() {
+                match (revs[ri]) {
+                    .Request { req: .Read { id, handle: rh, offset, len } } => {
+                        assert srv.lookup_handle(rh.view_of()).is_some()
+                        if (offset >= total) {
+                            push_status(mut srv_out, id, SSH_FX_EOF, "eof")?
+                        } else {
+                            let end = if (offset + len.to_u64() > total) { total } else { offset + len.to_u64() }
+                            push_response(mut srv_out, .Data { id: id, data: payload.view_of()[offset..end].to_vec() })?
+                        }
+                    }
+                    _ => { assert false }
+                }
+            }
+            let r_cevs = cli.feed(srv_out.view_of())?
+            for ci in 0..r_cevs.len() {
+                match (r_cevs[ci]) {
+                    .Response { id: _, kind: _, resp: .Data { id: _, data } } => {
+                        for k in 0..data.len() { received.push(data[k]) }
+                    }
+                    .Response { id: _, kind: _, resp: .Status { id: _, code, message: _, language: _ } } => {
+                        assert code == SSH_FX_EOF
+                        done = true
+                    }
+                    _ => { assert false }
+                }
+            }
+        }
+        assert received == payload
+
+        // Close
+        let (_cid, cpkt) = cli.send_close(remote_handle.view_of())?
+        srv_out.clear()
+        let cevs2 = srv.feed(cpkt.view_of(), mut srv_out)?
+        assert cevs2.len() == 1
+        assert srv.release_handle(remote_handle.view_of()).is_some()
+        assert srv.open_handle_count() == 0
+    }
+    }
+}
+
+test "hostile server responses rejected by SftpClient" {
+    provide { std.sys.Random.Live } {
+    // Unknown request ID
+    let cli = SftpClient.new(4)?
+    let _ = cli.start_init()?
+    let _ = cli.feed(encode_response(.Version { version: 3 })?.view_of())?
+    let (_id, _) = cli.send_stat("/a")?
+    let bad_id = encode_response(.Status { id: 999, code: SSH_FX_OK, message: "", language: "" })?
+    assert (try cli.feed(bad_id.view_of())).is_err()
+
+    // Response type mismatch (DATA for STAT)
+    let cli2 = SftpClient.new(4)?
+    let _ = cli2.start_init()?
+    let _ = cli2.feed(encode_response(.Version { version: 3 })?.view_of())?
+    let (id2, _) = cli2.send_stat("/a")?
+    let wrong_type = encode_response(.Data { id: id2, data: [1u8, 2u8] })?
+    assert (try cli2.feed(wrong_type.view_of())).is_err()
+
+    // Oversized DATA exceeding requested READ length
+    let cli3 = SftpClient.new(4)?
+    let _ = cli3.start_init()?
+    let _ = cli3.feed(encode_response(.Version { version: 3 })?.view_of())?
+    let (id3, _) = cli3.send_read([1u8], 0, 4)?
+    let too_much = encode_response(.Data { id: id3, data: [1u8, 2u8, 3u8, 4u8, 5u8] })?
+    assert (try cli3.feed(too_much.view_of())).is_err()
+
+    // Unsupported version
+    let cli4 = SftpClient.new(4)?
+    let _ = cli4.start_init()?
+    let bad_ver = encode_response(.Version { version: 6 })?
+    assert (try cli4.feed(bad_ver.view_of())).is_err()
+
+    // Unknown packet type
+    let bad_body: Vec<u8> = [250u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_response_body(bad_body.view_of())).is_err()
+    }
+}
+
+test "hostile client packets rejected by SftpServer" {
+    provide { std.sys.Random.Live } {
+    // Non-INIT before INIT
+    let srv = SftpServer.new(4)?
+    let out: Vec<u8> = []
+    let stat_pkt = encode_request(.Stat { id: 1, path: "/" })?
+    assert (try srv.feed(stat_pkt.view_of(), mut out)).is_err()
+
+    // Duplicate INIT
+    let srv2 = SftpServer.new(2)?
+    let out2: Vec<u8> = []
+    let init_pkt = encode_request(.Init { version: 3 })?
+    let _ = srv2.feed(init_pkt.view_of(), mut out2)?
+    assert (try srv2.feed(init_pkt.view_of(), mut out2)).is_err()
+
+    // Handle exhaustion
+    let srv3 = SftpServer.new(2)?
+    let _h1 = srv3.alloc_handle(1, .File)?
+    let _h2 = srv3.alloc_handle(2, .Dir)?
+    assert (try srv3.alloc_handle(3, .File)).is_err()
+    assert srv3.lookup_handle([0xdeu8, 0xadu8]).is_none()
+
+    // Huge READ length clamped to MAX_DATA_LEN
+    let srv4 = SftpServer.new(4)?
+    let out4: Vec<u8> = []
+    let _ = srv4.feed(encode_request(.Init { version: 3 })?.view_of(), mut out4)?
+    out4.clear()
+    let huge_read = encode_request(.Read { id: 7, handle: [1u8], offset: 0, len: 0xffff_ffff })?
+    let evs = srv4.feed(huge_read.view_of(), mut out4)?
+    assert evs.len() == 1
+    match (evs[0]) {
+        .Request { req: .Read { id: _, handle: _, offset: _, len } } => {
+            assert len.to_u64() == MAX_DATA_LEN
+        }
+        _ => { assert false }
+    }
+
+    // Unsupported op (EXTENDED) gets automatic SSH_FX_OP_UNSUPPORTED response
+    out4.clear()
+    let ext_body: Vec<u8> = [SSH_FXP_EXTENDED, 0u8, 0u8, 0u8, 9u8]
+    let ext_framed = frame_packet(ext_body.view_of())?
+    let ext_evs = srv4.feed(ext_framed.view_of(), mut out4)?
+    assert ext_evs.is_empty()
+    let dec = FrameDecoder.new()
+    dec.push(out4.view_of())?
+    let .Some(rbody) = dec.next_frame()? else { fail SftpError.PacketTooSmall }
+    match (decode_response_body(rbody.view_of())?) {
+        .Status { id, code, message: _, language: _ } => {
+            assert id == 9
+            assert code == SSH_FX_OP_UNSUPPORTED
+        }
+        _ => { assert false }
+    }
+    }
+}

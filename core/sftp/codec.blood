@@ -1,0 +1,806 @@
+/// Pure sans-I/O SFTP v3 (`draft-ietf-secsh-filexfer-02`) wire codec, packet framing,
+/// and untrusted filename validation.
+///
+/// Security invariants:
+/// - Every length prefix from a peer is checked against hard upper bounds BEFORE allocating or slicing.
+/// - No peer input can cause a trap, integer overflow, or unbounded allocation.
+/// - Peer error/longname strings are sanitized when displayed.
+/// - Untrusted directory entry names from remote servers are strictly validated against
+///   path traversal, absolute paths, separators, NUL, and control characters.
+namespace core.sftp
+
+/// SFTP protocol version implemented (`draft-ietf-secsh-filexfer-02`).
+pub const SFTP_VERSION: u32 = 3
+
+// SFTP v3 packet type constants (draft-ietf-secsh-filexfer-02 §3).
+pub const SSH_FXP_INIT: u8 = 1
+pub const SSH_FXP_VERSION: u8 = 2
+pub const SSH_FXP_OPEN: u8 = 3
+pub const SSH_FXP_CLOSE: u8 = 4
+pub const SSH_FXP_READ: u8 = 5
+pub const SSH_FXP_WRITE: u8 = 6
+pub const SSH_FXP_LSTAT: u8 = 7
+pub const SSH_FXP_FSTAT: u8 = 8
+pub const SSH_FXP_SETSTAT: u8 = 9
+pub const SSH_FXP_FSETSTAT: u8 = 10
+pub const SSH_FXP_OPENDIR: u8 = 11
+pub const SSH_FXP_READDIR: u8 = 12
+pub const SSH_FXP_REMOVE: u8 = 13
+pub const SSH_FXP_MKDIR: u8 = 14
+pub const SSH_FXP_RMDIR: u8 = 15
+pub const SSH_FXP_REALPATH: u8 = 16
+pub const SSH_FXP_STAT: u8 = 17
+pub const SSH_FXP_RENAME: u8 = 18
+pub const SSH_FXP_READLINK: u8 = 19
+pub const SSH_FXP_SYMLINK: u8 = 20
+pub const SSH_FXP_STATUS: u8 = 101
+pub const SSH_FXP_HANDLE: u8 = 102
+pub const SSH_FXP_DATA: u8 = 103
+pub const SSH_FXP_NAME: u8 = 104
+pub const SSH_FXP_ATTRS: u8 = 105
+pub const SSH_FXP_EXTENDED: u8 = 200
+pub const SSH_FXP_EXTENDED_REPLY: u8 = 201
+
+// SFTP v3 status codes (draft-ietf-secsh-filexfer-02 §7).
+pub const SSH_FX_OK: u32 = 0
+pub const SSH_FX_EOF: u32 = 1
+pub const SSH_FX_NO_SUCH_FILE: u32 = 2
+pub const SSH_FX_PERMISSION_DENIED: u32 = 3
+pub const SSH_FX_FAILURE: u32 = 4
+pub const SSH_FX_BAD_MESSAGE: u32 = 5
+pub const SSH_FX_NO_CONNECTION: u32 = 6
+pub const SSH_FX_CONNECTION_LOST: u32 = 7
+pub const SSH_FX_OP_UNSUPPORTED: u32 = 8
+
+// SFTP v3 file open flags (draft-ietf-secsh-filexfer-02 §6.3).
+pub const SSH_FXF_READ: u32 = 0x0000_0001
+pub const SSH_FXF_WRITE: u32 = 0x0000_0002
+pub const SSH_FXF_APPEND: u32 = 0x0000_0004
+pub const SSH_FXF_CREAT: u32 = 0x0000_0008
+pub const SSH_FXF_TRUNC: u32 = 0x0000_0010
+pub const SSH_FXF_EXCL: u32 = 0x0000_0020
+
+// SFTP v3 attribute bitmask flags (draft-ietf-secsh-filexfer-02 §5).
+pub const ATTR_SIZE: u32 = 0x0000_0001
+pub const ATTR_UIDGID: u32 = 0x0000_0002
+pub const ATTR_PERMISSIONS: u32 = 0x0000_0004
+pub const ATTR_ACMODTIME: u32 = 0x0000_0008
+pub const ATTR_EXTENDED: u32 = 0x8000_0000
+
+// POSIX file type mode bits used in SFTP `permissions`.
+pub const S_IFMT: u32 = 0o170000
+pub const S_IFDIR: u32 = 0o040000
+pub const S_IFREG: u32 = 0o100000
+pub const S_IFLNK: u32 = 0o120000
+
+// Strict protocol bounds.
+pub const MAX_PACKET_LEN: u64 = 262_144
+pub const MAX_DATA_LEN: u64 = 65_536
+pub const DEFAULT_CHUNK_SIZE: u32 = 32_768
+pub const MAX_HANDLE_LEN: u64 = 256
+pub const MAX_PATH_LEN: u64 = 4_096
+pub const MAX_ENTRY_NAME_LEN: u64 = 255
+pub const MAX_ERROR_MSG_LEN: u64 = 1_024
+pub const MAX_LONGNAME_LEN: u64 = 1_024
+pub const MAX_NAME_ENTRIES: u64 = 1_024
+pub const MAX_EXTENDED_COUNT: u64 = 32
+pub const MAX_EXTENDED_STR_LEN: u64 = 1_024
+pub const MAX_FRAME_BUFFER: u64 = 524_288
+pub const DEFAULT_MAX_IN_FLIGHT: u64 = 32
+pub const DEFAULT_MAX_OPEN_HANDLES: u64 = 64
+
+/// Errors returned by the SFTP v3 codec and state machines.
+@derive(Eq, Show)
+pub enum SftpError {
+    WireError { err: core.wire.Error }
+    PacketTooSmall
+    PacketTooLarge { len: u64 }
+    BufferFull
+    InvalidPacketType { ptype: u8 }
+    InvalidHandle
+    TooManyInFlight
+    TooManyHandles
+    UnexpectedPacket { ptype: u8 }
+    UnknownRequestId { id: u32 }
+    ResponseTypeMismatch { id: u32, ptype: u8 }
+    UnsupportedVersion { version: u32 }
+    NotInitialized
+    AlreadyInitialized
+    InvalidEntryName { reason: str }
+    TooManyEntries
+    StateFailed
+}
+
+/// SFTP v3 file attributes (`draft-ietf-secsh-filexfer-02` §5).
+@derive(Copy, Eq, Show)
+pub struct FileAttrs {
+    pub size: Option<u64>
+    pub uid_gid: Option<(u32, u32)>
+    pub permissions: Option<u32>
+    pub acmodtime: Option<(u32, u32)>
+}
+
+/// Returns empty `FileAttrs` (flags = 0).
+pub fn FileAttrs.empty() -> FileAttrs {
+    FileAttrs {
+        size: .None
+        uid_gid: .None
+        permissions: .None
+        acmodtime: .None
+    }
+}
+
+/// Returns true if `permissions` indicates a directory (`S_IFDIR`).
+pub fn FileAttrs.is_dir(a: FileAttrs) -> bool {
+    match (a.permissions) {
+        .Some(p) => (p & S_IFMT) == S_IFDIR
+        .None => false
+    }
+}
+
+/// Returns true if `permissions` indicates a regular file (`S_IFREG`).
+pub fn FileAttrs.is_regular(a: FileAttrs) -> bool {
+    match (a.permissions) {
+        .Some(p) => (p & S_IFMT) == S_IFREG
+        .None => false
+    }
+}
+
+/// Returns true if `permissions` indicates a symbolic link (`S_IFLNK`).
+pub fn FileAttrs.is_symlink(a: FileAttrs) -> bool {
+    match (a.permissions) {
+        .Some(p) => (p & S_IFMT) == S_IFLNK
+        .None => false
+    }
+}
+
+/// A single entry in an `SSH_FXP_NAME` response (`draft-ietf-secsh-filexfer-02` §7).
+@derive(Eq, Show)
+pub struct NameEntry {
+    pub filename: str
+    pub longname: str
+    pub attrs: FileAttrs
+}
+
+/// Client-to-server SFTP v3 request packet.
+@derive(Eq, Show)
+pub enum Request {
+    Init { version: u32 }
+    Open { id: u32, filename: str, pflags: u32, attrs: FileAttrs }
+    Close { id: u32, handle: Vec<u8> }
+    Read { id: u32, handle: Vec<u8>, offset: u64, len: u32 }
+    Write { id: u32, handle: Vec<u8>, offset: u64, data: Vec<u8> }
+    Lstat { id: u32, path: str }
+    Fstat { id: u32, handle: Vec<u8> }
+    Setstat { id: u32, path: str, attrs: FileAttrs }
+    Fsetstat { id: u32, handle: Vec<u8>, attrs: FileAttrs }
+    Opendir { id: u32, path: str }
+    Readdir { id: u32, handle: Vec<u8> }
+    Remove { id: u32, filename: str }
+    Mkdir { id: u32, path: str, attrs: FileAttrs }
+    Rmdir { id: u32, path: str }
+    Realpath { id: u32, path: str }
+    Stat { id: u32, path: str }
+    Rename { id: u32, oldpath: str, newpath: str }
+    Unsupported { id: u32, ptype: u8 }
+}
+
+/// Server-to-client SFTP v3 response packet.
+@derive(Eq, Show)
+pub enum Response {
+    Version { version: u32 }
+    Status { id: u32, code: u32, message: str, language: str }
+    Handle { id: u32, handle: Vec<u8> }
+    Data { id: u32, data: Vec<u8> }
+    Name { id: u32, entries: Vec<NameEntry> }
+    Attrs { id: u32, attrs: FileAttrs }
+}
+
+/// Returns a short human-readable description for an SFTP v3 status code.
+pub fn status_code_name(code: u32) -> str {
+    if (code == SSH_FX_OK) { return "ok" }
+    if (code == SSH_FX_EOF) { return "end of file" }
+    if (code == SSH_FX_NO_SUCH_FILE) { return "no such file" }
+    if (code == SSH_FX_PERMISSION_DENIED) { return "permission denied" }
+    if (code == SSH_FX_FAILURE) { return "failure" }
+    if (code == SSH_FX_BAD_MESSAGE) { return "bad message" }
+    if (code == SSH_FX_NO_CONNECTION) { return "no connection" }
+    if (code == SSH_FX_CONNECTION_LOST) { return "connection lost" }
+    if (code == SSH_FX_OP_UNSUPPORTED) { return "operation unsupported" }
+    "unknown status ($code)"
+}
+
+/// Validates a single untrusted directory entry name returned by a remote SFTP server.
+///
+/// Refuses:
+/// - empty names
+/// - `"."` and `".."`
+/// - names exceeding `MAX_ENTRY_NAME_LEN` (255 bytes)
+/// - absolute paths or any path separator (`/` or `\`)
+/// - NUL (`0x00`) or ASCII control characters (`< 0x20` or `0x7f`)
+pub fn validate_untrusted_entry_name(name: str) fails { SftpError } {
+    if (name.is_empty()) {
+        fail .InvalidEntryName { reason: "empty entry name" }
+    }
+    if (name.len() > MAX_ENTRY_NAME_LEN) {
+        fail .InvalidEntryName { reason: "entry name exceeds 255 bytes" }
+    }
+    if (name == "." || name == "..") {
+        fail .InvalidEntryName { reason: "dot entry name '$name' is forbidden" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b == 0x00) {
+            fail .InvalidEntryName { reason: "NUL byte in entry name" }
+        }
+        if (b == 0x2f || b == 0x5c) {
+            fail .InvalidEntryName { reason: "path separator in entry name" }
+        }
+        if (b < 0x20 || b == 0x7f) {
+            fail .InvalidEntryName { reason: "control character in entry name" }
+        }
+    }
+}
+
+/// Encodes `FileAttrs` into `out` per `draft-ietf-secsh-filexfer-02` §5.
+pub fn write_attrs(mut out: std.bytes.Bytes, attrs: FileAttrs) {
+    let flags: u32 = 0
+    if (attrs.size.is_some()) { flags = flags | ATTR_SIZE }
+    if (attrs.uid_gid.is_some()) { flags = flags | ATTR_UIDGID }
+    if (attrs.permissions.is_some()) { flags = flags | ATTR_PERMISSIONS }
+    if (attrs.acmodtime.is_some()) { flags = flags | ATTR_ACMODTIME }
+    core.wire.write_u32(mut out, flags)
+    if (attrs.size is .Some(sz)) {
+        core.wire.write_u64(mut out, sz)
+    }
+    if (attrs.uid_gid is .Some((uid, gid))) {
+        core.wire.write_u32(mut out, uid)
+        core.wire.write_u32(mut out, gid)
+    }
+    if (attrs.permissions is .Some(perm)) {
+        core.wire.write_u32(mut out, perm)
+    }
+    if (attrs.acmodtime is .Some((atime, mtime))) {
+        core.wire.write_u32(mut out, atime)
+        core.wire.write_u32(mut out, mtime)
+    }
+}
+
+/// Decodes `FileAttrs` from `data` at `cur` per `draft-ietf-secsh-filexfer-02` §5.
+/// Boundedly skips any `ATTR_EXTENDED` pairs.
+pub fn read_attrs(mut cur: core.wire.Cursor, data: [u8]) -> FileAttrs fails { SftpError } {
+    let flags = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+    let size: Option<u64> = if ((flags & ATTR_SIZE) != 0) {
+        let s = cur.read_u64(data) catch { e => fail .WireError { err: e } }
+        .Some(s)
+    } else {
+        .None
+    }
+    let uid_gid: Option<(u32, u32)> = if ((flags & ATTR_UIDGID) != 0) {
+        let u = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        let g = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        .Some((u, g))
+    } else {
+        .None
+    }
+    let permissions: Option<u32> = if ((flags & ATTR_PERMISSIONS) != 0) {
+        let p = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        .Some(p)
+    } else {
+        .None
+    }
+    let acmodtime: Option<(u32, u32)> = if ((flags & ATTR_ACMODTIME) != 0) {
+        let a = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        let m = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        .Some((a, m))
+    } else {
+        .None
+    }
+    if ((flags & ATTR_EXTENDED) != 0) {
+        let count = cur.read_u32(data) catch { e => fail .WireError { err: e } }
+        if (count.to_u64() > MAX_EXTENDED_COUNT) {
+            fail .WireError { err: .LengthExceeded }
+        }
+        for _i in 0..count.to_u64() {
+            let _k = cur.read_string_slice(data, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+            let _v = cur.read_string_slice(data, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+        }
+    }
+    FileAttrs {
+        size: size
+        uid_gid: uid_gid
+        permissions: permissions
+        acmodtime: acmodtime
+    }
+}
+
+/// Wraps a raw SFTP packet body (`type || payload`) with its 4-byte big-endian length prefix.
+pub fn frame_packet(body: [u8]) -> Vec<u8> fails { SftpError } {
+    if (body.len() == 0) {
+        fail .PacketTooSmall
+    }
+    if (body.len() > MAX_PACKET_LEN) {
+        fail .PacketTooLarge { len: body.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + body.len())
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Appends a framed SFTP packet (`uint32 len || body`) directly into `dst`.
+pub fn push_framed_packet(mut dst: Vec<u8>, body: [u8]) fails { SftpError } {
+    if (body.len() == 0) {
+        fail .PacketTooSmall
+    }
+    if (body.len() > MAX_PACKET_LEN) {
+        fail .PacketTooLarge { len: body.len() }
+    }
+    let n = body.len().to_u32()
+    dst.push(((n >> 24) & 0xff).to_u8())
+    dst.push(((n >> 16) & 0xff).to_u8())
+    dst.push(((n >> 8) & 0xff).to_u8())
+    dst.push((n & 0xff).to_u8())
+    for i in 0..body.len() {
+        dst.push(body[i])
+    }
+}
+
+/// Encodes a client-to-server `Request` as a framed SFTP v3 packet (`uint32 len || byte type || payload`).
+pub fn encode_request(req: Request) -> Vec<u8> fails { SftpError } {
+    let body = std.bytes.Bytes.new()
+    match (req) {
+        .Init { version } => {
+            core.wire.write_byte(mut body, SSH_FXP_INIT)
+            core.wire.write_u32(mut body, version)
+        }
+        .Open { id, filename, pflags, attrs } => {
+            if (filename.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_OPEN)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, filename) catch { e => fail .WireError { err: e } }
+            core.wire.write_u32(mut body, pflags)
+            write_attrs(mut body, attrs)
+        }
+        .Close { id, handle } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_CLOSE)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Read { id, handle, offset, len } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_READ)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+            core.wire.write_u64(mut body, offset)
+            core.wire.write_u32(mut body, len)
+        }
+        .Write { id, handle, offset, data } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            if (data.len() > MAX_DATA_LEN) { fail .PacketTooLarge { len: data.len() } }
+            core.wire.write_byte(mut body, SSH_FXP_WRITE)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+            core.wire.write_u64(mut body, offset)
+            core.wire.write_string_bytes(mut body, data.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Lstat { id, path } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_LSTAT)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+        }
+        .Fstat { id, handle } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_FSTAT)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Setstat { id, path, attrs } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_SETSTAT)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+            write_attrs(mut body, attrs)
+        }
+        .Fsetstat { id, handle, attrs } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_FSETSTAT)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+            write_attrs(mut body, attrs)
+        }
+        .Opendir { id, path } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_OPENDIR)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+        }
+        .Readdir { id, handle } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_READDIR)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Remove { id, filename } => {
+            if (filename.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_REMOVE)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, filename) catch { e => fail .WireError { err: e } }
+        }
+        .Mkdir { id, path, attrs } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_MKDIR)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+            write_attrs(mut body, attrs)
+        }
+        .Rmdir { id, path } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_RMDIR)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+        }
+        .Realpath { id, path } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_REALPATH)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+        }
+        .Stat { id, path } => {
+            if (path.len() > MAX_PATH_LEN) { fail .WireError { err: .LengthExceeded } }
+            core.wire.write_byte(mut body, SSH_FXP_STAT)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, path) catch { e => fail .WireError { err: e } }
+        }
+        .Rename { id, oldpath, newpath } => {
+            if (oldpath.len() > MAX_PATH_LEN || newpath.len() > MAX_PATH_LEN) {
+                fail .WireError { err: .LengthExceeded }
+            }
+            core.wire.write_byte(mut body, SSH_FXP_RENAME)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_str(mut body, oldpath) catch { e => fail .WireError { err: e } }
+            core.wire.write_string_str(mut body, newpath) catch { e => fail .WireError { err: e } }
+        }
+        .Unsupported { id: _, ptype } => {
+            fail .InvalidPacketType { ptype: ptype }
+        }
+    }
+    frame_packet(body.view_of())?
+}
+
+/// Encodes a server-to-client `Response` as a framed SFTP v3 packet (`uint32 len || byte type || payload`).
+pub fn encode_response(resp: Response) -> Vec<u8> fails { SftpError } {
+    let body = std.bytes.Bytes.new()
+    match (resp) {
+        .Version { version } => {
+            core.wire.write_byte(mut body, SSH_FXP_VERSION)
+            core.wire.write_u32(mut body, version)
+        }
+        .Status { id, code, message, language } => {
+            core.wire.write_byte(mut body, SSH_FXP_STATUS)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_u32(mut body, code)
+            core.wire.write_string_str(mut body, message) catch { e => fail .WireError { err: e } }
+            core.wire.write_string_str(mut body, language) catch { e => fail .WireError { err: e } }
+        }
+        .Handle { id, handle } => {
+            if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) { fail .InvalidHandle }
+            core.wire.write_byte(mut body, SSH_FXP_HANDLE)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, handle.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Data { id, data } => {
+            if (data.len() > MAX_DATA_LEN) { fail .PacketTooLarge { len: data.len() } }
+            core.wire.write_byte(mut body, SSH_FXP_DATA)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_string_bytes(mut body, data.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Name { id, entries } => {
+            if (entries.len() > MAX_NAME_ENTRIES) { fail .TooManyEntries }
+            core.wire.write_byte(mut body, SSH_FXP_NAME)
+            core.wire.write_u32(mut body, id)
+            core.wire.write_u32(mut body, entries.len().to_u32())
+            for i in 0..entries.len() {
+                core.wire.write_string_str(mut body, entries[i].filename) catch { e => fail .WireError { err: e } }
+                core.wire.write_string_str(mut body, entries[i].longname) catch { e => fail .WireError { err: e } }
+                write_attrs(mut body, entries[i].attrs)
+            }
+        }
+        .Attrs { id, attrs } => {
+            core.wire.write_byte(mut body, SSH_FXP_ATTRS)
+            core.wire.write_u32(mut body, id)
+            write_attrs(mut body, attrs)
+        }
+    }
+    frame_packet(body.view_of())?
+}
+
+/// Decodes a single unframed SFTP v3 request body (`byte type || payload`).
+pub fn decode_request_body(body: [u8]) -> Request fails { SftpError } {
+    if (body.len() == 0) {
+        fail .PacketTooSmall
+    }
+    if (body.len() > MAX_PACKET_LEN) {
+        fail .PacketTooLarge { len: body.len() }
+    }
+    let cur = core.wire.Cursor.new()
+    let ptype = cur.read_byte(body) catch { e => fail .WireError { err: e } }
+    if (ptype == SSH_FXP_INIT) {
+        let version = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        // Boundedly skip optional extension-name / extension-data pairs.
+        let ext_count: u64 = 0
+        while (!cur.is_eof(body)) {
+            if (ext_count >= MAX_EXTENDED_COUNT) {
+                fail .WireError { err: .LengthExceeded }
+            }
+            let _name = cur.read_string_slice(body, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+            let _val = cur.read_string_slice(body, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+            ext_count += 1
+        }
+        return .Init { version: version }
+    }
+    let id = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+    if (ptype == SSH_FXP_OPEN) {
+        let filename = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        let pflags = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        let attrs = read_attrs(mut cur, body)?
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Open { id: id, filename: move filename, pflags: pflags, attrs: attrs }
+    }
+    if (ptype == SSH_FXP_CLOSE) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Close { id: id, handle: move handle }
+    }
+    if (ptype == SSH_FXP_READ) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        let offset = cur.read_u64(body) catch { e => fail .WireError { err: e } }
+        let len = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Read { id: id, handle: move handle, offset: offset, len: len }
+    }
+    if (ptype == SSH_FXP_WRITE) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        let offset = cur.read_u64(body) catch { e => fail .WireError { err: e } }
+        let data = cur.read_string_bytes(body, MAX_DATA_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Write { id: id, handle: move handle, offset: offset, data: move data }
+    }
+    if (ptype == SSH_FXP_LSTAT) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Lstat { id: id, path: move path }
+    }
+    if (ptype == SSH_FXP_FSTAT) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Fstat { id: id, handle: move handle }
+    }
+    if (ptype == SSH_FXP_SETSTAT) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        let attrs = read_attrs(mut cur, body)?
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Setstat { id: id, path: move path, attrs: attrs }
+    }
+    if (ptype == SSH_FXP_FSETSTAT) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        let attrs = read_attrs(mut cur, body)?
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Fsetstat { id: id, handle: move handle, attrs: attrs }
+    }
+    if (ptype == SSH_FXP_OPENDIR) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Opendir { id: id, path: move path }
+    }
+    if (ptype == SSH_FXP_READDIR) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Readdir { id: id, handle: move handle }
+    }
+    if (ptype == SSH_FXP_REMOVE) {
+        let filename = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Remove { id: id, filename: move filename }
+    }
+    if (ptype == SSH_FXP_MKDIR) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        let attrs = read_attrs(mut cur, body)?
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Mkdir { id: id, path: move path, attrs: attrs }
+    }
+    if (ptype == SSH_FXP_RMDIR) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Rmdir { id: id, path: move path }
+    }
+    if (ptype == SSH_FXP_REALPATH) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Realpath { id: id, path: move path }
+    }
+    if (ptype == SSH_FXP_STAT) {
+        let path = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Stat { id: id, path: move path }
+    }
+    if (ptype == SSH_FXP_RENAME) {
+        let oldpath = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        let newpath = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Rename { id: id, oldpath: move oldpath, newpath: move newpath }
+    }
+    if (ptype == SSH_FXP_READLINK || ptype == SSH_FXP_SYMLINK || ptype == SSH_FXP_EXTENDED) {
+        return .Unsupported { id: id, ptype: ptype }
+    }
+    fail .InvalidPacketType { ptype: ptype }
+}
+
+/// Decodes a single unframed SFTP v3 response body (`byte type || payload`).
+pub fn decode_response_body(body: [u8]) -> Response fails { SftpError } {
+    if (body.len() == 0) {
+        fail .PacketTooSmall
+    }
+    if (body.len() > MAX_PACKET_LEN) {
+        fail .PacketTooLarge { len: body.len() }
+    }
+    let cur = core.wire.Cursor.new()
+    let ptype = cur.read_byte(body) catch { e => fail .WireError { err: e } }
+    if (ptype == SSH_FXP_VERSION) {
+        let version = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        let ext_count: u64 = 0
+        while (!cur.is_eof(body)) {
+            if (ext_count >= MAX_EXTENDED_COUNT) {
+                fail .WireError { err: .LengthExceeded }
+            }
+            let _name = cur.read_string_slice(body, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+            let _val = cur.read_string_slice(body, MAX_EXTENDED_STR_LEN) catch { e => fail .WireError { err: e } }
+            ext_count += 1
+        }
+        return .Version { version: version }
+    }
+    let id = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+    if (ptype == SSH_FXP_STATUS) {
+        let code = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        // SFTP v3 specifies error_message and language_tag; tolerate older peers omitting them.
+        let message = if (cur.is_eof(body)) {
+            ""
+        } else {
+            let raw = cur.read_string_utf8(body, MAX_ERROR_MSG_LEN) catch { e => fail .WireError { err: e } }
+            core.transport.sanitize_peer_text(raw)
+        }
+        let language = if (cur.is_eof(body)) {
+            ""
+        } else {
+            let raw = cur.read_string_utf8(body, MAX_ERROR_MSG_LEN) catch { e => fail .WireError { err: e } }
+            core.transport.sanitize_peer_text(raw)
+        }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Status { id: id, code: code, message: move message, language: move language }
+    }
+    if (ptype == SSH_FXP_HANDLE) {
+        let handle = cur.read_string_bytes(body, MAX_HANDLE_LEN) catch { e => fail .WireError { err: e } }
+        if (handle.is_empty()) { fail .InvalidHandle }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Handle { id: id, handle: move handle }
+    }
+    if (ptype == SSH_FXP_DATA) {
+        let data = cur.read_string_bytes(body, MAX_DATA_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Data { id: id, data: move data }
+    }
+    if (ptype == SSH_FXP_NAME) {
+        let count = cur.read_u32(body) catch { e => fail .WireError { err: e } }
+        if (count.to_u64() > MAX_NAME_ENTRIES) {
+            fail .TooManyEntries
+        }
+        let entries: Vec<NameEntry> = []
+        for _i in 0..count.to_u64() {
+            let filename = cur.read_string_utf8(body, MAX_PATH_LEN) catch { e => fail .WireError { err: e } }
+            let longname = cur.read_string_utf8(body, MAX_LONGNAME_LEN) catch { e => fail .WireError { err: e } }
+            let attrs = read_attrs(mut cur, body)?
+            entries.push(NameEntry {
+                filename: move filename
+                longname: move longname
+                attrs: attrs
+            })
+        }
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Name { id: id, entries: move entries }
+    }
+    if (ptype == SSH_FXP_ATTRS) {
+        let attrs = read_attrs(mut cur, body)?
+        cur.finish(body) catch { e => fail .WireError { err: e } }
+        return .Attrs { id: id, attrs: attrs }
+    }
+    fail .InvalidPacketType { ptype: ptype }
+}
+
+/// Incremental bounded SFTP frame reassembler over a stream of SSH channel bytes.
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes
+    priv head: u64
+    priv max_packet_len: u64
+    priv max_buffer_len: u64
+}
+
+/// Creates a new `FrameDecoder` with default strict bounds.
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder {
+        buf: std.bytes.Bytes.new()
+        head: 0
+        max_packet_len: MAX_PACKET_LEN
+        max_buffer_len: MAX_FRAME_BUFFER
+    }
+}
+
+/// Returns the number of unread buffered bytes currently held by `d`.
+pub fn FrameDecoder.buffered_len(d: FrameDecoder) -> u64 {
+    if (d.head >= d.buf.len()) {
+        0
+    } else {
+        d.buf.len() - d.head
+    }
+}
+
+/// Appends `chunk` to the frame buffer, failing with `BufferFull` if the cap would be exceeded.
+pub fn FrameDecoder.push(mut d: FrameDecoder, chunk: [u8]) fails { SftpError } {
+    if (chunk.is_empty()) {
+        return
+    }
+    let unread = d.buffered_len()
+    if (chunk.len() > d.max_buffer_len || unread > d.max_buffer_len - chunk.len()) {
+        fail .BufferFull
+    }
+    // Compact if head has advanced enough to avoid unbounded backing growth.
+    if (d.head > 0 && d.head >= 65_536) {
+        let compacted = std.bytes.Bytes.with_capacity(unread + chunk.len())
+        if (unread > 0) {
+            compacted.push_bytes(d.buf.view_of()[d.head..d.buf.len()])
+        }
+        d.buf = move compacted
+        d.head = 0
+    }
+    d.buf.push_bytes(chunk)
+}
+
+/// Extracts the next complete unframed packet body (`type || payload`), or `.None` if incomplete.
+/// Validates the 4-byte length prefix against `[1, max_packet_len]` before waiting or allocating.
+pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<Vec<u8>> fails { SftpError } {
+    let unread = d.buffered_len()
+    if (unread < 4) {
+        return .None
+    }
+    let raw = d.buf.view_of()
+    let p = d.head
+    let plen = (raw[p].to_u64() << 24)
+        | (raw[p + 1].to_u64() << 16)
+        | (raw[p + 2].to_u64() << 8)
+        | raw[p + 3].to_u64()
+    if (plen == 0) {
+        fail .PacketTooSmall
+    }
+    if (plen > d.max_packet_len) {
+        fail .PacketTooLarge { len: plen }
+    }
+    if (unread < 4 + plen) {
+        return .None
+    }
+    let start = p + 4
+    let end = start + plen
+    let out = raw[start..end].to_vec()
+    d.head = end
+    if (d.head >= d.buf.len()) {
+        d.buf.clear()
+        d.head = 0
+    }
+    .Some(move out)
+}

@@ -35,6 +35,7 @@ client options:
 
 commands:
   connect [opts] [user@]host [cmd...]        connect explicitly (disambiguates hosts named like subcommands)
+  cp [opts] SRC DST                          copy files/directories over SFTP v3
   serve [opts] | serve init --host-key FILE  run ordinary-user-only SSH server (default 127.0.0.1:2222)
   key <new|show|check> ...                   manage ssh-mldsa87-p384 / ecdsa-sha2-nistp384 keys
   trust <add|import|list|rm> ...             manage host key trust store
@@ -111,8 +112,9 @@ pub fn main() -> u8
         }
     }
     if (cmd == "cp") {
-        std.sys.Stdio.eprintln("noshor: '$cmd' is not implemented yet (to connect to a host named '$cmd', run: noshor connect $cmd  or  noshor -- $cmd)")
-        return 2
+        provide { std.os.Libc } {
+            return run_cp_cmd(rest.view_of())?
+        }
     }
     // Otherwise treat as `noshor [options] [user@]host [command...]` (including `-- HOST`).
     return run_connect_cmd(args.view_of())?
