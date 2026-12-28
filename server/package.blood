@@ -1,0 +1,9 @@
+// Reusable non-blocking Poller-based SSH server I/O runner built on `core.server`.
+Package {
+    name: "server"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Stdio]
+    deps: [
+        Dep { name: "core", caps: [.Random, .Fs] }
+    ]
+}

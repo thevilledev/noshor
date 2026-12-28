@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["core", "noshor"]
+    members: ["core", "server", "noshor", "examples/turmur"]
     grants: [
         Grant { via: ["p384", "tls"], caps: [.Fs] }
         Grant { via: ["composite", "mldsa"], caps: [.Random] }

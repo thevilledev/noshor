@@ -1,0 +1,837 @@
+/// Reusable non-blocking `Poller`-based SSH server runner built on `core.server`.
+///
+/// Enforces:
+/// - Total concurrent connection cap (`max_connections`)
+/// - Unauthenticated concurrent connection cap (`max_unauth_connections`)
+/// - Handshake, auth, and idle timeouts via `core.server.ServerConnection.tick`
+/// - Deny-by-default on all pending decisions (auto-denied on `flush_all()`)
+/// - Per-connection bounded wire TX buffer (slow readers cannot exhaust memory)
+/// - Single non-blocking event loop so slow/half-open peers never block other clients
+/// - Optional caller-registered extra pollable fds (e.g. PTY master fds, signal watcher)
+namespace server
+
+pub const DEFAULT_BIND_ADDR: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 2222
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 32
+pub const DEFAULT_MAX_UNAUTH_CONNECTIONS: u64 = 8
+pub const EXTRA_TOKEN_BASE: u64 = 0x8000_0000
+priv const MAX_CONN_TX_BUF: u64 = 2 * 1024 * 1024
+priv const READ_CHUNK_MAX: u64 = 16384
+priv const MAX_ACCEPTS_PER_TICK: u64 = 16
+
+@derive(Eq, Show)
+pub enum RunnerError {
+    InvalidBindAddr { addr: str }
+    InvalidConfig { msg: str }
+    HostKeyError { msg: str }
+    ListenFailed { msg: str }
+    PollFailed { msg: str }
+    UnknownConnection { conn_id: u64 }
+    ServerFailed { err: core.server.ServerError }
+}
+
+/// Listener and concurrency-limit configuration for `ServerLoop`.
+@derive(Eq, Show)
+pub struct ListenConfig {
+    pub bind_addr: str
+    pub port: u16
+    pub max_connections: u64
+    pub max_unauth_connections: u64
+    pub server_config: core.server.ServerConfig
+}
+
+pub fn ListenConfig.default(version: str, policy: core.kex.Policy) -> ListenConfig {
+    let sc = core.server.ServerConfig.default(version)
+    sc.policy = policy
+    ListenConfig {
+        bind_addr: DEFAULT_BIND_ADDR
+        port: DEFAULT_PORT
+        max_connections: DEFAULT_MAX_CONNECTIONS
+        max_unauth_connections: DEFAULT_MAX_UNAUTH_CONNECTIONS
+        server_config: move sc
+    }
+}
+
+/// Owned host-key PEM material kept in `std.crypto.Secret` buffers so each accepted
+/// connection can instantiate a fresh `core.session.ServerHostKeys` and wipe it on close.
+pub linear struct HostKeyBundle {
+    priv primary_pem: std.crypto.Secret<Vec<u8>>
+    priv secondary_pem: Option<std.crypto.Secret<Vec<u8>>>
+}
+
+/// Validates and wraps a single host key PEM buffer in a `HostKeyBundle`.
+pub fn HostKeyBundle.single_pem(move pem: std.crypto.Secret<Vec<u8>>) -> HostKeyBundle fails { RunnerError } {
+    let loaded = core.keyfile.decode_openssh_private_key(pem.expose_bytes()) catch {
+        e => {
+            pem.wipe()
+            fail .HostKeyError { msg: "$e" }
+        }
+    }
+    loaded.wipe()
+    HostKeyBundle {
+        primary_pem: move pem
+        secondary_pem: .None
+    }
+}
+
+/// Validates and wraps two host key PEM buffers (e.g. `ssh-mldsa87-p384` + `ecdsa-sha2-nistp384`).
+pub fn HostKeyBundle.dual_pem(
+    move first: std.crypto.Secret<Vec<u8>>,
+    move second: std.crypto.Secret<Vec<u8>>,
+) -> HostKeyBundle fails { RunnerError } {
+    let l1 = core.keyfile.decode_openssh_private_key(first.expose_bytes()) catch {
+        e => {
+            first.wipe()
+            second.wipe()
+            fail .HostKeyError { msg: "$e" }
+        }
+    }
+    l1.wipe()
+    let l2 = core.keyfile.decode_openssh_private_key(second.expose_bytes()) catch {
+        e => {
+            first.wipe()
+            second.wipe()
+            fail .HostKeyError { msg: "$e" }
+        }
+    }
+    l2.wipe()
+    HostKeyBundle {
+        primary_pem: move first
+        secondary_pem: .Some(move second)
+    }
+}
+
+/// Wipes all host key secrets and consumes `b`.
+pub fn HostKeyBundle.wipe(move b: HostKeyBundle) {
+    let HostKeyBundle { primary_pem, secondary_pem } = move b
+    primary_pem.wipe()
+    match (move secondary_pem) {
+        .Some(sec) => sec.wipe()
+        .None => {}
+    }
+}
+
+priv fn HostKeyBundle.instantiate(b: HostKeyBundle) -> core.session.ServerHostKeys fails { RunnerError } {
+    let l1 = core.keyfile.decode_openssh_private_key(b.primary_pem.expose_bytes()) catch {
+        e => fail .HostKeyError { msg: "$e" }
+    }
+    let p1 = l1.into_pair()
+    match (b.secondary_pem) {
+        .None => core.session.ServerHostKeys.single(move p1)
+        .Some(sec) => {
+            let l2 = core.keyfile.decode_openssh_private_key(sec.expose_bytes()) catch {
+                e => {
+                    p1.wipe()
+                    fail .HostKeyError { msg: "$e" }
+                }
+            }
+            let p2 = l2.into_pair()
+            core.session.ServerHostKeys.both(move p1, move p2)
+        }
+    }
+}
+
+/// An event emitted by `ServerLoop.poll` for a specific connection.
+pub struct LoopEvent {
+    pub conn_id: u64
+    pub peer: str
+    pub event: core.server.ServerEvent
+}
+
+/// Result of one `ServerLoop.poll` iteration.
+pub struct PollBatch {
+    pub events: Vec<LoopEvent>
+    pub extra_ready: Vec<u64>
+    pub accepted_rejected: u64
+}
+
+priv linear struct ActiveConn {
+    id: u64
+    raw_fd: i32
+    peer: str
+    conn: core.server.ServerConnection
+    tx_buf: std.bytes.Bytes
+    tx_off: u64
+    want_write: bool
+    closing: bool
+}
+
+priv fn ActiveConn.close_and_wipe(move ac: ActiveConn) needs { std.sys.Net } {
+    let ActiveConn {
+        id: _,
+        raw_fd,
+        peer: _,
+        conn,
+        tx_buf: _,
+        tx_off: _,
+        want_write: _,
+        closing: _,
+    } = move ac
+    conn.wipe()
+    let fd = std.os.from_raw(raw_fd)
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Non-blocking multi-connection SSH server event loop.
+pub linear struct ServerLoop {
+    priv listener_raw_fd: i32
+    priv bound_port: u16
+    priv poller: std.sys.Poller
+    priv config: ListenConfig
+    priv host_keys: HostKeyBundle
+    priv conns: Vec<ActiveConn>
+    priv next_conn_id: u64
+}
+
+/// Parses `bind_addr` + `port` into a `std.sys.SocketAddr`.
+pub fn parse_bind_addr(addr: str, port: u16) -> std.sys.SocketAddr fails { RunnerError } {
+    let ip = std.sys.IpAddr.parse(addr) catch {
+        _ => fail .InvalidBindAddr { addr: addr.clone() }
+    }
+    match (ip) {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, port)
+        .V6(v6) => std.sys.SocketAddr.v6(v6, port)
+    }
+}
+
+/// Returns current wall-clock UTC timestamp as ISO-8601 string (e.g. `2026-12-28T23:45:01Z`).
+pub fn utc_now_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    std.time.format_datetime_utc(dt)
+}
+
+/// Returns monotonic seconds from `std.sys.Clock.now()`.
+pub fn monotonic_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000
+}
+
+/// Binds a non-blocking TCP listener and creates a `ServerLoop`.
+pub fn ServerLoop.bind(
+    config: ListenConfig,
+    move host_keys: HostKeyBundle,
+) -> ServerLoop needs { std.sys.Net, std.sys.Poll } fails { RunnerError } {
+    if (config.max_connections == 0 || config.max_unauth_connections == 0) {
+        host_keys.wipe()
+        fail .InvalidConfig { msg: "connection limits must be > 0" }
+    }
+    let sock_addr = parse_bind_addr(config.bind_addr, config.port) catch {
+        e => {
+            host_keys.wipe()
+            fail e
+        }
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+    let listener = std.sys.Net.listen(sock_addr, opts) catch {
+        e => {
+            host_keys.wipe()
+            fail .ListenFailed { msg: "$e" }
+        }
+    }
+    if ((try std.sys.Net.set_nonblocking(listener, true)).is_err()) {
+        let _ = try std.sys.Net.close(move listener)
+        host_keys.wipe()
+        fail .ListenFailed { msg: "failed to set listener non-blocking" }
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            let _ = try std.sys.Net.close(move listener)
+            host_keys.wipe()
+            fail .ListenFailed { msg: "local_port failed: $e" }
+        }
+    }
+    let listener_raw_fd = std.os.into_raw(move listener)
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            let lfd = std.os.from_raw(listener_raw_fd)
+            let _ = try std.sys.Net.close(move lfd)
+            host_keys.wipe()
+            fail .PollFailed { msg: "$e" }
+        }
+    }
+    let ltok = std.sys.Token { raw: 0 }
+    if ((try std.sys.Poll.register(mut poller, listener_raw_fd, ltok, std.sys.Interest.of(.Readable))).is_err()) {
+        let _ = try std.sys.Poll.close(mut poller)
+        let lfd = std.os.from_raw(listener_raw_fd)
+        let _ = try std.sys.Net.close(move lfd)
+        host_keys.wipe()
+        fail .PollFailed { msg: "failed to register listener fd" }
+    }
+    ServerLoop {
+        listener_raw_fd: listener_raw_fd
+        bound_port: bound_port
+        poller: move poller
+        config: config.clone()
+        host_keys: move host_keys
+        conns: []
+        next_conn_id: 1
+    }
+}
+
+/// Returns the actual bound TCP port (useful when `config.port == 0`).
+pub fn ServerLoop.local_port(s: ServerLoop) -> u16 { s.bound_port }
+
+/// Returns the current number of active connections.
+pub fn ServerLoop.connection_count(s: ServerLoop) -> u64 { s.conns.len() }
+
+/// Registers an extra pollable fd (e.g. a PTY master fd or signal watcher) on the same `Poller`.
+/// `token` must be `>= EXTRA_TOKEN_BASE`.
+pub fn ServerLoop.register_extra_fd(
+    mut s: ServerLoop,
+    raw_fd: i32,
+    token: u64,
+) needs { std.sys.Poll } fails { RunnerError } {
+    if (token < EXTRA_TOKEN_BASE) {
+        fail .InvalidConfig { msg: "extra token must be >= EXTRA_TOKEN_BASE" }
+    }
+    let tok = std.sys.Token { raw: token }
+    std.sys.Poll.register(mut s.poller, raw_fd, tok, std.sys.Interest.of(.Readable)) catch {
+        e => fail .PollFailed { msg: "$e" }
+    }
+}
+
+/// Deregisters an extra pollable fd from the `Poller`.
+pub fn ServerLoop.deregister_extra_fd(
+    mut s: ServerLoop,
+    raw_fd: i32,
+) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut s.poller, raw_fd)
+}
+
+/// Closes all active connections, wipes all secrets, closes the poller and listener.
+pub fn ServerLoop.close(move s: ServerLoop) needs { std.sys.Net, std.sys.Poll } {
+    let ServerLoop {
+        listener_raw_fd,
+        bound_port: _,
+        poller,
+        config: _,
+        host_keys,
+        conns,
+        next_conn_id: _,
+    } = move s
+    let remaining = move conns
+    loop {
+        match (std.Vec.into_empty(move remaining)) {
+            .Ok(_) => break
+            .Err(v) => {
+                remaining = move v
+                match (try remaining.pop()) {
+                    .Ok(ac) => {
+                        let _ = try std.sys.Poll.deregister(mut poller, ac.raw_fd)
+                        ac.close_and_wipe()
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    let lfd = std.os.from_raw(listener_raw_fd)
+    let _ = try std.sys.Net.close(move lfd)
+    host_keys.wipe()
+}
+
+priv fn ServerLoop.unauth_count(s: ServerLoop) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.conns.len() {
+        if (!s.conns[i].conn.is_authenticated()) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn ServerLoop.find_conn_index(s: ServerLoop, conn_id: u64) -> Option<u64> {
+    for i in 0..s.conns.len() {
+        if (s.conns[i].id == conn_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ServerLoop.take_conn(mut s: ServerLoop, conn_id: u64) -> Option<ActiveConn> {
+    let .Some(idx) = s.find_conn_index(conn_id) else {
+        return .None
+    }
+    match (try s.conns.swap_remove(idx)) {
+        .Ok(ac) => .Some(move ac)
+        .Err(_) => .None
+    }
+}
+
+priv fn try_drain_tx(mut ac: ActiveConn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(ac.raw_fd)
+    let ok = true
+    while (ac.tx_off < ac.tx_buf.len()) {
+        match (try std.sys.Net.send_from(fd, ac.tx_buf, ac.tx_off)) {
+            .Ok(n) => {
+                if (n == 0) {
+                    ok = false
+                    break
+                }
+                ac.tx_off += n
+            }
+            .Err(e) => {
+                if (e.kind == .WouldBlock) {
+                    break
+                }
+                ok = false
+                break
+            }
+        }
+    }
+    let _kept = std.os.into_raw(move fd)
+    if (ac.tx_off >= ac.tx_buf.len()) {
+        ac.tx_buf.clear()
+        ac.tx_off = 0
+    } else if (ac.tx_off >= 65536) {
+        let compacted = std.bytes.Bytes.new()
+        compacted.push_bytes(ac.tx_buf.view_of()[ac.tx_off..ac.tx_buf.len()])
+        ac.tx_buf = move compacted
+        ac.tx_off = 0
+    }
+    ok
+}
+
+priv fn update_conn_interest(
+    mut poller: std.sys.Poller,
+    mut ac: ActiveConn,
+) needs { std.sys.Poll } {
+    let need_write = ac.tx_off < ac.tx_buf.len()
+    if (need_write != ac.want_write) {
+        let interest = if (need_write) {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let tok = std.sys.Token { raw: ac.id }
+        let _ = try std.sys.Poll.modify(mut poller, ac.raw_fd, tok, interest)
+        ac.want_write = need_write
+    }
+}
+
+priv fn ServerLoop.accept_pending(
+    mut s: ServerLoop,
+    now_secs: u64,
+    mut rejected: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lfd = std.os.from_raw(s.listener_raw_fd)
+    for _step in 0..MAX_ACCEPTS_PER_TICK {
+        let client_fd = match (try std.sys.Net.accept_nonblocking(lfd)) {
+            .Ok(f) => move f
+            .Err(_) => break
+        }
+        let total = s.conns.len()
+        let unauth = s.unauth_count()
+        if (total >= s.config.max_connections || unauth >= s.config.max_unauth_connections) {
+            let _ = try std.sys.Net.close(move client_fd)
+            rejected += 1
+            continue
+        }
+        if ((try std.sys.Net.set_nonblocking(client_fd, true)).is_err()) {
+            let _ = try std.sys.Net.close(move client_fd)
+            rejected += 1
+            continue
+        }
+        let raw_fd = std.os.into_raw(move client_fd)
+        let hk = match (try s.host_keys.instantiate()) {
+            .Ok(k) => move k
+            .Err(_) => {
+                let cfd = std.os.from_raw(raw_fd)
+                let _ = try std.sys.Net.close(move cfd)
+                rejected += 1
+                continue
+            }
+        }
+        let conn = match (try core.server.ServerConnection.new(s.config.server_config, move hk, now_secs)) {
+            .Ok(c) => move c
+            .Err(_) => {
+                let cfd = std.os.from_raw(raw_fd)
+                let _ = try std.sys.Net.close(move cfd)
+                rejected += 1
+                continue
+            }
+        }
+        let tx_buf = std.bytes.Bytes.new()
+        if ((try conn.start(mut tx_buf)).is_err()) {
+            conn.wipe()
+            let cfd = std.os.from_raw(raw_fd)
+            let _ = try std.sys.Net.close(move cfd)
+            rejected += 1
+            continue
+        }
+        let cid = s.next_conn_id
+        s.next_conn_id += 1
+        let peer_str = "conn#${cid}"
+        let ac = ActiveConn {
+            id: cid
+            raw_fd: raw_fd
+            peer: move peer_str
+            conn: move conn
+            tx_buf: move tx_buf
+            tx_off: 0
+            want_write: false
+            closing: false
+        }
+        let ok = try_drain_tx(mut ac)
+        if (!ok) {
+            ac.close_and_wipe()
+            continue
+        }
+        let need_write = ac.tx_off < ac.tx_buf.len()
+        let interest = if (need_write) {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let ctok = std.sys.Token { raw: ac.id }
+        if ((try std.sys.Poll.register(mut s.poller, ac.raw_fd, ctok, interest)).is_err()) {
+            ac.close_and_wipe()
+            continue
+        }
+        ac.want_write = need_write
+        s.conns.push(move ac)
+    }
+    let _kept = std.os.into_raw(move lfd)
+}
+
+/// Polls sockets and extra fds for up to `timeout_ms` milliseconds, drives all
+/// connections' reads/writes/timeouts, and returns emitted `ServerEvent`s.
+pub fn ServerLoop.poll(
+    mut s: ServerLoop,
+    timeout_ms: u64,
+) -> PollBatch needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let out_events: Vec<LoopEvent> = []
+    let extra_ready: Vec<u64> = []
+    let rejected: u64 = 0
+
+    let poll_evs: Vec<std.sys.PollEvent> = []
+    let wait_ns = timeout_ms * 1_000_000
+    let _n = match (try std.sys.Poll.wait(mut s.poller, mut poll_evs, .Some(wait_ns))) {
+        .Ok(cnt) => cnt
+        .Err(_) => 0
+    }
+    let now_secs = monotonic_secs()
+
+    for i in 0..poll_evs.len() {
+        let pe = poll_evs[i]
+        let tok = pe.token.raw
+        if (tok == 0) {
+            s.accept_pending(now_secs, mut rejected)
+            continue
+        }
+        if (tok >= EXTRA_TOKEN_BASE) {
+            extra_ready.push(tok)
+            continue
+        }
+        let .Some(ac) = s.take_conn(tok) else {
+            continue
+        }
+        let alive = true
+        // 1. Drain outbound wire bytes if writable.
+        if (pe.writable && ac.tx_off < ac.tx_buf.len()) {
+            if (!try_drain_tx(mut ac)) {
+                alive = false
+            }
+        }
+        // 2. Read inbound wire bytes if readable and not already closing.
+        if (alive && !ac.closing && (pe.readable || pe.hangup || pe.error)) {
+            let rx = std.bytes.Bytes.new()
+            let fd = std.os.from_raw(ac.raw_fd)
+            let rres = try std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK_MAX)
+            let _kept = std.os.into_raw(move fd)
+            match (rres) {
+                .Ok(n) => {
+                    if (n == 0) {
+                        alive = false
+                        out_events.push(LoopEvent {
+                            conn_id: ac.id
+                            peer: ac.peer.clone()
+                            event: .Disconnected { reason: "peer closed connection" }
+                        })
+                    } else {
+                        let evs = ac.conn.feed(rx.view_of(), now_secs, mut ac.tx_buf)
+                        for j in 0..evs.len() {
+                            out_events.push(LoopEvent {
+                                conn_id: ac.id
+                                peer: ac.peer.clone()
+                                event: evs[j].clone()
+                            })
+                        }
+                        if (ac.conn.is_closed()) {
+                            ac.closing = true
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if (e.kind != .WouldBlock) {
+                        alive = false
+                        out_events.push(LoopEvent {
+                            conn_id: ac.id
+                            peer: ac.peer.clone()
+                            event: .Disconnected { reason: "socket read error" }
+                        })
+                    }
+                }
+            }
+        }
+        if (alive && ac.tx_buf.len() > MAX_CONN_TX_BUF) {
+            alive = false
+            out_events.push(LoopEvent {
+                conn_id: ac.id
+                peer: ac.peer.clone()
+                event: .Disconnected { reason: "outbound buffer limit exceeded" }
+            })
+        }
+        if (!alive) {
+            let _ = try std.sys.Poll.deregister(mut s.poller, ac.raw_fd)
+            ac.close_and_wipe()
+        } else {
+            if (!try_drain_tx(mut ac)) {
+                let _ = try std.sys.Poll.deregister(mut s.poller, ac.raw_fd)
+                ac.close_and_wipe()
+            } else if (ac.closing && ac.tx_off >= ac.tx_buf.len()) {
+                let _ = try std.sys.Poll.deregister(mut s.poller, ac.raw_fd)
+                ac.close_and_wipe()
+            } else {
+                update_conn_interest(mut s.poller, mut ac)
+                s.conns.push(move ac)
+            }
+        }
+    }
+
+    // Run periodic timeout checks across all remaining connections.
+    let tick_count = s.conns.len()
+    for _step in 0..tick_count {
+        let ac = match (try s.conns.swap_remove(0)) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let tevs = ac.conn.tick(now_secs, mut ac.tx_buf)
+        for j in 0..tevs.len() {
+            out_events.push(LoopEvent {
+                conn_id: ac.id
+                peer: ac.peer.clone()
+                event: tevs[j].clone()
+            })
+        }
+        if (ac.conn.is_closed()) {
+            ac.closing = true
+            let _ = try_drain_tx(mut ac)
+            if (ac.tx_off >= ac.tx_buf.len()) {
+                let _ = try std.sys.Poll.deregister(mut s.poller, ac.raw_fd)
+                ac.close_and_wipe()
+                continue
+            }
+        }
+        update_conn_interest(mut s.poller, mut ac)
+        s.conns.push(move ac)
+    }
+
+    PollBatch {
+        events: move out_events
+        extra_ready: move extra_ready
+        accepted_rejected: rejected
+    }
+}
+
+/// Flushes all connections' pending outbound frames (auto-denying any unanswered decisions),
+/// attempts non-blocking sends, updates poller write interest, and reaps closed connections.
+pub fn ServerLoop.flush_all(mut s: ServerLoop) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let flush_count = s.conns.len()
+    for _step in 0..flush_count {
+        let ac = match (try s.conns.swap_remove(0)) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        if (!ac.closing) {
+            let _ = ac.conn.flush(mut ac.tx_buf, 64)
+            if (ac.conn.is_closed()) {
+                ac.closing = true
+            }
+        }
+        let ok = try_drain_tx(mut ac)
+        if (!ok || ac.tx_buf.len() > MAX_CONN_TX_BUF || (ac.closing && ac.tx_off >= ac.tx_buf.len())) {
+            let _ = try std.sys.Poll.deregister(mut s.poller, ac.raw_fd)
+            ac.close_and_wipe()
+        } else {
+            update_conn_interest(mut s.poller, mut ac)
+            s.conns.push(move ac)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit decision & channel I/O forwarding methods
+// ---------------------------------------------------------------------------
+
+pub fn ServerLoop.decide_auth(
+    mut s: ServerLoop,
+    conn_id: u64,
+    req_id: u64,
+    allow: bool,
+) needs { std.sys.Random } fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.decide_auth(req_id, allow, mut ac.tx_buf)
+    if (ac.conn.is_closed()) { ac.closing = true }
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.decide_global_request(
+    mut s: ServerLoop,
+    conn_id: u64,
+    req_id: u64,
+    allow: bool,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.decide_global_request(req_id, allow)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.approve_channel_open(
+    mut s: ServerLoop,
+    conn_id: u64,
+    req_id: u64,
+) -> u32 fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.approve_channel_open(req_id)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(ch_id) => ch_id
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.deny_channel_open(
+    mut s: ServerLoop,
+    conn_id: u64,
+    req_id: u64,
+    reason_code: u32,
+    message: str,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.deny_channel_open(req_id, reason_code, message)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.decide_channel_request(
+    mut s: ServerLoop,
+    conn_id: u64,
+    req_id: u64,
+    allow: bool,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.decide_channel_request(req_id, allow)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.write_channel_data(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+    data: [u8],
+) -> u64 fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.write_channel_data(channel_id, data)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(n) => n
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.send_exit_status(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+    exit_code: u32,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.send_exit_status(channel_id, exit_code)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.send_exit_signal(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+    signal_name: str,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.send_exit_signal(channel_id, signal_name, false, "")
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.send_channel_eof(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.send_channel_eof(channel_id)
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.close_channel(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    ac.conn.close_channel(channel_id)
+    s.conns.push(move ac)
+}
+
+pub fn ServerLoop.consume_channel_rx(
+    mut s: ServerLoop,
+    conn_id: u64,
+    channel_id: u32,
+    bytes: u64,
+) fails { RunnerError } {
+    let .Some(ac) = s.take_conn(conn_id) else { fail .UnknownConnection { conn_id: conn_id } }
+    let res = try ac.conn.consume_channel_rx(channel_id, bytes.to_u32())
+    s.conns.push(move ac)
+    match (res) {
+        .Ok(_) => {}
+        .Err(e) => fail .ServerFailed { err: e }
+    }
+}
+
+pub fn ServerLoop.negotiated(s: ServerLoop, conn_id: u64) -> Option<core.kex.Negotiated> {
+    let .Some(idx) = s.find_conn_index(conn_id) else { return .None }
+    s.conns[idx].conn.negotiated()
+}
+
+pub fn ServerLoop.authenticated_user(s: ServerLoop, conn_id: u64) -> Option<str> {
+    let .Some(idx) = s.find_conn_index(conn_id) else { return .None }
+    s.conns[idx].conn.authenticated_user()
+}

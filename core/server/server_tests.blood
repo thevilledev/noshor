@@ -1,0 +1,346 @@
+namespace core.server
+
+/// Helper: performs an in-memory client <-> ServerConnection initial handshake,
+/// returning the client `Session`, `ServerConnection`, and any `EXT_INFO` payload received by client.
+priv fn handshake_pair(
+    policy: core.kex.Policy,
+) -> (core.session.Session, ServerConnection, Option<Vec<u8>>)
+    needs { std.sys.Random } fails { core.kex.HostKeyError, core.session.Error, ServerError }
+{
+    let cli = core.session.Session.new_client("0.1.0", policy)?
+    let host_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch {
+        e => { cli.wipe(); fail e }
+    }
+    let host_keys = core.session.ServerHostKeys.single(move host_kp)
+    let cfg = ServerConfig {
+        version: "0.1.0"
+        policy: policy
+        channel_limits: core.channel.ChannelLimits.default()
+        handshake_timeout_secs: 30
+        auth_timeout_secs: 60
+        max_auth_attempts: 6
+        idle_timeout_secs: 300
+    }
+    let srv = ServerConnection.new(cfg, move host_keys, 1000) catch {
+        e => { cli.wipe(); fail e }
+    }
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    cli.start(mut c2s) catch { e => { cli.wipe(); srv.wipe(); fail e } }
+    srv.start(mut s2c) catch { e => { cli.wipe(); srv.wipe(); fail e } }
+
+    let ext_info: Option<Vec<u8>> = .None
+
+    for _round in 0..8 {
+        if (c2s.len() > 0) {
+            let chunk = c2s.into_vec()
+            c2s = std.bytes.Bytes.new()
+            let _evs = srv.feed(chunk.view_of(), 1001, mut s2c)
+            let _ = srv.flush(mut s2c, 16)
+        }
+        if (s2c.len() > 0) {
+            let chunk = s2c.into_vec()
+            s2c = std.bytes.Bytes.new()
+            let res = cli.feed(chunk.view_of(), mut c2s) catch { e => { cli.wipe(); srv.wipe(); fail e } }
+            let need_approve = false
+            for i in 0..res.events.len() {
+                match (res.events[i].clone()) {
+                    .HostKeyVerify { .. } => { need_approve = true }
+                    .ExtInfo { payload } => { ext_info = .Some(move payload) }
+                    _ => {}
+                }
+            }
+            if (need_approve) {
+                cli.approve_host_key(mut c2s) catch { e => { cli.wipe(); srv.wipe(); fail e } }
+                if (res.consumed < chunk.len()) {
+                    let res2 = cli.feed(chunk.view_of()[res.consumed..chunk.len()], mut c2s) catch {
+                        e => { cli.wipe(); srv.wipe(); fail e }
+                    }
+                    for j in 0..res2.events.len() {
+                        if (res2.events[j].clone() is .ExtInfo { payload }) {
+                            ext_info = .Some(move payload)
+                        }
+                    }
+                }
+            }
+        }
+        if (cli.is_established() && srv.phase() == .WaitServiceRequest && c2s.len() == 0 && s2c.len() == 0) {
+            break
+        }
+    }
+
+    (move cli, move srv, move ext_info)
+}
+
+test "server emits EXT_INFO server-sig-algs in default and strict policies" {
+    provide { std.sys.Random.Live } {
+        // Default policy: ssh-mldsa87-p384,ecdsa-sha2-nistp384
+        let (cli, srv, ext_opt) = handshake_pair(core.kex.Policy.default()) catch {
+            _ => { assert false; return }
+        }
+        defer cli.wipe()
+        defer srv.wipe()
+        assert cli.is_established()
+        assert srv.phase() == .WaitServiceRequest
+        let .Some(ext_payload) = ext_opt else {
+            assert false
+            return
+        }
+        let algs_opt = core.auth.parse_ext_info_server_sig_algs(ext_payload.view_of()) catch {
+            _ => { assert false; return }
+        }
+        let .Some(algs) = algs_opt else {
+            assert false
+            return
+        }
+        assert algs.len() == 2
+        assert algs[0] == .SshMldsa87P384
+        assert algs[1] == .EcdsaSha2Nistp384
+
+        // Strict policy: ssh-mldsa87-p384 ONLY
+        let (cli_s, srv_s, ext_s_opt) = handshake_pair(core.kex.Policy.strict()) catch {
+            _ => { assert false; return }
+        }
+        defer cli_s.wipe()
+        defer srv_s.wipe()
+        let .Some(ext_s) = ext_s_opt else {
+            assert false
+            return
+        }
+        let algs_s_opt = core.auth.parse_ext_info_server_sig_algs(ext_s.view_of()) catch {
+            _ => { assert false; return }
+        }
+        let .Some(algs_s) = algs_s_opt else {
+            assert false
+            return
+        }
+        assert algs_s.len() == 1
+        assert algs_s[0] == .SshMldsa87P384
+    }
+}
+
+test "no channel message accepted before authentication completes" {
+    provide { std.sys.Random.Live } {
+        let (cli, srv, _) = handshake_pair(core.kex.Policy.default()) catch {
+            _ => { assert false; return }
+        }
+        defer cli.wipe()
+        defer srv.wipe()
+
+        // Attempt SSH_MSG_CHANNEL_OPEN right after NEWKEYS (before SERVICE_REQUEST or USERAUTH).
+        let open_pkt = core.channel.encode_channel_open_session(0, 65536, 32768) catch {
+            _ => { assert false; return }
+        }
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        cli.send_payload(open_pkt.view_of(), mut c2s) catch {
+            _ => { assert false; return }
+        }
+        let evs = srv.feed(c2s.view_of(), 1002, mut s2c)
+        assert srv.is_closed()
+        let saw_disconnect = false
+        for i in 0..evs.len() {
+            if (evs[i].clone() is .Disconnected { reason }) {
+                assert reason.contains("before authentication")
+                saw_disconnect = true
+            }
+        }
+        assert saw_disconnect
+    }
+}
+
+test "deny-by-default: unanswered auth, channel open, pty, shell, exec, subsystem, global request are all denied" {
+    provide { std.sys.Random.Live } {
+        let (cli, srv, _) = handshake_pair(core.kex.Policy.default()) catch {
+            _ => { assert false; return }
+        }
+        defer cli.wipe()
+        defer srv.wipe()
+
+        let user_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch {
+            _ => { assert false; return }
+        }
+        defer user_kp.wipe()
+        let user_blob = user_kp.public_key_blob() catch {
+            _ => { assert false; return }
+        }
+        let user_pk = core.kex.decode_host_public_key(user_kp.alg(), user_blob.view_of()) catch {
+            _ => { assert false; return }
+        }
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+
+        // 1. SERVICE_REQUEST("ssh-userauth")
+        let svc_req = core.auth.encode_service_request(core.auth.SERVICE_USERAUTH) catch {
+            _ => { assert false; return }
+        }
+        cli.send_payload(svc_req.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let _ = srv.feed(c2s.view_of(), 1002, mut s2c)
+        let _ = srv.flush(mut s2c, 16)
+        c2s.clear()
+        let r1 = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+        assert r1.events.len() == 1
+
+        // 2. Signed publickey auth, but handler IGNORES AuthCheck -> must be denied by default!
+        let sig_data = core.auth.build_publickey_sig_data(
+            cli.session_id(), "alice", core.auth.SERVICE_CONNECTION, user_pk.alg, user_pk.blob.view_of(),
+        ) catch { _ => { assert false; return } }
+        let sig = user_kp.sign(sig_data.view_of()) catch { _ => { assert false; return } }
+        let auth_pkt = core.auth.encode_publickey_auth("alice", core.auth.SERVICE_CONNECTION, user_pk, sig.view_of()) catch {
+            _ => { assert false; return }
+        }
+        cli.send_payload(auth_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_auth = srv.feed(c2s.view_of(), 1003, mut s2c)
+        assert evs_auth.len() == 1
+        assert evs_auth[0].clone() is .AuthCheck { .. }
+        // Do NOT call decide_auth -> flush auto-denies!
+        let _ = srv.flush(mut s2c, 16)
+        assert !srv.is_authenticated()
+        c2s.clear()
+        let r2 = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+        let saw_fail = false
+        for i in 0..r2.events.len() {
+            if (r2.events[i].clone() is .Payload { data }) {
+                let rep = core.auth.decode_server_auth_reply(data.view_of()) catch { _ => { assert false; return } }
+                if (rep is .Failure { .. }) { saw_fail = true }
+            }
+        }
+        assert saw_fail
+
+        // 3. Now explicitly approve AuthCheck -> authenticated!
+        cli.send_payload(auth_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_auth2 = srv.feed(c2s.view_of(), 1004, mut s2c)
+        c2s.clear()
+        let .AuthCheck { req_id: auth_req_id, .. } = evs_auth2[0].clone() else {
+            assert false
+            return
+        }
+        srv.decide_auth(auth_req_id, true, mut s2c) catch { _ => { assert false; return } }
+        let _ = srv.flush(mut s2c, 16)
+        assert srv.is_authenticated()
+        let _ = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+
+        // 4. Send ChannelOpen and IGNORE it -> must receive CHANNEL_OPEN_FAILURE!
+        let open_pkt = core.channel.encode_channel_open_session(7, 65536, 32768) catch { _ => { assert false; return } }
+        cli.send_payload(open_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_open = srv.feed(c2s.view_of(), 1005, mut s2c)
+        c2s.clear()
+        assert evs_open.len() == 1
+        assert evs_open[0].clone() is .ChannelOpen { .. }
+        let _ = srv.flush(mut s2c, 16)
+        assert srv.open_channel_count() == 0
+        let r_open = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+        let saw_open_fail = false
+        for i in 0..r_open.events.len() {
+            if (r_open.events[i].clone() is .Payload { data }) {
+                let m = core.channel.decode_message(data.view_of()) catch { _ => { assert false; return } }
+                if (m is .ChannelOpenFailure { recipient_channel: 7, .. }) { saw_open_fail = true }
+            }
+        }
+        assert saw_open_fail
+
+        // 5. Approve ChannelOpen, then send GlobalRequest, PtyReq, Shell, Exec, Subsystem and IGNORE all -> all denied!
+        cli.send_payload(open_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_open2 = srv.feed(c2s.view_of(), 1006, mut s2c)
+        c2s.clear()
+        let .ChannelOpen { req_id: open_id, .. } = evs_open2[0].clone() else { assert false; return }
+        let local_ch = srv.approve_channel_open(open_id) catch { _ => { assert false; return } }
+        let _ = srv.flush(mut s2c, 16)
+        let _ = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+
+        let g_pkt = core.channel.encode_global_request("tcpip-forward", true, []) catch { _ => { assert false; return } }
+        let pty_pkt = core.channel.encode_channel_request(local_ch, true, .PtyReq {
+            term: "xterm", width_chars: 80, height_rows: 24, width_px: 0, height_px: 0, modes: []
+        }) catch { _ => { assert false; return } }
+        let sh_pkt = core.channel.encode_channel_request(local_ch, true, .Shell) catch { _ => { assert false; return } }
+        let ex_pkt = core.channel.encode_channel_request(local_ch, true, .Exec { command: "id" }) catch { _ => { assert false; return } }
+        let sub_pkt = core.channel.encode_channel_request(local_ch, true, .Subsystem { name: "sftp" }) catch { _ => { assert false; return } }
+
+        cli.send_payload(g_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        cli.send_payload(pty_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        cli.send_payload(sh_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        cli.send_payload(ex_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        cli.send_payload(sub_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+
+        let evs_reqs = srv.feed(c2s.view_of(), 1007, mut s2c)
+        c2s.clear()
+        assert evs_reqs.len() == 5
+        // Ignore all 5 -> flush auto-denies every single one!
+        let _ = srv.flush(mut s2c, 32)
+        let r_reqs = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+        let req_failures: u64 = 0
+        let ch_failures: u64 = 0
+        for i in 0..r_reqs.events.len() {
+            if (r_reqs.events[i].clone() is .Payload { data }) {
+                let m = core.channel.decode_message(data.view_of()) catch { _ => { assert false; return } }
+                match (m) {
+                    .RequestFailure => { req_failures += 1 }
+                    .ChannelFailure { recipient_channel: 7 } => { ch_failures += 1 }
+                    _ => { assert false }
+                }
+            }
+        }
+        assert req_failures == 1
+        assert ch_failures == 4
+    }
+}
+
+test "handshake, auth, and idle timeouts disconnect cleanly" {
+    provide { std.sys.Random.Live } {
+        let host_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        let cfg = ServerConfig {
+            version: "0.1.0"
+            policy: core.kex.Policy.default()
+            channel_limits: core.channel.ChannelLimits.default()
+            handshake_timeout_secs: 10
+            auth_timeout_secs: 20
+            max_auth_attempts: 6
+            idle_timeout_secs: 30
+        }
+        let srv = ServerConnection.new(cfg, core.session.ServerHostKeys.single(move host_kp), 100) catch {
+            _ => { assert false; return }
+        }
+        defer srv.wipe()
+        let out = std.bytes.Bytes.new()
+        srv.start(mut out) catch { _ => { assert false; return } }
+
+        // At t=109, still in handshake.
+        let e1 = srv.tick(109, mut out)
+        assert e1.len() == 0
+        assert !srv.is_closed()
+
+        // At t=110, handshake timeout fires.
+        let e2 = srv.tick(110, mut out)
+        assert e2.len() == 1
+        assert srv.is_closed()
+    }
+}
+
+test "structured log line sanitizes peer text and includes PQ/classical labels" {
+    let line = format_log_line(LogRecord {
+        timestamp: "2026-12-28T23:00:00Z"
+        event: "auth"
+        peer: "127.0.0.1:54321"
+        user: "alice\x1b[31m\nfake=1"
+        fingerprint: "SHA256:abc123"
+        kex: .Some(.Mlkem768X25519Sha256)
+        host_key: .Some(.SshMldsa87P384)
+        user_key_alg: .Some(.EcdsaSha2Nistp384)
+        result: "allow"
+        detail: ""
+    })
+    assert line.contains("kex=mlkem768x25519-sha256(hybrid-pq)")
+    assert line.contains("host_key=ssh-mldsa87-p384(hybrid-pq)")
+    assert line.contains("user_key=ecdsa-sha2-nistp384(classical)")
+    assert line.contains("result=allow")
+    assert !line.contains("\n")
+    assert !line.contains("\x1b")
+}

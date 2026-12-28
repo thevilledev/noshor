@@ -81,6 +81,12 @@ pub fn LoadedPrivateKey.wipe(move k: LoadedPrivateKey) {
     pair.wipe()
 }
 
+/// Consumes `k` and returns its inner `HostKeyPair`.
+pub fn LoadedPrivateKey.into_pair(move k: LoadedPrivateKey) -> core.kex.HostKeyPair {
+    let LoadedPrivateKey { pair, comment: _ } = move k
+    move pair
+}
+
 /// Returns the algorithm of `k`.
 pub fn LoadedPrivateKey.alg(k: LoadedPrivateKey) -> core.kex.HostKeyAlg {
     k.pair.alg()

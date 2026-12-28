@@ -1,0 +1,1076 @@
+/// `noshor serve` CLI: ordinary-user-only SSH server using `server.ServerLoop` and `pty.Pty`.
+///
+/// Security invariants:
+/// - Refuses to start as root (`uid == 0` or `euid == 0`).
+/// - Serves ONLY the invoking user (identical refusal for unknown user and wrong key).
+/// - Binds `127.0.0.1` by default unless explicitly given `--listen` / `--bind`.
+/// - NEVER silently generates a host key; refuses to start if missing and prints the exact creation command.
+/// - Runs shells and commands through Blood's official `pty` package with an explicit 7-variable env allow-list
+///   (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`).
+/// - Cleanly terminates and reaps every child process when a channel/session closes or the server stops.
+/// - Structured audit logs to stderr (who, when, from where, fingerprint, negotiated algs with PQ/classical labels, result);
+///   all peer text sanitized; never logs secrets or plaintext.
+namespace noshor
+
+priv const SERVE_SIG_TOKEN: u64 = server.EXTRA_TOKEN_BASE
+priv const SERVE_PTY_TOKEN_BASE: u64 = server.EXTRA_TOKEN_BASE + 1
+
+/// Parsed options for `noshor serve`.
+pub struct ServeOpts {
+    pub bind_addr: str
+    pub port: u16
+    pub host_keys: Vec<str>
+    pub authorized_keys: str
+    pub strict: bool
+    pub max_connections: u64
+    pub max_unauth: u64
+    pub handshake_timeout_secs: u64
+    pub auth_timeout_secs: u64
+    pub max_auth_attempts: u64
+    pub max_channels: u64
+    pub idle_timeout_secs: u64
+}
+
+priv fn print_serve_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+usage: noshor serve [options]
+       noshor serve init --host-key PATH [--type ssh-mldsa87-p384|ecdsa-sha2-nistp384]
+
+options:
+  --listen, --bind ADDR      bind address (default: 127.0.0.1)
+  -p, --port PORT            listen TCP port (default: 2222)
+  --host-key PATH            host private key file (may be given up to twice; never auto-created)
+  --authorized-keys PATH     authorized public keys file (default: ~/.config/noshor/authorized_keys)
+  --strict                   require mlkem1024nistp384-sha384 + ssh-mldsa87-p384 only
+  --max-connections N        max total concurrent connections (default: 32)
+  --max-unauth N             max unauthenticated concurrent connections (default: 8)
+  --handshake-timeout SECS   max seconds for initial handshake (default: 30)
+  --auth-timeout SECS        max seconds for user authentication (default: 60)
+  --max-auth-attempts N      max failed auth attempts per connection (default: 6)
+  --max-channels N           max open channels per connection (default: 10)
+  --idle-timeout SECS        disconnect after N idle seconds (default: 300)
+  -h, --help                 show this help
+
+note: noshor serve runs only as an ordinary user (refuses uid/euid 0) and serves only that user.
+"""
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if (s.is_empty() || s.len() > 18) {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 0x30 || b > 0x39) {
+            return .None
+        }
+        val = val * 10 + (b - 0x30).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn parse_port_u16(s: str) -> Option<u16> {
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if (v > 65535) { return .None }
+    .Some(v.to_u16())
+}
+
+/// Checks whether the current process has real UID 0 or effective UID 0 (`SERVE` root refusal).
+pub fn is_running_as_root() -> bool needs { std.sys.Fs } {
+    if (std.os.current_euid() is .Some(euid)) {
+        if (euid == 0) {
+            return true
+        }
+    }
+    // Also check real UID from /proc/self/status on Linux (covers setuid/mixed uid==0).
+    let status_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    if (status_opt is .Some(status)) {
+        let pos: u64 = 0
+        while (pos < status.len()) {
+            let end = pos
+            while (end < status.len() && status.byte(end) != 0x0a) {
+                end += 1
+            }
+            let line = status[pos..end]
+            if (line.starts_with("Uid:")) {
+                // Format: "Uid:\t<real>\t<eff>\t<saved>\t<fs>"
+                let cur: u64 = 4
+                let field_idx: u64 = 0
+                while (cur < line.len() && field_idx < 2) {
+                    while (cur < line.len() && (line.byte(cur) == 0x20 || line.byte(cur) == 0x09)) {
+                        cur += 1
+                    }
+                    let start = cur
+                    while (cur < line.len() && line.byte(cur) >= 0x30 && line.byte(cur) <= 0x39) {
+                        cur += 1
+                    }
+                    if (cur > start) {
+                        if (line[start..cur] == "0") {
+                            return true
+                        }
+                        field_idx += 1
+                    } else {
+                        break
+                    }
+                }
+                break
+            }
+            pos = end + 1
+        }
+    }
+    false
+}
+
+/// Determines the current ordinary username from environment (`USER` / `LOGNAME`).
+priv fn current_ordinary_username() -> Option<str> needs { std.sys.Env } {
+    let u = match (std.sys.Env.var("USER")) {
+        .Some(v) => v
+        .None => match (std.sys.Env.var("LOGNAME")) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    let clean = u.trim()
+    if (clean.is_empty() || clean == "root") {
+        return .None
+    }
+    .Some(clean.clone())
+}
+
+/// Builds the strictly allow-listed child environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`).
+/// Never leaks arbitrary parent environment variables or secrets.
+pub fn build_child_env_allowlist(
+    username: str,
+    term_override: str,
+) -> Vec<(str, str)> needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = []
+    let path_val = match (std.sys.Env.var("PATH")) {
+        .Some(v) => if (v.is_empty()) { "/usr/local/bin:/usr/bin:/bin" } else { v }
+        .None => "/usr/local/bin:/usr/bin:/bin"
+    }
+    pairs.push(("PATH", move path_val))
+
+    if (std.sys.Env.var("HOME") is .Some(home)) {
+        if (!home.is_empty()) {
+            pairs.push(("HOME", move home))
+        }
+    }
+    pairs.push(("USER", username.clone()))
+    pairs.push(("LOGNAME", username.clone()))
+
+    let shell_val = match (std.sys.Env.var("SHELL")) {
+        .Some(v) => if (v.is_empty()) { "/bin/sh" } else { v }
+        .None => "/bin/sh"
+    }
+    pairs.push(("SHELL", move shell_val))
+
+    let clean_term = core.transport.sanitize_peer_text(term_override)
+    let term_val = if (!clean_term.is_empty() && clean_term.len() <= 64) {
+        move clean_term
+    } else {
+        match (std.sys.Env.var("TERM")) {
+            .Some(v) => if (v.is_empty()) { "xterm-256color" } else { v }
+            .None => "xterm-256color"
+        }
+    }
+    pairs.push(("TERM", move term_val))
+
+    let lang_val = match (std.sys.Env.var("LANG")) {
+        .Some(v) => if (v.is_empty()) { "C.UTF-8" } else { v }
+        .None => "C.UTF-8"
+    }
+    pairs.push(("LANG", move lang_val))
+
+    move pairs
+}
+
+/// Maps a standard RFC 4254 signal name (without `SIG` prefix) to `pty.Signal`.
+priv fn map_ssh_signal(name: str) -> Option<pty.Signal> {
+    if (name == "HUP") { return .Some(.Hangup) }
+    if (name == "INT") { return .Some(.Interrupt) }
+    if (name == "QUIT") { return .Some(.Quit) }
+    if (name == "TERM") { return .Some(.Terminate) }
+    if (name == "KILL") { return .Some(.Kill) }
+    .None
+}
+
+/// Maps a POSIX signal number to its RFC 4254 signal name.
+priv fn signal_number_to_ssh_name(sig: u32) -> str {
+    if (sig == 1) { return "HUP" }
+    if (sig == 2) { return "INT" }
+    if (sig == 3) { return "QUIT" }
+    if (sig == 6) { return "ABRT" }
+    if (sig == 9) { return "KILL" }
+    if (sig == 13) { return "PIPE" }
+    if (sig == 14) { return "ALRM" }
+    if (sig == 15) { return "TERM" }
+    "KILL"
+}
+
+/// Emits a structured audit log line to stderr.
+priv fn emit_serve_log(
+    event: str,
+    peer: str,
+    user: str,
+    fp: str,
+    neg: Option<core.kex.Negotiated>,
+    user_key_alg: Option<core.kex.HostKeyAlg>,
+    result: str,
+    detail: str,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let kex_opt: Option<core.kex.KexAlg> = match (neg) {
+        .Some(n) => .Some(n.kex)
+        .None => .None
+    }
+    let hk_opt: Option<core.kex.HostKeyAlg> = match (neg) {
+        .Some(n) => .Some(n.host_key)
+        .None => .None
+    }
+    let line = core.server.format_log_line(core.server.LogRecord {
+        timestamp: server.utc_now_iso()
+        event: event.clone()
+        peer: peer.clone()
+        user: user.clone()
+        fingerprint: fp.clone()
+        kex: kex_opt
+        host_key: hk_opt
+        user_key_alg: user_key_alg
+        result: result.clone()
+        detail: detail.clone()
+    })
+    std.sys.Stdio.eprintln(line)
+}
+
+/// Loads a host key file strictly: refuses if missing (printing exact creation commands),
+/// checks 0600 permissions, and returns the raw PEM bytes wrapped in `std.crypto.Secret`.
+priv fn load_host_key_secret(path: str) -> Result<std.crypto.Secret<Vec<u8>>, str> needs { std.sys.Fs } {
+    let exists_ok = match (try std.sys.Fs.exists(path)) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if (!exists_ok) {
+        let q = shell_single_quote(path)
+        return .Err(
+            "host key not found at '$path'\nnoshor serve never creates host keys automatically. Create it explicitly with:\n  noshor key new -f $q\nor:\n  noshor serve init --host-key $q"
+        )
+    }
+    match (check_private_key_permissions(path)) {
+        .Ok(_) => {}
+        .Err(msg) => return .Err(move msg)
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        e => return .Err("failed to read host key '$path': $e")
+    }
+    let secret = std.crypto.Secret.new<Vec<u8>>(move raw)
+    // Validate that the PEM decodes cleanly and is an approved algorithm.
+    let loaded = core.keyfile.decode_openssh_private_key(secret.expose_bytes()) catch {
+        e => {
+            secret.wipe()
+            return .Err(format_keyfile_error(path, e))
+        }
+    }
+    loaded.wipe()
+    .Ok(move secret)
+}
+
+/// Explicit host-key initialization subcommand: `noshor serve init --host-key PATH [--type ALG]`.
+priv fn run_serve_init(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let host_key_path = ""
+    let key_type = "ssh-mldsa87-p384"
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-h" || a == "--help") {
+            std.sys.Stdio.write_out(std.bytes.of_str(
+                "usage: noshor serve init --host-key PATH [--type ssh-mldsa87-p384|ecdsa-sha2-nistp384]\n"
+            ))?
+            return 0
+        } else if (a == "--host-key" || a == "-f") {
+            if (i + 1 >= args.len()) {
+                std.sys.Stdio.eprintln("noshor serve init: missing path after $a")
+                return 2
+            }
+            host_key_path = args[i + 1].clone()
+            i += 2
+        } else if (a == "--type" || a == "-t") {
+            if (i + 1 >= args.len()) {
+                std.sys.Stdio.eprintln("noshor serve init: missing algorithm after $a")
+                return 2
+            }
+            key_type = args[i + 1].clone()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("noshor serve init: unknown argument '$a'")
+            return 2
+        }
+    }
+    if (host_key_path.is_empty()) {
+        std.sys.Stdio.eprintln("noshor serve init: --host-key PATH is required")
+        return 2
+    }
+    if (key_type != "ssh-mldsa87-p384") {
+        std.sys.Stdio.eprintln("noshor serve init: only ssh-mldsa87-p384 host key generation is supported (got '$key_type')")
+        return 2
+    }
+    let key_args: Vec<str> = ["new", "-f", move host_key_path]
+    run_key_cmd(key_args.view_of())?
+}
+
+/// Parses `noshor serve` CLI arguments.
+priv fn parse_serve_args(args: [str]) -> Result<ServeOpts, str> needs { std.sys.Env } {
+    let home = match (std.sys.Env.var("HOME")) {
+        .Some(v) => v
+        .None => ""
+    }
+    let default_hk = if (home.is_empty()) { "host_key" } else { "$home/.config/noshor/host_key" }
+    let default_ak = if (home.is_empty()) { "authorized_keys" } else { "$home/.config/noshor/authorized_keys" }
+
+    let opts = ServeOpts {
+        bind_addr: server.DEFAULT_BIND_ADDR
+        port: server.DEFAULT_PORT
+        host_keys: []
+        authorized_keys: move default_ak
+        strict: false
+        max_connections: server.DEFAULT_MAX_CONNECTIONS
+        max_unauth: server.DEFAULT_MAX_UNAUTH_CONNECTIONS
+        handshake_timeout_secs: core.server.DEFAULT_HANDSHAKE_TIMEOUT_SECS
+        auth_timeout_secs: core.server.DEFAULT_AUTH_TIMEOUT_SECS
+        max_auth_attempts: core.server.DEFAULT_MAX_AUTH_ATTEMPTS
+        max_channels: core.channel.DEFAULT_MAX_OPEN_CHANNELS
+        idle_timeout_secs: core.server.DEFAULT_IDLE_TIMEOUT_SECS
+    }
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--listen" || a == "--bind") {
+            if (i + 1 >= args.len()) { return .Err("missing address after $a") }
+            opts.bind_addr = args[i + 1].clone()
+            i += 2
+        } else if (a == "-p" || a == "--port") {
+            if (i + 1 >= args.len()) { return .Err("missing port after $a") }
+            let .Some(p) = parse_port_u16(args[i + 1]) else {
+                return .Err("invalid port '${args[i + 1]}'")
+            }
+            opts.port = p
+            i += 2
+        } else if (a == "--host-key") {
+            if (i + 1 >= args.len()) { return .Err("missing path after --host-key") }
+            if (opts.host_keys.len() >= 2) {
+                return .Err("at most 2 --host-key files are supported")
+            }
+            opts.host_keys.push(args[i + 1].clone())
+            i += 2
+        } else if (a == "--authorized-keys") {
+            if (i + 1 >= args.len()) { return .Err("missing path after --authorized-keys") }
+            opts.authorized_keys = args[i + 1].clone()
+            i += 2
+        } else if (a == "--strict") {
+            opts.strict = true
+            i += 1
+        } else if (a == "--max-connections") {
+            if (i + 1 >= args.len()) { return .Err("missing number after --max-connections") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --max-connections") }
+            if (n == 0 || n > 1024) { return .Err("--max-connections must be 1..1024") }
+            opts.max_connections = n
+            i += 2
+        } else if (a == "--max-unauth") {
+            if (i + 1 >= args.len()) { return .Err("missing number after --max-unauth") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --max-unauth") }
+            if (n == 0 || n > 1024) { return .Err("--max-unauth must be 1..1024") }
+            opts.max_unauth = n
+            i += 2
+        } else if (a == "--handshake-timeout") {
+            if (i + 1 >= args.len()) { return .Err("missing seconds after --handshake-timeout") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --handshake-timeout") }
+            if (n == 0 || n > 3600) { return .Err("--handshake-timeout must be 1..3600") }
+            opts.handshake_timeout_secs = n
+            i += 2
+        } else if (a == "--auth-timeout") {
+            if (i + 1 >= args.len()) { return .Err("missing seconds after --auth-timeout") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --auth-timeout") }
+            if (n == 0 || n > 3600) { return .Err("--auth-timeout must be 1..3600") }
+            opts.auth_timeout_secs = n
+            i += 2
+        } else if (a == "--max-auth-attempts") {
+            if (i + 1 >= args.len()) { return .Err("missing number after --max-auth-attempts") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --max-auth-attempts") }
+            if (n == 0 || n > 100) { return .Err("--max-auth-attempts must be 1..100") }
+            opts.max_auth_attempts = n
+            i += 2
+        } else if (a == "--max-channels") {
+            if (i + 1 >= args.len()) { return .Err("missing number after --max-channels") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --max-channels") }
+            if (n == 0 || n > 64) { return .Err("--max-channels must be 1..64") }
+            opts.max_channels = n
+            i += 2
+        } else if (a == "--idle-timeout") {
+            if (i + 1 >= args.len()) { return .Err("missing seconds after --idle-timeout") }
+            let .Some(n) = parse_u64_strict(args[i + 1]) else { return .Err("invalid --idle-timeout") }
+            if (n == 0 || n > 86400) { return .Err("--idle-timeout must be 1..86400") }
+            opts.idle_timeout_secs = n
+            i += 2
+        } else {
+            return .Err("unknown option '$a'")
+        }
+    }
+
+    if (opts.host_keys.is_empty()) {
+        opts.host_keys.push(move default_hk)
+    }
+    .Ok(move opts)
+}
+
+/// Checks if `key` matches any entry in `authorized_keys` using constant-time byte comparison.
+priv fn is_key_authorized(
+    authorized: [core.auth.AuthorizedKey],
+    key: core.kex.HostPublicKey,
+) -> bool {
+    let matched = false
+    for i in 0..authorized.len() {
+        if (authorized[i].key.alg == key.alg && authorized[i].key.blob.len() == key.blob.len()) {
+            if (std.crypto.ct_eq(authorized[i].key.blob.view_of(), key.blob.view_of())) {
+                matched = true
+            }
+        }
+    }
+    matched
+}
+
+/// Per-channel PTY session tracked by `noshor serve`.
+priv struct ChannelMeta {
+    conn_id: u64
+    channel_id: u32
+    term: str
+    cols: u16
+    rows: u16
+    xpixel: u16
+    ypixel: u16
+    started: bool
+}
+
+/// Running PTY child attached to `(conn_id, channel_id)`.
+priv linear struct ActivePty {
+    token: u64
+    conn_id: u64
+    channel_id: u32
+    raw_fd: i32
+    pty: pty.Pty
+}
+
+priv fn find_meta_idx(metas: [ChannelMeta], conn_id: u64, channel_id: u32) -> Option<u64> {
+    for i in 0..metas.len() {
+        if (metas[i].conn_id == conn_id && metas[i].channel_id == channel_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_meta_for_channel(mut metas: Vec<ChannelMeta>, conn_id: u64, channel_id: u32) {
+    let next: Vec<ChannelMeta> = []
+    for i in 0..metas.len() {
+        if (!(metas[i].conn_id == conn_id && metas[i].channel_id == channel_id)) {
+            next.push(metas[i].clone())
+        }
+    }
+    metas = move next
+}
+
+priv fn remove_meta_for_conn(mut metas: Vec<ChannelMeta>, conn_id: u64) {
+    let next: Vec<ChannelMeta> = []
+    for i in 0..metas.len() {
+        if (metas[i].conn_id != conn_id) {
+            next.push(metas[i].clone())
+        }
+    }
+    metas = move next
+}
+
+priv fn clamp_dim_u16(v: u32, fallback: u16) -> u16 {
+    if (v == 0) { return fallback }
+    if (v > 65535) { return 65535 }
+    v.to_u16()
+}
+
+/// Runs `noshor serve`.
+pub fn run_serve_cmd(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, pty.PtySys, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    if (args.len() > 0 && (args[0] == "-h" || args[0] == "--help")) {
+        print_serve_help()?
+        return 0
+    }
+    if (args.len() > 0 && args[0] == "init") {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        return run_serve_init(rest.view_of())?
+    }
+
+    // 1. Refuse to start as root (uid == 0 or euid == 0).
+    if (is_running_as_root()) {
+        std.sys.Stdio.eprintln("noshor serve: refusing to run as root (uid == 0 or euid == 0); run as an ordinary user")
+        return 2
+    }
+
+    let .Some(serving_user) = current_ordinary_username() else {
+        std.sys.Stdio.eprintln("noshor serve: could not determine non-root invoking user (set USER)")
+        return 2
+    }
+
+    let opts = match (parse_serve_args(args)) {
+        .Ok(o) => move o
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("noshor serve: $msg")
+            return 2
+        }
+    }
+
+    // 2. Load host key(s) explicitly — NEVER auto-create!
+    let hk_bundle = if (opts.host_keys.len() == 1) {
+        let s1 = match (load_host_key_secret(opts.host_keys[0])) {
+            .Ok(s) => move s
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("noshor serve: $msg")
+                return 2
+            }
+        }
+        server.HostKeyBundle.single_pem(move s1) catch {
+            e => {
+                std.sys.Stdio.eprintln("noshor serve: invalid host key: $e")
+                return 2
+            }
+        }
+    } else {
+        let s1 = match (load_host_key_secret(opts.host_keys[0])) {
+            .Ok(s) => move s
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("noshor serve: $msg")
+                return 2
+            }
+        }
+        let s2 = match (load_host_key_secret(opts.host_keys[1])) {
+            .Ok(s) => move s
+            .Err(msg) => {
+                s1.wipe()
+                std.sys.Stdio.eprintln("noshor serve: $msg")
+                return 2
+            }
+        }
+        server.HostKeyBundle.dual_pem(move s1, move s2) catch {
+            e => {
+                std.sys.Stdio.eprintln("noshor serve: invalid host keys: $e")
+                return 2
+            }
+        }
+    }
+
+    // 3. Load authorized_keys (refuse missing file or unsupported options/keys).
+    let ak_exists = match (try std.sys.Fs.exists(opts.authorized_keys)) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if (!ak_exists) {
+        hk_bundle.wipe()
+        std.sys.Stdio.eprintln("noshor serve: authorized_keys file not found at '${opts.authorized_keys}'")
+        return 2
+    }
+    let ak_text = std.sys.Fs.read_text(opts.authorized_keys) catch {
+        _ => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("noshor serve: failed to read '${opts.authorized_keys}'")
+            return 2
+        }
+    }
+    let ak_parsed = core.auth.parse_authorized_keys(ak_text) catch {
+        e => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("noshor serve: failed to parse '${opts.authorized_keys}': $e")
+            return 2
+        }
+    }
+    for i in 0..ak_parsed.rejected.len() {
+        let r = ak_parsed.rejected[i].clone()
+        std.sys.Stdio.eprintln("noshor serve: warning: rejected authorized_keys line ${r.line_number}: ${r.reason}")
+    }
+    if (ak_parsed.keys.is_empty()) {
+        hk_bundle.wipe()
+        std.sys.Stdio.eprintln("noshor serve: no valid approved keys found in '${opts.authorized_keys}'")
+        return 2
+    }
+
+    // 4. Build ServerLoop configuration and bind non-blocking listener.
+    let policy = if (opts.strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
+    let ch_limits = core.channel.ChannelLimits.default()
+    ch_limits.max_open_channels = opts.max_channels
+    let srv_cfg = core.server.ServerConfig {
+        version: VERSION
+        policy: policy
+        channel_limits: ch_limits
+        handshake_timeout_secs: opts.handshake_timeout_secs
+        auth_timeout_secs: opts.auth_timeout_secs
+        max_auth_attempts: opts.max_auth_attempts
+        idle_timeout_secs: opts.idle_timeout_secs
+    }
+    let listen_cfg = server.ListenConfig {
+        bind_addr: opts.bind_addr.clone()
+        port: opts.port
+        max_connections: opts.max_connections
+        max_unauth_connections: opts.max_unauth
+        server_config: move srv_cfg
+    }
+    let srv_loop = server.ServerLoop.bind(listen_cfg, move hk_bundle) catch {
+        e => {
+            std.sys.Stdio.eprintln("noshor serve: failed to bind ${opts.bind_addr}:${opts.port}: $e")
+            return 1
+        }
+    }
+    let actual_port = srv_loop.local_port()
+
+    // Watch SIGINT and SIGTERM for clean shutdown + child reaping.
+    let watch_sigs: Vec<std.sys.Signal> = [.Int, .Term]
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open(watch_sigs)) {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
+    if (sig_watcher_opt is .Some(w)) {
+        if (std.sys.Signals.poll_fd(w) is .Some(sfd)) {
+            let _ = try srv_loop.register_extra_fd(sfd.raw_fd(), SERVE_SIG_TOKEN)
+        }
+    }
+
+    let mode_label = if (opts.strict) { "strict" } else { "default" }
+    emit_serve_log(
+        "listen",
+        "${opts.bind_addr}:${actual_port}",
+        serving_user,
+        "",
+        .None,
+        .None,
+        "ready",
+        "policy=$mode_label max_conn=${opts.max_connections} max_unauth=${opts.max_unauth}",
+    )
+
+    let metas: Vec<ChannelMeta> = []
+    let ptys: Vec<ActivePty> = []
+    let next_pty_token: u64 = SERVE_PTY_TOKEN_BASE
+    let running = true
+
+    while (running) {
+        let batch = srv_loop.poll(25)
+
+        if (batch.accepted_rejected > 0) {
+            emit_serve_log(
+                "accept",
+                "listener",
+                "",
+                "",
+                .None,
+                .None,
+                "deny",
+                "connection limit reached (rejected=${batch.accepted_rejected})",
+            )
+        }
+
+        // Check shutdown signals.
+        if (sig_watcher_opt is .Some(w)) {
+            if ((try std.sys.Signals.try_recv(w)) is .Ok(.Some(_sig))) {
+                running = false
+            }
+        }
+
+        // Process SSH server events.
+        for i in 0..batch.events.len() {
+            let cid = batch.events[i].conn_id
+            let peer = batch.events[i].peer.clone()
+            let neg = srv_loop.negotiated(cid)
+            let auth_user = match (srv_loop.authenticated_user(cid)) {
+                .Some(u) => u
+                .None => ""
+            }
+            match (batch.events[i].event.clone()) {
+                .HandshakeComplete { kex: _, host_key: _, strict_kex, peer_banner } => {
+                    emit_serve_log(
+                        "handshake",
+                        peer,
+                        "",
+                        "",
+                        neg,
+                        .None,
+                        "ok",
+                        "peer_banner=$peer_banner strict_kex=$strict_kex",
+                    )
+                }
+                .RekeyComplete { kex: _, host_key: _, key_generation } => {
+                    emit_serve_log(
+                        "rekey",
+                        peer,
+                        auth_user,
+                        "",
+                        neg,
+                        .None,
+                        "ok",
+                        "generation=$key_generation",
+                    )
+                }
+                .AuthCheck { req_id, username, key, fingerprints, is_probe } => {
+                    // Enforce strict policy on user key algorithm as well.
+                    let alg_ok = if (opts.strict) { key.alg == .SshMldsa87P384 } else { true }
+                    // Serve ONLY the invoking ordinary user; identical refusal for unknown user or wrong key!
+                    let allow = alg_ok && username == serving_user && is_key_authorized(ak_parsed.keys.view_of(), key)
+                    let _ = try srv_loop.decide_auth(cid, req_id, allow)
+                    let ev_name = if (is_probe) { "auth_probe" } else { "auth" }
+                    let res_label = if (allow) { "allow" } else { "deny" }
+                    emit_serve_log(
+                        ev_name,
+                        peer,
+                        username,
+                        fingerprints.sha256,
+                        neg,
+                        .Some(key.alg),
+                        res_label,
+                        "",
+                    )
+                }
+                .GlobalRequest { req_id, request_type, want_reply: _ } => {
+                    let _ = try srv_loop.decide_global_request(cid, req_id, false)
+                    emit_serve_log("global_req", peer, auth_user, "", neg, .None, "deny", "type=$request_type")
+                }
+                .ChannelOpen { req_id, channel_type, sender_channel: _, initial_window: _, max_packet_size: _ } => {
+                    if (channel_type == "session") {
+                        match (try srv_loop.approve_channel_open(cid, req_id)) {
+                            .Ok(local_ch) => {
+                                metas.push(ChannelMeta {
+                                    conn_id: cid
+                                    channel_id: local_ch
+                                    term: "xterm-256color"
+                                    cols: 80
+                                    rows: 24
+                                    xpixel: 0
+                                    ypixel: 0
+                                    started: false
+                                })
+                                emit_serve_log("channel_open", peer, auth_user, "", neg, .None, "allow", "ch=$local_ch")
+                            }
+                            .Err(_) => {}
+                        }
+                    } else {
+                        let _ = try srv_loop.deny_channel_open(
+                            cid,
+                            req_id,
+                            core.channel.OPEN_UNKNOWN_CHANNEL_TYPE,
+                            "only session channels are permitted",
+                        )
+                        emit_serve_log("channel_open", peer, auth_user, "", neg, .None, "deny", "type=$channel_type")
+                    }
+                }
+                .PtyReq { req_id, channel_id, term, width_chars, height_rows, width_px, height_px, modes: _, want_reply: _ } => {
+                    if (find_meta_idx(metas.view_of(), cid, channel_id) is .Some(idx)) {
+                        metas[idx].term = term.clone()
+                        metas[idx].cols = clamp_dim_u16(width_chars, 80)
+                        metas[idx].rows = clamp_dim_u16(height_rows, 24)
+                        metas[idx].xpixel = clamp_dim_u16(width_px, 0)
+                        metas[idx].ypixel = clamp_dim_u16(height_px, 0)
+                        let _ = try srv_loop.decide_channel_request(cid, req_id, true)
+                    } else {
+                        let _ = try srv_loop.decide_channel_request(cid, req_id, false)
+                    }
+                }
+                .Shell { req_id, channel_id, want_reply: _ } => {
+                    let spawned = false
+                    if (find_meta_idx(metas.view_of(), cid, channel_id) is .Some(idx)) {
+                        if (!metas[idx].started) {
+                            let shell_prog = match (std.sys.Env.var("SHELL")) {
+                                .Some(v) => if (v.is_empty()) { "/bin/sh" } else { v }
+                                .None => "/bin/sh"
+                            }
+                            let env_pairs = build_child_env_allowlist(serving_user, metas[idx].term)
+                            let cwd_val = match (std.sys.Env.var("HOME")) {
+                                .Some(h) => h
+                                .None => ""
+                            }
+                            let spawn_opts = pty.SpawnOptions {
+                                cwd: move cwd_val
+                                env: .Clear(move env_pairs)
+                                size: pty.WinSize {
+                                    rows: metas[idx].rows
+                                    cols: metas[idx].cols
+                                    xpixel: metas[idx].xpixel
+                                    ypixel: metas[idx].ypixel
+                                }
+                                raw_win_args: .None
+                            }
+                            let empty_args: Vec<str> = []
+                            match (try pty.Pty.spawn(shell_prog, empty_args.view_of(), spawn_opts)) {
+                                .Ok(p) => {
+                                    let tok = next_pty_token
+                                    next_pty_token += 1
+                                    let raw_fd: i32 = match (p.wait_handle()) {
+                                        .PosixFd(fd) => fd
+                                        .WindowsPipe(_) => -1
+                                    }
+                                    if (raw_fd >= 0) {
+                                        let _ = try srv_loop.register_extra_fd(raw_fd, tok)
+                                    }
+                                    metas[idx].started = true
+                                    ptys.push(ActivePty {
+                                        token: tok
+                                        conn_id: cid
+                                        channel_id: channel_id
+                                        raw_fd: raw_fd
+                                        pty: move p
+                                    })
+                                    spawned = true
+                                }
+                                .Err(e) => {
+                                    emit_serve_log("shell", peer, auth_user, "", neg, .None, "error", "spawn failed: $e")
+                                }
+                            }
+                        }
+                    }
+                    let _ = try srv_loop.decide_channel_request(cid, req_id, spawned)
+                    let res_lbl = if (spawned) { "allow" } else { "deny" }
+                    emit_serve_log("shell", peer, auth_user, "", neg, .None, res_lbl, "ch=$channel_id")
+                }
+                .Exec { req_id, channel_id, command, want_reply: _ } => {
+                    let spawned = false
+                    if (find_meta_idx(metas.view_of(), cid, channel_id) is .Some(idx)) {
+                        if (!metas[idx].started) {
+                            let env_pairs = build_child_env_allowlist(serving_user, metas[idx].term)
+                            let cwd_val = match (std.sys.Env.var("HOME")) {
+                                .Some(h) => h
+                                .None => ""
+                            }
+                            let spawn_opts = pty.SpawnOptions {
+                                cwd: move cwd_val
+                                env: .Clear(move env_pairs)
+                                size: pty.WinSize {
+                                    rows: metas[idx].rows
+                                    cols: metas[idx].cols
+                                    xpixel: metas[idx].xpixel
+                                    ypixel: metas[idx].ypixel
+                                }
+                                raw_win_args: .None
+                            }
+                            let cmd_args: Vec<str> = ["-c", command.clone()]
+                            match (try pty.Pty.spawn("/bin/sh", cmd_args.view_of(), spawn_opts)) {
+                                .Ok(p) => {
+                                    let tok = next_pty_token
+                                    next_pty_token += 1
+                                    let raw_fd: i32 = match (p.wait_handle()) {
+                                        .PosixFd(fd) => fd
+                                        .WindowsPipe(_) => -1
+                                    }
+                                    if (raw_fd >= 0) {
+                                        let _ = try srv_loop.register_extra_fd(raw_fd, tok)
+                                    }
+                                    metas[idx].started = true
+                                    ptys.push(ActivePty {
+                                        token: tok
+                                        conn_id: cid
+                                        channel_id: channel_id
+                                        raw_fd: raw_fd
+                                        pty: move p
+                                    })
+                                    spawned = true
+                                }
+                                .Err(e) => {
+                                    emit_serve_log("exec", peer, auth_user, "", neg, .None, "error", "spawn failed: $e")
+                                }
+                            }
+                        }
+                    }
+                    let _ = try srv_loop.decide_channel_request(cid, req_id, spawned)
+                    let res_lbl = if (spawned) { "allow" } else { "deny" }
+                    emit_serve_log("exec", peer, auth_user, "", neg, .None, res_lbl, "ch=$channel_id")
+                }
+                .Subsystem { req_id, channel_id: _, name, want_reply: _ } => {
+                    let _ = try srv_loop.decide_channel_request(cid, req_id, false)
+                    emit_serve_log("subsystem", peer, auth_user, "", neg, .None, "deny", "name=$name")
+                }
+                .UnknownChannelRequest { req_id, channel_id: _, request_type, want_reply: _ } => {
+                    let _ = try srv_loop.decide_channel_request(cid, req_id, false)
+                    emit_serve_log("channel_req", peer, auth_user, "", neg, .None, "deny", "type=$request_type")
+                }
+                .WindowChange { channel_id, width_chars, height_rows, width_px, height_px } => {
+                    let new_size = pty.WinSize {
+                        rows: clamp_dim_u16(height_rows, 24)
+                        cols: clamp_dim_u16(width_chars, 80)
+                        xpixel: clamp_dim_u16(width_px, 0)
+                        ypixel: clamp_dim_u16(height_px, 0)
+                    }
+                    for j in 0..ptys.len() {
+                        if (ptys[j].conn_id == cid && ptys[j].channel_id == channel_id) {
+                            let _ = try ptys[j].pty.resize(new_size)
+                            break
+                        }
+                    }
+                }
+                .Signal { channel_id, signal_name } => {
+                    if (map_ssh_signal(signal_name) is .Some(psig)) {
+                        for j in 0..ptys.len() {
+                            if (ptys[j].conn_id == cid && ptys[j].channel_id == channel_id) {
+                                let _ = try ptys[j].pty.signal(psig)
+                                break
+                            }
+                        }
+                    }
+                }
+                .ChannelData { channel_id, data } => {
+                    for j in 0..ptys.len() {
+                        if (ptys[j].conn_id == cid && ptys[j].channel_id == channel_id) {
+                            let off: u64 = 0
+                            while (off < data.len()) {
+                                match (try ptys[j].pty.write_some(data.view_of()[off..data.len()])) {
+                                    .Ok(n) => {
+                                        if (n == 0) { break }
+                                        off += n
+                                    }
+                                    .Err(_) => break
+                                }
+                            }
+                            break
+                        }
+                    }
+                    let _ = try srv_loop.consume_channel_rx(cid, channel_id, data.len())
+                }
+                .ChannelExtendedData { channel_id, data_type: _, data } => {
+                    let _ = try srv_loop.consume_channel_rx(cid, channel_id, data.len())
+                }
+                .ChannelEof { channel_id: _ } => {}
+                .ChannelClose { channel_id } => {
+                    remove_meta_for_channel(mut metas, cid, channel_id)
+                    let pcount = ptys.len()
+                    for _k in 0..pcount {
+                        let ap = match (try ptys.swap_remove(0)) {
+                            .Ok(x) => move x
+                            .Err(_) => break
+                        }
+                        if (ap.conn_id == cid && ap.channel_id == channel_id) {
+                            if (ap.raw_fd >= 0) {
+                                srv_loop.deregister_extra_fd(ap.raw_fd)
+                            }
+                            let ActivePty { token: _, conn_id: _, channel_id: _, raw_fd: _, pty: p } = move ap
+                            let _st = p.kill_and_close()
+                        } else {
+                            ptys.push(move ap)
+                        }
+                    }
+                    emit_serve_log("channel_close", peer, auth_user, "", neg, .None, "ok", "ch=$channel_id")
+                }
+                .Disconnected { reason } => {
+                    remove_meta_for_conn(mut metas, cid)
+                    let pcount = ptys.len()
+                    for _k in 0..pcount {
+                        let ap = match (try ptys.swap_remove(0)) {
+                            .Ok(x) => move x
+                            .Err(_) => break
+                        }
+                        if (ap.conn_id == cid) {
+                            if (ap.raw_fd >= 0) {
+                                srv_loop.deregister_extra_fd(ap.raw_fd)
+                            }
+                            let ActivePty { token: _, conn_id: _, channel_id: _, raw_fd: _, pty: p } = move ap
+                            let _st = p.kill_and_close()
+                        } else {
+                            ptys.push(move ap)
+                        }
+                    }
+                    emit_serve_log("disconnect", peer, auth_user, "", neg, .None, "closed", reason)
+                }
+            }
+        }
+
+        // Pump output & check child exits for all active PTYs.
+        let pcount = ptys.len()
+        let zero_dur = std.time.millis(0)
+        for _k in 0..pcount {
+            let ap = match (try ptys.swap_remove(0)) {
+                .Ok(x) => move x
+                .Err(_) => break
+            }
+            // Non-blocking drain up to 8 reads per tick so no single PTY starves others.
+            for _r in 0..8 {
+                let buf = std.bytes.Bytes.new()
+                match (try ap.pty.read_within(mut buf, zero_dur)) {
+                    .Ok(n) => {
+                        if (n == 0) { break }
+                        let _ = try srv_loop.write_channel_data(ap.conn_id, ap.channel_id, buf.view_of())
+                    }
+                    .Err(_) => break
+                }
+            }
+            let exited = ap.pty.try_wait()
+            if (ap.pty.is_eof() || exited is .Some(_)) {
+                // Drain any final bytes before closing PTY.
+                for _r in 0..32 {
+                    let buf = std.bytes.Bytes.new()
+                    match (try ap.pty.read_within(mut buf, zero_dur)) {
+                        .Ok(n) => {
+                            if (n == 0) { break }
+                            let _ = try srv_loop.write_channel_data(ap.conn_id, ap.channel_id, buf.view_of())
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if (ap.raw_fd >= 0) {
+                    srv_loop.deregister_extra_fd(ap.raw_fd)
+                }
+                let ch_id = ap.channel_id
+                let cid = ap.conn_id
+                let ActivePty { token: _, conn_id: _, channel_id: _, raw_fd: _, pty: p } = move ap
+                let status = p.close()
+                match (status) {
+                    .Exited(code) => {
+                        let _ = try srv_loop.send_exit_status(cid, ch_id, code)
+                    }
+                    .Signaled(sig) => {
+                        let _ = try srv_loop.send_exit_signal(cid, ch_id, signal_number_to_ssh_name(sig))
+                    }
+                    .Unknown => {
+                        let _ = try srv_loop.send_exit_status(cid, ch_id, 1)
+                    }
+                }
+                let _ = try srv_loop.send_channel_eof(cid, ch_id)
+                let _ = try srv_loop.close_channel(cid, ch_id)
+                remove_meta_for_channel(mut metas, cid, ch_id)
+            } else {
+                ptys.push(move ap)
+            }
+        }
+
+        srv_loop.flush_all()
+    }
+
+    // Clean shutdown: kill & reap all remaining PTY children, close signals and server loop.
+    let rem_ptys = move ptys
+    loop {
+        match (std.Vec.into_empty(move rem_ptys)) {
+            .Ok(_) => break
+            .Err(v) => {
+                rem_ptys = move v
+                if ((try rem_ptys.pop()) is .Ok(ap)) {
+                    if (ap.raw_fd >= 0) {
+                        srv_loop.deregister_extra_fd(ap.raw_fd)
+                    }
+                    let ActivePty { token: _, conn_id: _, channel_id: _, raw_fd: _, pty: p } = move ap
+                    let _st = p.kill_and_close()
+                }
+            }
+        }
+    }
+    match (move sig_watcher_opt) {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+        .None => {}
+    }
+    srv_loop.close()
+    0
+}

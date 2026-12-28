@@ -40,6 +40,7 @@ pub const MAX_REQUEST_TYPE_LEN: u64 = 64
 pub const MAX_TERM_LEN: u64 = 64
 pub const MAX_TTY_MODES_LEN: u64 = 1_024
 pub const MAX_COMMAND_LEN: u64 = 16_384
+pub const MAX_SUBSYSTEM_NAME_LEN: u64 = 64
 pub const MAX_SIGNAL_NAME_LEN: u64 = 32
 pub const MAX_ERROR_MSG_LEN: u64 = 1_024
 pub const MAX_LANG_TAG_LEN: u64 = 64
@@ -85,6 +86,9 @@ pub enum ChannelRequestKind {
     Shell
     Exec {
         command: str
+    }
+    Subsystem {
+        name: str
     }
     WindowChange {
         width_chars: u32
@@ -353,6 +357,14 @@ pub fn encode_channel_request(
             core.wire.write_bool(mut out, want_reply)
             core.wire.write_string_str(mut out, command) catch { e => fail .WireError { err: e } }
         }
+        .Subsystem { name } => {
+            if (name.len() == 0 || name.len() > MAX_SUBSYSTEM_NAME_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, "subsystem") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, want_reply)
+            core.wire.write_string_str(mut out, name) catch { e => fail .WireError { err: e } }
+        }
         .WindowChange { width_chars, height_rows, width_px, height_px } => {
             core.wire.write_string_str(mut out, "window-change") catch { e => fail .WireError { err: e } }
             core.wire.write_bool(mut out, false)
@@ -553,6 +565,10 @@ pub fn decode_message(payload: [u8]) -> ChannelMessage fails { ChannelError } {
             let cmd = c.read_string_utf8(payload, MAX_COMMAND_LEN) catch { e => fail .WireError { err: e } }
             c.finish(payload) catch { e => fail .WireError { err: e } }
             .Exec { command: move cmd }
+        } else if (rtype == "subsystem") {
+            let sname = c.read_string_utf8(payload, MAX_SUBSYSTEM_NAME_LEN) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .Subsystem { name: core.transport.sanitize_peer_text(sname) }
         } else if (rtype == "window-change") {
             let wchars = c.read_u32(payload) catch { e => fail .WireError { err: e } }
             let hrows = c.read_u32(payload) catch { e => fail .WireError { err: e } }
