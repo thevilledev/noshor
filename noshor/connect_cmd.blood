@@ -544,7 +544,9 @@ pub fn run_connect_cmd(args: [str]) -> u8
     defer session.wipe()
 
     let out = std.bytes.Bytes.new()
-    let _ = try session.tick(std.sys.Clock.now() / 1_000_000_000, mut out)
+    session.tick(std.sys.Clock.now() / 1_000_000_000, mut out) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to initialize SSH session clock"); return EXIT_SSH_ERROR }
+    }
     session.start(mut out) catch {
         _ => { std.sys.Stdio.eprintln("noshor: failed to start SSH handshake"); return EXIT_SSH_ERROR }
     }
