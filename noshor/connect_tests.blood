@@ -1,0 +1,25 @@
+namespace noshor
+
+test "parse_connect_args parses default form, flags, and command args" {
+    let args: Vec<str> = ["-v", "-p", "2222", "-i", "/tmp/k", "alice@example.com", "echo", "hello", "world"]
+    let opts = parse_connect_args(args.view_of())
+    assert opts.is_ok()
+    if (opts is .Ok(o)) {
+        assert o.verbose
+        assert o.port == .Some(2222u16)
+        assert o.identity_file == .Some("/tmp/k")
+        assert o.host_spec == "alice@example.com"
+        assert o.command == .Some("echo hello world")
+    }
+}
+
+test "parse_connect_args disambiguates host named like subcommand via --" {
+    let args: Vec<str> = ["-v", "--", "serve", "id", "-un"]
+    let opts = parse_connect_args(args.view_of())
+    assert opts.is_ok()
+    if (opts is .Ok(o)) {
+        assert o.verbose
+        assert o.host_spec == "serve"
+        assert o.command == .Some("id -un")
+    }
+}

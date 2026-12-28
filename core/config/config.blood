@@ -1,0 +1,443 @@
+/// Pure sans-I/O configuration file parser for `noshor`.
+///
+/// Supported settings (case-insensitive):
+///   `Host`, `HostName`, `User`, `Port`, `IdentityFile`, `Strict`, `TrustFile`, `Agent`
+///
+/// Security guarantee: ANY unknown or unsupported setting (including OpenSSH `~/.ssh/config`
+/// directives and security settings) is refused with a clear explanation rather than
+/// silently ignored.
+namespace core.config
+
+/// Defensive file and structure limits.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 262_144
+pub const MAX_CONFIG_LINES: u64 = 4_096
+pub const MAX_CONFIG_BLOCKS: u64 = 512
+
+/// One unsupported setting encountered while parsing a config file.
+@derive(Eq, Show)
+pub struct UnsupportedSetting {
+    pub line: u64
+    pub key: str
+    pub is_security_setting: bool
+    pub hint: str
+}
+
+/// Errors returned by `Config.parse`.
+@derive(Eq, Show)
+pub enum ConfigError {
+    FileTooLarge
+    TooManyLines
+    TooManyBlocks
+    SyntaxError { line: u64, message: str }
+    InvalidValue { line: u64, key: str, message: str }
+    UnsupportedSettings { items: Vec<UnsupportedSetting> }
+}
+
+/// A single `Host` block (or global default block when `patterns` is empty).
+@derive(Eq, Show)
+pub struct HostBlock {
+    pub patterns: Vec<str>
+    pub hostname: Option<str>
+    pub user: Option<str>
+    pub port: Option<u16>
+    pub identity_file: Option<str>
+    pub strict: Option<bool>
+    pub trust_file: Option<str>
+    pub agent: Option<bool>
+}
+
+priv fn HostBlock.empty(move patterns: Vec<str>) -> HostBlock {
+    HostBlock {
+        patterns: move patterns
+        hostname: .None
+        user: .None
+        port: .None
+        identity_file: .None
+        strict: .None
+        trust_file: .None
+        agent: .None
+    }
+}
+
+/// Parsed `noshor` configuration file.
+@derive(Eq, Show)
+pub struct Config {
+    pub global: HostBlock
+    pub blocks: Vec<HostBlock>
+}
+
+/// Resolved settings for a target host alias (first-match-wins across matching `Host` blocks,
+/// then global defaults).
+@derive(Eq, Show)
+pub struct ResolvedHostConfig {
+    pub hostname: Option<str>
+    pub user: Option<str>
+    pub port: Option<u16>
+    pub identity_file: Option<str>
+    pub strict: Option<bool>
+    pub trust_file: Option<str>
+    pub agent: Option<bool>
+}
+
+pub fn ResolvedHostConfig.empty() -> ResolvedHostConfig {
+    ResolvedHostConfig {
+        hostname: .None
+        user: .None
+        port: .None
+        identity_file: .None
+        strict: .None
+        trust_file: .None
+        agent: .None
+    }
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 0x41 && b <= 0x5a) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(v) => v
+        .Err(_) => s.clone()
+    }
+}
+
+/// Parses a boolean config value (`yes`/`no`/`true`/`false`, case-insensitive).
+priv fn parse_bool_value(v: str) -> Option<bool> {
+    let low = ascii_lower(v)
+    if (low == "yes" || low == "true") {
+        return .Some(true)
+    }
+    if (low == "no" || low == "false") {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Splits a trimmed config line into `(key, value)` supporting `Key Value` and `Key=Value`.
+priv fn split_key_value(line: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while (i < line.len()) {
+        let b = line.byte(i)
+        if (b == 0x20 || b == 0x09 || b == 0x3d) {
+            break
+        }
+        i += 1
+    }
+    if (i == 0) {
+        return .None
+    }
+    let key = line[0..i].clone()
+    let j = i
+    while (j < line.len() && (line.byte(j) == 0x20 || line.byte(j) == 0x09)) {
+        j += 1
+    }
+    if (j < line.len() && line.byte(j) == 0x3d) {
+        j += 1
+        while (j < line.len() && (line.byte(j) == 0x20 || line.byte(j) == 0x09)) {
+            j += 1
+        }
+    }
+    if (j >= line.len()) {
+        return .None
+    }
+    let val = line[j..line.len()].trim()
+    // Strip matching double quotes around a value if present.
+    if (val.len() >= 2 && val.byte(0) == 0x22 && val.byte(val.len() - 1) == 0x22) {
+        val = val[1..(val.len() - 1)].clone()
+    }
+    if (val.is_empty()) {
+        return .None
+    }
+    .Some((move key, move val))
+}
+
+/// Splits whitespace-separated tokens from `s`.
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < s.len()) {
+        while (i < s.len() && (s.byte(i) == 0x20 || s.byte(i) == 0x09)) {
+            i += 1
+        }
+        let start = i
+        while (i < s.len() && s.byte(i) != 0x20 && s.byte(i) != 0x09) {
+            i += 1
+        }
+        if (i > start) {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Classifies an unsupported setting, returning `(is_security_setting, hint)`.
+priv fn explain_unsupported_key(key_lower: str) -> (bool, str) {
+    if (key_lower == "stricthostkeychecking") {
+        return (true, "noshor always refuses unknown or changed host keys unconditionally")
+    }
+    if (key_lower == "userknownhostsfile" || key_lower == "globalknownhostsfile") {
+        return (true, "use 'TrustFile' in noshor config instead")
+    }
+    if (key_lower == "forwardagent") {
+        return (true, "agent forwarding is not supported by noshor")
+    }
+    if (key_lower == "passwordauthentication"
+        || key_lower == "kbdinteractiveauthentication"
+        || key_lower == "challengeresponseauthentication"
+        || key_lower == "hostbasedauthentication"
+        || key_lower == "preferredauthentications"
+        || key_lower == "pubkeyauthentication")
+    {
+        return (true, "noshor allows public-key authentication only")
+    }
+    if (key_lower == "kexalgorithms"
+        || key_lower == "ciphers"
+        || key_lower == "macs"
+        || key_lower == "hostkeyalgorithms"
+        || key_lower == "pubkeyacceptedalgorithms"
+        || key_lower == "pubkeyacceptedkeytypes"
+        || key_lower == "compression")
+    {
+        return (true, "noshor enforces a fixed post-quantum algorithm policy (use 'Strict yes' to require ML-KEM-1024 and ssh-mldsa87-p384)")
+    }
+    if (key_lower == "proxycommand"
+        || key_lower == "proxyjump"
+        || key_lower == "localforward"
+        || key_lower == "remoteforward"
+        || key_lower == "dynamicforward"
+        || key_lower == "forwardx11"
+        || key_lower == "forwardx11trusted"
+        || key_lower == "localcommand"
+        || key_lower == "permitlocalcommand"
+        || key_lower == "include"
+        || key_lower == "match"
+        || key_lower == "certificatefile"
+        || key_lower == "identityagent"
+        || key_lower == "identitiesonly"
+        || key_lower == "verifyhostkeydns"
+        || key_lower == "checkhostip"
+        || key_lower == "hashknownhosts"
+        || key_lower == "batchmode")
+    {
+        return (true, "unsupported OpenSSH security/forwarding directive (noshor refuses unsupported settings rather than ignoring them)")
+    }
+    (false, "unsupported setting (supported: Host, HostName, User, Port, IdentityFile, Strict, TrustFile, Agent)")
+}
+
+/// Non-recursive glob matcher supporting `*` (0+ chars) and `?` (1 char).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while (ti < text.len()) {
+        if (pi < pattern.len() && (pattern.byte(pi) == 0x3f || pattern.byte(pi) == text.byte(ti))) {
+            pi += 1
+            ti += 1
+        } else if (pi < pattern.len() && pattern.byte(pi) == 0x2a) {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if (star_pi is .Some(sp)) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while (pi < pattern.len() && pattern.byte(pi) == 0x2a) {
+        pi += 1
+    }
+    pi == pattern.len()
+}
+
+/// Parses a `noshor` config file from UTF-8 text.
+/// Refuses ANY unknown or unsupported setting with `ConfigError.UnsupportedSettings`.
+pub fn Config.parse(text: str) -> Config fails { ConfigError } {
+    if (text.len() > MAX_CONFIG_FILE_BYTES) {
+        fail .FileTooLarge
+    }
+    let lines = text.lines()
+    if (lines.len() > MAX_CONFIG_LINES) {
+        fail .TooManyLines
+    }
+
+    let global = HostBlock.empty([])
+    let blocks: Vec<HostBlock> = []
+    let in_host_block = false
+    let cur = HostBlock.empty([])
+    let unsupported: Vec<UnsupportedSetting> = []
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let trimmed = lines[idx].trim()
+        if (trimmed.is_empty() || trimmed.starts_with("#")) {
+            continue
+        }
+        let .Some((raw_key, val)) = split_key_value(trimmed) else {
+            fail .SyntaxError { line: line_no, message: "expected 'Key Value' or 'Key=Value'" }
+        }
+        let key = ascii_lower(raw_key)
+
+        if (key == "host") {
+            let pats = split_ws(val)
+            if (pats.len() == 0) {
+                fail .InvalidValue { line: line_no, key: raw_key, message: "Host requires at least one pattern" }
+            }
+            if (in_host_block) {
+                if (blocks.len() >= MAX_CONFIG_BLOCKS) {
+                    fail .TooManyBlocks
+                }
+                blocks.push(move cur)
+            }
+            cur = HostBlock.empty(move pats)
+            in_host_block = true
+            continue
+        }
+
+        if (key == "hostname") {
+            if (in_host_block) {
+                if (cur.hostname.is_none()) { cur.hostname = .Some(move val) }
+            } else {
+                if (global.hostname.is_none()) { global.hostname = .Some(move val) }
+            }
+        } else if (key == "user") {
+            if (in_host_block) {
+                if (cur.user.is_none()) { cur.user = .Some(move val) }
+            } else {
+                if (global.user.is_none()) { global.user = .Some(move val) }
+            }
+        } else if (key == "port") {
+            let p = std.num.parse_u64(val) catch {
+                _ => fail .InvalidValue { line: line_no, key: raw_key, message: "invalid port number" }
+            }
+            if (p == 0 || p > 65535) {
+                fail .InvalidValue { line: line_no, key: raw_key, message: "port must be in 1..65535" }
+            }
+            if (in_host_block) {
+                if (cur.port.is_none()) { cur.port = .Some(p.to_u16()) }
+            } else {
+                if (global.port.is_none()) { global.port = .Some(p.to_u16()) }
+            }
+        } else if (key == "identityfile") {
+            if (in_host_block) {
+                if (cur.identity_file.is_none()) { cur.identity_file = .Some(move val) }
+            } else {
+                if (global.identity_file.is_none()) { global.identity_file = .Some(move val) }
+            }
+        } else if (key == "strict") {
+            let .Some(b) = parse_bool_value(val) else {
+                fail .InvalidValue { line: line_no, key: raw_key, message: "expected yes/no or true/false" }
+            }
+            if (in_host_block) {
+                if (cur.strict.is_none()) { cur.strict = .Some(b) }
+            } else {
+                if (global.strict.is_none()) { global.strict = .Some(b) }
+            }
+        } else if (key == "trustfile") {
+            if (in_host_block) {
+                if (cur.trust_file.is_none()) { cur.trust_file = .Some(move val) }
+            } else {
+                if (global.trust_file.is_none()) { global.trust_file = .Some(move val) }
+            }
+        } else if (key == "agent") {
+            let .Some(b) = parse_bool_value(val) else {
+                fail .InvalidValue { line: line_no, key: raw_key, message: "expected yes/no or true/false" }
+            }
+            if (in_host_block) {
+                if (cur.agent.is_none()) { cur.agent = .Some(b) }
+            } else {
+                if (global.agent.is_none()) { global.agent = .Some(b) }
+            }
+        } else {
+            let (is_sec, hint) = explain_unsupported_key(key)
+            unsupported.push(UnsupportedSetting {
+                line: line_no
+                key: core.transport.sanitize_peer_text(raw_key)
+                is_security_setting: is_sec
+                hint: move hint
+            })
+        }
+    }
+
+    if (unsupported.len() > 0) {
+        fail .UnsupportedSettings { items: move unsupported }
+    }
+
+    if (in_host_block) {
+        if (blocks.len() >= MAX_CONFIG_BLOCKS) {
+            fail .TooManyBlocks
+        }
+        blocks.push(move cur)
+    }
+
+    Config {
+        global: move global
+        blocks: move blocks
+    }
+}
+
+priv fn block_matches(block: HostBlock, alias: str) -> bool {
+    for i in 0..block.patterns.len() {
+        if (glob_match(block.patterns[i], alias)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_block_defaults(mut res: ResolvedHostConfig, b: HostBlock) {
+    if (res.hostname.is_none() && b.hostname is .Some(v)) { res.hostname = .Some(v.clone()) }
+    if (res.user.is_none() && b.user is .Some(v)) { res.user = .Some(v.clone()) }
+    if (res.port.is_none() && b.port is .Some(v)) { res.port = .Some(v) }
+    if (res.identity_file.is_none() && b.identity_file is .Some(v)) { res.identity_file = .Some(v.clone()) }
+    if (res.strict.is_none() && b.strict is .Some(v)) { res.strict = .Some(v) }
+    if (res.trust_file.is_none() && b.trust_file is .Some(v)) { res.trust_file = .Some(v.clone()) }
+    if (res.agent.is_none() && b.agent is .Some(v)) { res.agent = .Some(v) }
+}
+
+/// Resolves config settings for `alias` (first matching `Host` block wins per field, then global).
+pub fn Config.resolve(cfg: Config, alias: str) -> ResolvedHostConfig {
+    let res = ResolvedHostConfig.empty()
+    for i in 0..cfg.blocks.len() {
+        if (block_matches(cfg.blocks[i], alias)) {
+            apply_block_defaults(mut res, cfg.blocks[i])
+        }
+    }
+    apply_block_defaults(mut res, cfg.global)
+    res
+}
+
+/// Formats a `ConfigError` into a clear, actionable diagnostic message.
+pub fn format_config_error(path: str, err: ConfigError) -> str {
+    let safe_path = core.transport.sanitize_peer_text(path)
+    match (err) {
+        .FileTooLarge => "config '$safe_path' exceeds maximum size ($MAX_CONFIG_FILE_BYTES bytes)"
+        .TooManyLines => "config '$safe_path' exceeds maximum line count ($MAX_CONFIG_LINES)"
+        .TooManyBlocks => "config '$safe_path' exceeds maximum Host block count ($MAX_CONFIG_BLOCKS)"
+        .SyntaxError { line, message } => "config '$safe_path':$line: syntax error: $message"
+        .InvalidValue { line, key, message } => "config '$safe_path':$line: invalid value for '$key': $message"
+        .UnsupportedSettings { items } => {
+            let out = "config '$safe_path' contains unsupported settings (noshor refuses unsupported settings instead of ignoring them):\n"
+            for i in 0..items.len() {
+                let it = items[i]
+                let tag = if (it.is_security_setting) { " [security]" } else { "" }
+                out.push("  line ${it.line}: ${it.key}$tag — ${it.hint}\n")
+            }
+            if (safe_path.ends_with("/.ssh/config") || safe_path == ".ssh/config") {
+                out.push("note: noshor uses its own small config file (not ~/.ssh/config).\n")
+            }
+            out.push("supported settings: Host, HostName, User, Port, IdentityFile, Strict, TrustFile, Agent")
+            out
+        }
+    }
+}

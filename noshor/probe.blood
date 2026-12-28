@@ -360,7 +360,7 @@ priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
     }
 }
 
-priv fn is_retryable(err: std.sys.IoError) -> bool {
+pub fn is_retryable(err: std.sys.IoError) -> bool {
     match (err.kind) {
         .WouldBlock => true
         .Other(code) => code == std.os.EINTR

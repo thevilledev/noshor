@@ -2,7 +2,7 @@ Package {
     name: "noshor"
     version: "0.1.0"
     entry: "noshor.main"
-    caps: [.Stdio, .Env, .Random, .Net, .Fs, .Clock]
+    caps: [.Stdio, .Env, .Random, .Net, .Fs, .Clock, .Tty, .Process]
     deps: [
         Dep { name: "core", caps: [.Random, .Fs] }
     ]

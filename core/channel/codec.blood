@@ -1,0 +1,609 @@
+/// Sans-I/O RFC 4254 SSH Connection Protocol wire codec
+/// (global requests, channels, window adjust, data, extended data, EOF, close,
+/// session requests: `pty-req`, `shell`, `exec`, `window-change`, `exit-status`,
+/// `exit-signal`, `signal`).
+///
+/// Treats every peer byte as hostile: enforces strict length caps before allocating
+/// or slicing, rejects trailing bytes on known messages, and sanitizes peer text (`SEC-5`).
+namespace core.channel
+
+/// RFC 4254 §4 global request messages.
+pub const MSG_GLOBAL_REQUEST: u8 = 80
+pub const MSG_REQUEST_SUCCESS: u8 = 81
+pub const MSG_REQUEST_FAILURE: u8 = 82
+
+/// RFC 4254 §5 channel lifecycle and data messages.
+pub const MSG_CHANNEL_OPEN: u8 = 90
+pub const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91
+pub const MSG_CHANNEL_OPEN_FAILURE: u8 = 92
+pub const MSG_CHANNEL_WINDOW_ADJUST: u8 = 93
+pub const MSG_CHANNEL_DATA: u8 = 94
+pub const MSG_CHANNEL_EXTENDED_DATA: u8 = 95
+pub const MSG_CHANNEL_EOF: u8 = 96
+pub const MSG_CHANNEL_CLOSE: u8 = 97
+pub const MSG_CHANNEL_REQUEST: u8 = 98
+pub const MSG_CHANNEL_SUCCESS: u8 = 99
+pub const MSG_CHANNEL_FAILURE: u8 = 100
+
+/// RFC 4254 §5.2 extended data type for stderr.
+pub const EXTENDED_DATA_STDERR: u32 = 1
+
+/// RFC 4254 §5.1 channel open failure reason codes.
+pub const OPEN_ADMINISTRATIVELY_PROHIBITED: u32 = 1
+pub const OPEN_CONNECT_FAILED: u32 = 2
+pub const OPEN_UNKNOWN_CHANNEL_TYPE: u32 = 3
+pub const OPEN_RESOURCE_SHORTAGE: u32 = 4
+
+/// Strict defensive length caps for RFC 4254 fields (`TRANS-2`, `SEC-5`).
+pub const MAX_CHANNEL_TYPE_LEN: u64 = 64
+pub const MAX_REQUEST_TYPE_LEN: u64 = 64
+pub const MAX_TERM_LEN: u64 = 64
+pub const MAX_TTY_MODES_LEN: u64 = 1_024
+pub const MAX_COMMAND_LEN: u64 = 16_384
+pub const MAX_SIGNAL_NAME_LEN: u64 = 32
+pub const MAX_ERROR_MSG_LEN: u64 = 1_024
+pub const MAX_LANG_TAG_LEN: u64 = 64
+pub const MAX_GLOBAL_REQ_DATA_LEN: u64 = 16_384
+
+/// Maximum single `SSH_MSG_CHANNEL_DATA` data field that fits inside `MAX_PAYLOAD_LEN` (32768 - 9).
+pub const MAX_CHANNEL_DATA_LEN: u64 = 32_759
+/// Maximum single `SSH_MSG_CHANNEL_EXTENDED_DATA` data field (32768 - 13).
+pub const MAX_EXTENDED_DATA_LEN: u64 = 32_755
+/// Maximum inbound channel packet payload accepted by decoder (RFC 4253 §6.1).
+pub const MAX_DECODE_DATA_LEN: u64 = 32_768
+
+/// Errors from encoding, decoding, or managing RFC 4254 channels.
+@derive(Copy, Eq, Show)
+pub enum ChannelError {
+    EmptyPayload
+    UnknownMessageType { msg_type: u8 }
+    WireError { err: core.wire.Error }
+    LengthExceeded
+    TooManyChannels
+    UnknownChannel { channel_id: u32 }
+    InvalidChannelState
+    WindowOverflow
+    WindowExceeded
+    PacketTooLarge
+    OutboundBufferFull
+    ControlQueueFull
+    RandomFailed
+    InvalidLimit
+}
+
+/// Decoded `SSH_MSG_CHANNEL_REQUEST` payload kinds (RFC 4254 §6).
+@derive(Eq, Show)
+pub enum ChannelRequestKind {
+    PtyReq {
+        term: str
+        width_chars: u32
+        height_rows: u32
+        width_px: u32
+        height_px: u32
+        modes: Vec<u8>
+    }
+    Shell
+    Exec {
+        command: str
+    }
+    WindowChange {
+        width_chars: u32
+        height_rows: u32
+        width_px: u32
+        height_px: u32
+    }
+    ExitStatus {
+        code: u32
+    }
+    ExitSignal {
+        signal_name: str
+        core_dumped: bool
+        error_message: str
+        language_tag: str
+    }
+    Signal {
+        signal_name: str
+    }
+    Unknown {
+        request_type: str
+    }
+}
+
+/// Decoded RFC 4254 connection-layer message.
+@derive(Eq, Show)
+pub enum ChannelMessage {
+    GlobalRequest {
+        request_type: str
+        want_reply: bool
+    }
+    RequestSuccess {
+        data: Vec<u8>
+    }
+    RequestFailure
+    ChannelOpen {
+        channel_type: str
+        sender_channel: u32
+        initial_window: u32
+        max_packet_size: u32
+    }
+    ChannelOpenConfirmation {
+        recipient_channel: u32
+        sender_channel: u32
+        initial_window: u32
+        max_packet_size: u32
+    }
+    ChannelOpenFailure {
+        recipient_channel: u32
+        reason_code: u32
+        description: str
+        language_tag: str
+    }
+    ChannelWindowAdjust {
+        recipient_channel: u32
+        bytes_to_add: u32
+    }
+    ChannelData {
+        recipient_channel: u32
+        data: Vec<u8>
+    }
+    ChannelExtendedData {
+        recipient_channel: u32
+        data_type: u32
+        data: Vec<u8>
+    }
+    ChannelEof {
+        recipient_channel: u32
+    }
+    ChannelClose {
+        recipient_channel: u32
+    }
+    ChannelRequest {
+        recipient_channel: u32
+        want_reply: bool
+        kind: ChannelRequestKind
+    }
+    ChannelSuccess {
+        recipient_channel: u32
+    }
+    ChannelFailure {
+        recipient_channel: u32
+    }
+}
+
+/// Maps an RFC 4254 §6.10 signal name (e.g. `"TERM"`, `"INT"`, `"KILL"`) to a POSIX-style
+/// exit status `128 + signal_number` (falling back to `128` for unrecognized signal names).
+pub fn signal_name_to_exit_code(raw_name: str) -> u8 {
+    let name = if (raw_name.starts_with("SIG") && raw_name.len() > 3) {
+        raw_name[3..raw_name.len()]
+    } else {
+        raw_name
+    }
+    if (name == "HUP") { return 129 }
+    if (name == "INT") { return 130 }
+    if (name == "QUIT") { return 131 }
+    if (name == "ILL") { return 132 }
+    if (name == "ABRT") { return 134 }
+    if (name == "FPE") { return 136 }
+    if (name == "KILL") { return 137 }
+    if (name == "USR1") { return 138 }
+    if (name == "SEGV") { return 139 }
+    if (name == "USR2") { return 140 }
+    if (name == "PIPE") { return 141 }
+    if (name == "ALRM") { return 142 }
+    if (name == "TERM") { return 143 }
+    128
+}
+
+/// Encodes `SSH_MSG_GLOBAL_REQUEST` (message 80, RFC 4254 §4).
+pub fn encode_global_request(request_type: str, want_reply: bool, data: [u8]) -> Vec<u8> fails { ChannelError } {
+    if (request_type.len() == 0 || request_type.len() > MAX_REQUEST_TYPE_LEN || data.len() > MAX_GLOBAL_REQ_DATA_LEN) {
+        fail .LengthExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(6 + request_type.len() + data.len())
+    core.wire.write_byte(mut out, MSG_GLOBAL_REQUEST)
+    core.wire.write_string_str(mut out, request_type) catch { e => fail .WireError { err: e } }
+    core.wire.write_bool(mut out, want_reply)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_REQUEST_FAILURE` (message 82, RFC 4254 §4).
+pub fn encode_request_failure() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1)
+    out.push(MSG_REQUEST_FAILURE)
+    out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_OPEN` for a `"session"` channel (message 90, RFC 4254 §5.1, §6.1).
+pub fn encode_channel_open_session(
+    sender_channel: u32,
+    initial_window: u32,
+    max_packet_size: u32,
+) -> Vec<u8> fails { ChannelError } {
+    let out = std.bytes.Bytes.with_capacity(24)
+    core.wire.write_byte(mut out, MSG_CHANNEL_OPEN)
+    core.wire.write_string_str(mut out, "session") catch { e => fail .WireError { err: e } }
+    core.wire.write_u32(mut out, sender_channel)
+    core.wire.write_u32(mut out, initial_window)
+    core.wire.write_u32(mut out, max_packet_size)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (message 91, RFC 4254 §5.1).
+pub fn encode_channel_open_confirmation(
+    recipient_channel: u32,
+    sender_channel: u32,
+    initial_window: u32,
+    max_packet_size: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(17)
+    core.wire.write_byte(mut out, MSG_CHANNEL_OPEN_CONFIRMATION)
+    core.wire.write_u32(mut out, recipient_channel)
+    core.wire.write_u32(mut out, sender_channel)
+    core.wire.write_u32(mut out, initial_window)
+    core.wire.write_u32(mut out, max_packet_size)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_OPEN_FAILURE` (message 92, RFC 4254 §5.1).
+pub fn encode_channel_open_failure(
+    recipient_channel: u32,
+    reason_code: u32,
+    description: str,
+    language_tag: str,
+) -> Vec<u8> fails { ChannelError } {
+    if (description.len() > MAX_ERROR_MSG_LEN || language_tag.len() > MAX_LANG_TAG_LEN) {
+        fail .LengthExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(17 + description.len() + language_tag.len())
+    core.wire.write_byte(mut out, MSG_CHANNEL_OPEN_FAILURE)
+    core.wire.write_u32(mut out, recipient_channel)
+    core.wire.write_u32(mut out, reason_code)
+    core.wire.write_string_str(mut out, description) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, language_tag) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_WINDOW_ADJUST` (message 93, RFC 4254 §5.2).
+pub fn encode_window_adjust(recipient_channel: u32, bytes_to_add: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9)
+    core.wire.write_byte(mut out, MSG_CHANNEL_WINDOW_ADJUST)
+    core.wire.write_u32(mut out, recipient_channel)
+    core.wire.write_u32(mut out, bytes_to_add)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_DATA` (message 94, RFC 4254 §5.2).
+pub fn encode_channel_data(recipient_channel: u32, data: [u8]) -> Vec<u8> fails { ChannelError } {
+    if (data.len() > MAX_CHANNEL_DATA_LEN) {
+        fail .LengthExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(9 + data.len())
+    core.wire.write_byte(mut out, MSG_CHANNEL_DATA)
+    core.wire.write_u32(mut out, recipient_channel)
+    core.wire.write_string_bytes(mut out, data) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_EXTENDED_DATA` (message 95, RFC 4254 §5.2).
+pub fn encode_channel_extended_data(
+    recipient_channel: u32,
+    data_type: u32,
+    data: [u8],
+) -> Vec<u8> fails { ChannelError } {
+    if (data.len() > MAX_EXTENDED_DATA_LEN) {
+        fail .LengthExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(13 + data.len())
+    core.wire.write_byte(mut out, MSG_CHANNEL_EXTENDED_DATA)
+    core.wire.write_u32(mut out, recipient_channel)
+    core.wire.write_u32(mut out, data_type)
+    core.wire.write_string_bytes(mut out, data) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_EOF` (message 96, RFC 4254 §5.3).
+pub fn encode_channel_eof(recipient_channel: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    core.wire.write_byte(mut out, MSG_CHANNEL_EOF)
+    core.wire.write_u32(mut out, recipient_channel)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_CLOSE` (message 97, RFC 4254 §5.3).
+pub fn encode_channel_close(recipient_channel: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    core.wire.write_byte(mut out, MSG_CHANNEL_CLOSE)
+    core.wire.write_u32(mut out, recipient_channel)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_REQUEST` (message 98, RFC 4254 §5.4 & §6).
+pub fn encode_channel_request(
+    recipient_channel: u32,
+    want_reply: bool,
+    kind: ChannelRequestKind,
+) -> Vec<u8> fails { ChannelError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    core.wire.write_byte(mut out, MSG_CHANNEL_REQUEST)
+    core.wire.write_u32(mut out, recipient_channel)
+    match (kind) {
+        .PtyReq { term, width_chars, height_rows, width_px, height_px, modes } => {
+            if (term.len() > MAX_TERM_LEN || modes.len() > MAX_TTY_MODES_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, "pty-req") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, want_reply)
+            core.wire.write_string_str(mut out, term) catch { e => fail .WireError { err: e } }
+            core.wire.write_u32(mut out, width_chars)
+            core.wire.write_u32(mut out, height_rows)
+            core.wire.write_u32(mut out, width_px)
+            core.wire.write_u32(mut out, height_px)
+            core.wire.write_string_bytes(mut out, modes.view_of()) catch { e => fail .WireError { err: e } }
+        }
+        .Shell => {
+            core.wire.write_string_str(mut out, "shell") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, want_reply)
+        }
+        .Exec { command } => {
+            if (command.len() > MAX_COMMAND_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, "exec") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, want_reply)
+            core.wire.write_string_str(mut out, command) catch { e => fail .WireError { err: e } }
+        }
+        .WindowChange { width_chars, height_rows, width_px, height_px } => {
+            core.wire.write_string_str(mut out, "window-change") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, false)
+            core.wire.write_u32(mut out, width_chars)
+            core.wire.write_u32(mut out, height_rows)
+            core.wire.write_u32(mut out, width_px)
+            core.wire.write_u32(mut out, height_px)
+        }
+        .ExitStatus { code } => {
+            core.wire.write_string_str(mut out, "exit-status") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, false)
+            core.wire.write_u32(mut out, code)
+        }
+        .ExitSignal { signal_name, core_dumped, error_message, language_tag } => {
+            if (signal_name.len() > MAX_SIGNAL_NAME_LEN || error_message.len() > MAX_ERROR_MSG_LEN || language_tag.len() > MAX_LANG_TAG_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, "exit-signal") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, false)
+            core.wire.write_string_str(mut out, signal_name) catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, core_dumped)
+            core.wire.write_string_str(mut out, error_message) catch { e => fail .WireError { err: e } }
+            core.wire.write_string_str(mut out, language_tag) catch { e => fail .WireError { err: e } }
+        }
+        .Signal { signal_name } => {
+            if (signal_name.len() == 0 || signal_name.len() > MAX_SIGNAL_NAME_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, "signal") catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, false)
+            core.wire.write_string_str(mut out, signal_name) catch { e => fail .WireError { err: e } }
+        }
+        .Unknown { request_type } => {
+            if (request_type.len() == 0 || request_type.len() > MAX_REQUEST_TYPE_LEN) {
+                fail .LengthExceeded
+            }
+            core.wire.write_string_str(mut out, request_type) catch { e => fail .WireError { err: e } }
+            core.wire.write_bool(mut out, want_reply)
+        }
+    }
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_SUCCESS` (message 99, RFC 4254 §5.4).
+pub fn encode_channel_success(recipient_channel: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    core.wire.write_byte(mut out, MSG_CHANNEL_SUCCESS)
+    core.wire.write_u32(mut out, recipient_channel)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_CHANNEL_FAILURE` (message 100, RFC 4254 §5.4).
+pub fn encode_channel_failure(recipient_channel: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    core.wire.write_byte(mut out, MSG_CHANNEL_FAILURE)
+    core.wire.write_u32(mut out, recipient_channel)
+    out.into_vec()
+}
+
+/// Decodes one RFC 4254 connection-layer packet payload, enforcing strict length limits
+/// and rejecting malformed or truncated inputs without trapping.
+pub fn decode_message(payload: [u8]) -> ChannelMessage fails { ChannelError } {
+    if (payload.len() == 0) {
+        fail .EmptyPayload
+    }
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch { e => fail .WireError { err: e } }
+
+    if (mtype == MSG_GLOBAL_REQUEST) {
+        let req = c.read_string_utf8(payload, MAX_REQUEST_TYPE_LEN) catch { e => fail .WireError { err: e } }
+        let want_reply = c.read_bool(payload) catch { e => fail .WireError { err: e } }
+        // Request-specific trailing bytes are allowed by RFC 4254 §4 and ignored safely.
+        return .GlobalRequest {
+            request_type: core.transport.sanitize_peer_text(req)
+            want_reply: want_reply
+        }
+    }
+    if (mtype == MSG_REQUEST_SUCCESS) {
+        let rem = c.remaining(payload)
+        if (rem > MAX_GLOBAL_REQ_DATA_LEN) {
+            fail .LengthExceeded
+        }
+        let s = c.read_slice(payload, rem) catch { e => fail .WireError { err: e } }
+        let data = Vec.with_capacity<u8>(s.len())
+        for i in 0..s.len() {
+            data.push(s[i])
+        }
+        return .RequestSuccess { data: move data }
+    }
+    if (mtype == MSG_REQUEST_FAILURE) {
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .RequestFailure
+    }
+    if (mtype == MSG_CHANNEL_OPEN) {
+        let ctype = c.read_string_utf8(payload, MAX_CHANNEL_TYPE_LEN) catch { e => fail .WireError { err: e } }
+        let sender = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let win = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let max_pkt = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        if (ctype == "session") {
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+        }
+        return .ChannelOpen {
+            channel_type: core.transport.sanitize_peer_text(ctype)
+            sender_channel: sender
+            initial_window: win
+            max_packet_size: max_pkt
+        }
+    }
+    if (mtype == MSG_CHANNEL_OPEN_CONFIRMATION) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let sender = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let win = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let max_pkt = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelOpenConfirmation {
+            recipient_channel: recip
+            sender_channel: sender
+            initial_window: win
+            max_packet_size: max_pkt
+        }
+    }
+    if (mtype == MSG_CHANNEL_OPEN_FAILURE) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let reason = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let desc = c.read_string_utf8(payload, MAX_ERROR_MSG_LEN) catch { e => fail .WireError { err: e } }
+        let lang = c.read_string_utf8(payload, MAX_LANG_TAG_LEN) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelOpenFailure {
+            recipient_channel: recip
+            reason_code: reason
+            description: core.transport.sanitize_peer_text(desc)
+            language_tag: core.transport.sanitize_peer_text(lang)
+        }
+    }
+    if (mtype == MSG_CHANNEL_WINDOW_ADJUST) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let add = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelWindowAdjust {
+            recipient_channel: recip
+            bytes_to_add: add
+        }
+    }
+    if (mtype == MSG_CHANNEL_DATA) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let data = c.read_string_bytes(payload, MAX_DECODE_DATA_LEN) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelData {
+            recipient_channel: recip
+            data: move data
+        }
+    }
+    if (mtype == MSG_CHANNEL_EXTENDED_DATA) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let dtype = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let data = c.read_string_bytes(payload, MAX_DECODE_DATA_LEN) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelExtendedData {
+            recipient_channel: recip
+            data_type: dtype
+            data: move data
+        }
+    }
+    if (mtype == MSG_CHANNEL_EOF) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelEof { recipient_channel: recip }
+    }
+    if (mtype == MSG_CHANNEL_CLOSE) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelClose { recipient_channel: recip }
+    }
+    if (mtype == MSG_CHANNEL_REQUEST) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        let rtype = c.read_string_utf8(payload, MAX_REQUEST_TYPE_LEN) catch { e => fail .WireError { err: e } }
+        let want_reply = c.read_bool(payload) catch { e => fail .WireError { err: e } }
+        let kind: ChannelRequestKind = if (rtype == "pty-req") {
+            let term = c.read_string_utf8(payload, MAX_TERM_LEN) catch { e => fail .WireError { err: e } }
+            let wchars = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let hrows = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let wpx = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let hpx = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let modes = c.read_string_bytes(payload, MAX_TTY_MODES_LEN) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .PtyReq {
+                term: core.transport.sanitize_peer_text(term)
+                width_chars: wchars
+                height_rows: hrows
+                width_px: wpx
+                height_px: hpx
+                modes: move modes
+            }
+        } else if (rtype == "shell") {
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .Shell
+        } else if (rtype == "exec") {
+            let cmd = c.read_string_utf8(payload, MAX_COMMAND_LEN) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .Exec { command: move cmd }
+        } else if (rtype == "window-change") {
+            let wchars = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let hrows = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let wpx = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            let hpx = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .WindowChange {
+                width_chars: wchars
+                height_rows: hrows
+                width_px: wpx
+                height_px: hpx
+            }
+        } else if (rtype == "exit-status") {
+            let code = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .ExitStatus { code: code }
+        } else if (rtype == "exit-signal") {
+            let sname = c.read_string_utf8(payload, MAX_SIGNAL_NAME_LEN) catch { e => fail .WireError { err: e } }
+            let core_dumped = c.read_bool(payload) catch { e => fail .WireError { err: e } }
+            let emsg = c.read_string_utf8(payload, MAX_ERROR_MSG_LEN) catch { e => fail .WireError { err: e } }
+            let lang = c.read_string_utf8(payload, MAX_LANG_TAG_LEN) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .ExitSignal {
+                signal_name: core.transport.sanitize_peer_text(sname)
+                core_dumped: core_dumped
+                error_message: core.transport.sanitize_peer_text(emsg)
+                language_tag: core.transport.sanitize_peer_text(lang)
+            }
+        } else if (rtype == "signal") {
+            let sname = c.read_string_utf8(payload, MAX_SIGNAL_NAME_LEN) catch { e => fail .WireError { err: e } }
+            c.finish(payload) catch { e => fail .WireError { err: e } }
+            .Signal { signal_name: core.transport.sanitize_peer_text(sname) }
+        } else {
+            .Unknown { request_type: core.transport.sanitize_peer_text(rtype) }
+        }
+        return .ChannelRequest {
+            recipient_channel: recip
+            want_reply: want_reply
+            kind: move kind
+        }
+    }
+    if (mtype == MSG_CHANNEL_SUCCESS) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelSuccess { recipient_channel: recip }
+    }
+    if (mtype == MSG_CHANNEL_FAILURE) {
+        let recip = c.read_u32(payload) catch { e => fail .WireError { err: e } }
+        c.finish(payload) catch { e => fail .WireError { err: e } }
+        return .ChannelFailure { recipient_channel: recip }
+    }
+
+    fail .UnknownMessageType { msg_type: mtype }
+}
