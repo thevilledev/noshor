@@ -1,0 +1,852 @@
+/// Sans-I/O SSH user authentication (RFC 4252 §5-§7, RFC 8308 `server-sig-algs`,
+/// `docs/spec.md` §9 SIG-1..7, AUTH-1..2, SEC-4, SEC-5).
+///
+/// - Public-key authentication only (`ssh-mldsa87-p384` and `ecdsa-sha2-nistp384`).
+/// - Client never sends a `"none"` userauth request.
+/// - Signatures cover the SSH session identifier, username, service, algorithm name, and key blob.
+/// - `authorized_keys` rejects lines with unknown options rather than ignoring them.
+/// - Server enforces attempt and time limits and returns the identical failure for unknown users and wrong keys.
+namespace core.auth
+
+/// RFC 4253 §10 transport service negotiation messages.
+pub const MSG_SERVICE_REQUEST: u8 = 5
+pub const MSG_SERVICE_ACCEPT: u8 = 6
+
+/// RFC 4252 §5-§7 user authentication messages.
+pub const MSG_USERAUTH_REQUEST: u8 = 50
+pub const MSG_USERAUTH_FAILURE: u8 = 51
+pub const MSG_USERAUTH_SUCCESS: u8 = 52
+pub const MSG_USERAUTH_BANNER: u8 = 53
+pub const MSG_USERAUTH_PK_OK: u8 = 60
+
+pub const SERVICE_USERAUTH: str = "ssh-userauth"
+pub const SERVICE_CONNECTION: str = "ssh-connection"
+pub const METHOD_PUBLICKEY: str = "publickey"
+
+/// Default server authentication limits (`AUTH-2`).
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 6
+pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60
+
+/// Defensive bounds (`SEC-4`).
+pub const MAX_USERNAME_LEN: u64 = 128
+pub const MAX_SERVICE_NAME_LEN: u64 = 64
+pub const MAX_METHOD_NAME_LEN: u64 = 64
+pub const MAX_AUTH_BANNER_LEN: u64 = 4_096
+pub const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1_048_576
+pub const MAX_AUTHORIZED_KEYS_ENTRIES: u64 = 1_024
+pub const MAX_COMMAND_OPTION_LEN: u64 = 1_024
+pub const MAX_EXT_INFO_EXTENSIONS: u64 = 64
+pub const MAX_SIGNATURE_BLOB_LEN: u64 = 8_192
+
+/// Errors from authentication encoding/decoding/verification.
+@derive(Eq, Show)
+pub enum AuthError {
+    WireError { err: core.wire.Error }
+    EmptySessionId
+    InvalidUsername
+    InvalidService
+    UnsupportedAlgorithm { name: str }
+    KeyTypeMismatch
+    BadPublicKey
+    BadSignature
+    UnexpectedMessage { msg_type: u8 }
+    FileTooLarge
+    TooManyEntries
+    RandomFailed
+}
+
+/// Parsed options from an `authorized_keys` line.
+/// Unknown options are rejected during parsing (`AUTH-1`) and never silently dropped.
+@derive(Eq, Show)
+pub struct AuthorizedKeyOptions {
+    pub restrict: bool
+    pub no_port_forwarding: bool
+    pub no_agent_forwarding: bool
+    pub no_x11_forwarding: bool
+    pub no_pty: bool
+    pub no_user_rc: bool
+    pub command: Option<str>
+}
+
+pub fn AuthorizedKeyOptions.default() -> AuthorizedKeyOptions {
+    AuthorizedKeyOptions {
+        restrict: false
+        no_port_forwarding: false
+        no_agent_forwarding: false
+        no_x11_forwarding: false
+        no_pty: false
+        no_user_rc: false
+        command: .None
+    }
+}
+
+/// One validated `authorized_keys` entry.
+@derive(Eq)
+pub struct AuthorizedKey {
+    pub key: core.kex.HostPublicKey
+    pub options: AuthorizedKeyOptions
+    pub comment: str
+}
+
+/// Record of an `authorized_keys` line rejected by the parser.
+@derive(Eq, Show)
+pub struct RejectedAuthorizedKeyLine {
+    pub line_number: u64
+    pub reason: str
+}
+
+/// Result of parsing an `authorized_keys` file.
+pub struct AuthorizedKeysParseResult {
+    pub keys: Vec<AuthorizedKey>
+    pub rejected: Vec<RejectedAuthorizedKeyLine>
+}
+
+/// Server reply decoded by the client during `ssh-userauth`.
+@derive(Eq)
+pub enum ServerAuthReply {
+    Success
+    Failure {
+        methods: Vec<str>
+        partial_success: bool
+    }
+    PkOk {
+        alg: core.kex.HostKeyAlg
+        key_blob: Vec<u8>
+    }
+    Banner {
+        message: str
+    }
+}
+
+/// Action emitted by `ServerAuth` after handling a transport payload.
+@derive(Eq)
+pub enum ServerAuthAction {
+    /// Send this SSH payload to the client.
+    Send { payload: Vec<u8> }
+    /// Send `SSH_MSG_USERAUTH_SUCCESS` and transition to `ssh-connection` for `username`.
+    Authenticated {
+        username: str
+        alg: core.kex.HostKeyAlg
+        key: core.kex.HostPublicKey
+        options: AuthorizedKeyOptions
+        payload: Vec<u8>
+    }
+    /// Disconnect the client with `reason` and `description`.
+    Disconnect {
+        reason: core.transport.DisconnectReason
+        description: str
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding & decoding (RFC 4253 §10, RFC 4252 §5-§7)
+// ---------------------------------------------------------------------------
+
+/// Encodes `SSH_MSG_SERVICE_REQUEST` (RFC 4253 §10).
+pub fn encode_service_request(service: str) -> Vec<u8> fails { AuthError } {
+    if (service.len() == 0 || service.len() > MAX_SERVICE_NAME_LEN) {
+        fail .InvalidService
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + service.len())
+    core.wire.write_byte(mut out, MSG_SERVICE_REQUEST)
+    core.wire.write_string_str(mut out, service) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Decodes `SSH_MSG_SERVICE_REQUEST` (RFC 4253 §10).
+pub fn decode_service_request(payload: [u8]) -> str fails { AuthError } {
+    let cur = core.wire.Cursor.new()
+    let mtype = cur.read_byte(payload) catch { e => fail .WireError { err: e } }
+    if (mtype != MSG_SERVICE_REQUEST) {
+        fail .UnexpectedMessage { msg_type: mtype }
+    }
+    let svc = cur.read_string_utf8(payload, MAX_SERVICE_NAME_LEN) catch { e => fail .WireError { err: e } }
+    cur.finish(payload) catch { e => fail .WireError { err: e } }
+    svc
+}
+
+/// Encodes `SSH_MSG_SERVICE_ACCEPT` (RFC 4253 §10).
+pub fn encode_service_accept(service: str) -> Vec<u8> fails { AuthError } {
+    if (service.len() == 0 || service.len() > MAX_SERVICE_NAME_LEN) {
+        fail .InvalidService
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + service.len())
+    core.wire.write_byte(mut out, MSG_SERVICE_ACCEPT)
+    core.wire.write_string_str(mut out, service) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Decodes `SSH_MSG_SERVICE_ACCEPT` (RFC 4253 §10).
+pub fn decode_service_accept(payload: [u8]) -> str fails { AuthError } {
+    let cur = core.wire.Cursor.new()
+    let mtype = cur.read_byte(payload) catch { e => fail .WireError { err: e } }
+    if (mtype != MSG_SERVICE_ACCEPT) {
+        fail .UnexpectedMessage { msg_type: mtype }
+    }
+    let svc = cur.read_string_utf8(payload, MAX_SERVICE_NAME_LEN) catch { e => fail .WireError { err: e } }
+    cur.finish(payload) catch { e => fail .WireError { err: e } }
+    svc
+}
+
+/// Builds the exact byte buffer signed by `publickey` authentication (RFC 4252 §7):
+/// ```text
+/// string    session identifier
+/// byte      SSH_MSG_USERAUTH_REQUEST (50)
+/// string    user name
+/// string    service name
+/// string    "publickey"
+/// boolean   TRUE
+/// string    public key algorithm name
+/// string    public key blob
+/// ```
+pub fn build_publickey_sig_data(
+    session_id: [u8],
+    username: str,
+    service: str,
+    alg: core.kex.HostKeyAlg,
+    key_blob: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if (session_id.len() == 0) {
+        fail .EmptySessionId
+    }
+    if (username.len() == 0 || username.len() > MAX_USERNAME_LEN) {
+        fail .InvalidUsername
+    }
+    if (service.len() == 0 || service.len() > MAX_SERVICE_NAME_LEN) {
+        fail .InvalidService
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + session_id.len() + username.len() + service.len() + key_blob.len())
+    core.wire.write_string_bytes(mut out, session_id) catch { e => fail .WireError { err: e } }
+    core.wire.write_byte(mut out, MSG_USERAUTH_REQUEST)
+    core.wire.write_string_str(mut out, username) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, service) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, METHOD_PUBLICKEY) catch { e => fail .WireError { err: e } }
+    core.wire.write_bool(mut out, true)
+    core.wire.write_string_str(mut out, alg.wire_name()) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_bytes(mut out, key_blob) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Verifies a `publickey` authentication signature bound to `(session_id, username, service, alg, key_blob)`
+/// (RFC 4252 §7, `SIG-1..7`).
+pub fn verify_publickey_signature(
+    session_id: [u8],
+    username: str,
+    service: str,
+    pk: core.kex.HostPublicKey,
+    sig_blob: [u8],
+) -> () fails { AuthError } {
+    let sig_data = build_publickey_sig_data(session_id, username, service, pk.alg, pk.blob.view_of())?
+    pk.verify(sig_data.view_of(), sig_blob) catch {
+        _ => fail .BadSignature
+    }
+}
+
+/// Encodes a `publickey` probe (`has_sig = false`, RFC 4252 §7). Never sends `"none"`.
+pub fn encode_publickey_probe(
+    username: str,
+    service: str,
+    pk: core.kex.HostPublicKey,
+) -> Vec<u8> fails { AuthError } {
+    if (username.len() == 0 || username.len() > MAX_USERNAME_LEN) {
+        fail .InvalidUsername
+    }
+    if (service.len() == 0 || service.len() > MAX_SERVICE_NAME_LEN) {
+        fail .InvalidService
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + username.len() + service.len() + pk.blob.len())
+    core.wire.write_byte(mut out, MSG_USERAUTH_REQUEST)
+    core.wire.write_string_str(mut out, username) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, service) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, METHOD_PUBLICKEY) catch { e => fail .WireError { err: e } }
+    core.wire.write_bool(mut out, false)
+    core.wire.write_string_str(mut out, pk.alg.wire_name()) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_bytes(mut out, pk.blob.view_of()) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Encodes a signed `publickey` authentication request (`has_sig = true`, RFC 4252 §7).
+pub fn encode_publickey_auth(
+    username: str,
+    service: str,
+    pk: core.kex.HostPublicKey,
+    sig_blob: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if (username.len() == 0 || username.len() > MAX_USERNAME_LEN) {
+        fail .InvalidUsername
+    }
+    if (service.len() == 0 || service.len() > MAX_SERVICE_NAME_LEN) {
+        fail .InvalidService
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + username.len() + service.len() + pk.blob.len() + sig_blob.len())
+    core.wire.write_byte(mut out, MSG_USERAUTH_REQUEST)
+    core.wire.write_string_str(mut out, username) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, service) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_str(mut out, METHOD_PUBLICKEY) catch { e => fail .WireError { err: e } }
+    core.wire.write_bool(mut out, true)
+    core.wire.write_string_str(mut out, pk.alg.wire_name()) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_bytes(mut out, pk.blob.view_of()) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_bytes(mut out, sig_blob) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_USERAUTH_FAILURE` advertising only `"publickey"` (`AUTH-1`, `AUTH-2`).
+pub fn encode_userauth_failure() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    core.wire.write_byte(mut out, MSG_USERAUTH_FAILURE)
+    core.wire.write_u32(mut out, 9)
+    out.push_str(METHOD_PUBLICKEY)
+    core.wire.write_bool(mut out, false)
+    out.into_vec()
+}
+
+/// Encodes `SSH_MSG_USERAUTH_SUCCESS` (RFC 4252 §5.1).
+pub fn encode_userauth_success() -> Vec<u8> {
+    [MSG_USERAUTH_SUCCESS]
+}
+
+/// Encodes `SSH_MSG_USERAUTH_PK_OK` (RFC 4252 §7).
+pub fn encode_userauth_pk_ok(pk: core.kex.HostPublicKey) -> Vec<u8> fails { AuthError } {
+    let out = std.bytes.Bytes.with_capacity(32 + pk.blob.len())
+    core.wire.write_byte(mut out, MSG_USERAUTH_PK_OK)
+    core.wire.write_string_str(mut out, pk.alg.wire_name()) catch { e => fail .WireError { err: e } }
+    core.wire.write_string_bytes(mut out, pk.blob.view_of()) catch { e => fail .WireError { err: e } }
+    out.into_vec()
+}
+
+/// Decodes a server reply during `ssh-userauth` (RFC 4252 §5-§7).
+pub fn decode_server_auth_reply(payload: [u8]) -> ServerAuthReply fails { AuthError } {
+    let cur = core.wire.Cursor.new()
+    let mtype = cur.read_byte(payload) catch { e => fail .WireError { err: e } }
+    if (mtype == MSG_USERAUTH_SUCCESS) {
+        cur.finish(payload) catch { e => fail .WireError { err: e } }
+        return .Success
+    }
+    if (mtype == MSG_USERAUTH_FAILURE) {
+        let methods = cur.read_name_list(payload, 1_024, 32) catch { e => fail .WireError { err: e } }
+        let partial = cur.read_bool(payload) catch { e => fail .WireError { err: e } }
+        cur.finish(payload) catch { e => fail .WireError { err: e } }
+        return .Failure { methods: move methods, partial_success: partial }
+    }
+    if (mtype == MSG_USERAUTH_PK_OK) {
+        let alg_name = cur.read_string_utf8(payload, core.wire.MAX_NAME_LEN) catch { e => fail .WireError { err: e } }
+        let .Some(alg) = core.kex.HostKeyAlg.from_wire_name(alg_name) else {
+            let safe = core.transport.sanitize_peer_text(alg_name)
+            fail .UnsupportedAlgorithm { name: move safe }
+        }
+        let blob = cur.read_string_slice(payload, core.kex.MAX_HOST_KEY_BLOB_LEN) catch { e => fail .WireError { err: e } }
+        cur.finish(payload) catch { e => fail .WireError { err: e } }
+        let _ = core.kex.decode_host_public_key(alg, blob) catch { _ => fail .BadPublicKey }
+        let blob_vec: Vec<u8> = []
+        for i in 0..blob.len() { blob_vec.push(blob[i]) }
+        return .PkOk { alg: alg, key_blob: move blob_vec }
+    }
+    if (mtype == MSG_USERAUTH_BANNER) {
+        let raw_msg = cur.read_string_slice(payload, MAX_AUTH_BANNER_LEN) catch { e => fail .WireError { err: e } }
+        let _lang = cur.read_string_slice(payload, 64) catch { e => fail .WireError { err: e } }
+        cur.finish(payload) catch { e => fail .WireError { err: e } }
+        let txt = match (try std.text.from_utf8_slice(raw_msg)) {
+            .Ok(v) => v
+            .Err(_) => ""
+        }
+        let clean = core.transport.sanitize_peer_text(txt)
+        return .Banner { message: move clean }
+    }
+    fail .UnexpectedMessage { msg_type: mtype }
+}
+
+/// Parses `SSH_MSG_EXT_INFO` (RFC 8308 §2.3) and returns the approved `server-sig-algs`
+/// advertised by the server, or `.None` if `server-sig-algs` was not present.
+pub fn parse_ext_info_server_sig_algs(payload: [u8]) -> Option<Vec<core.kex.HostKeyAlg>> fails { AuthError } {
+    let cur = core.wire.Cursor.new()
+    let mtype = cur.read_byte(payload) catch { e => fail .WireError { err: e } }
+    if (mtype != core.kex.MSG_EXT_INFO) {
+        fail .UnexpectedMessage { msg_type: mtype }
+    }
+    let count = cur.read_u32(payload) catch { e => fail .WireError { err: e } }
+    if (count.to_u64() > MAX_EXT_INFO_EXTENSIONS) {
+        fail .WireError { err: .LengthExceeded }
+    }
+    let found: Option<Vec<core.kex.HostKeyAlg>> = .None
+    for _i in 0..count.to_u64() {
+        let name = cur.read_string_utf8(payload, core.wire.MAX_NAME_LEN) catch { e => fail .WireError { err: e } }
+        let val = cur.read_string_slice(payload, 4_096) catch { e => fail .WireError { err: e } }
+        if (name == "server-sig-algs") {
+            let val_str = match (try std.text.from_utf8_slice(val)) {
+                .Ok(v) => v
+                .Err(_) => ""
+            }
+            let parts = val_str.split(",")
+            let algs: Vec<core.kex.HostKeyAlg> = []
+            for j in 0..parts.len() {
+                if (core.kex.HostKeyAlg.from_wire_name(parts[j]) is .Some(a)) {
+                    algs.push(a)
+                }
+            }
+            found = .Some(move algs)
+        }
+    }
+    cur.finish(payload) catch { e => fail .WireError { err: e } }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Strict `authorized_keys` parser (`AUTH-1`)
+// ---------------------------------------------------------------------------
+
+/// Parses an OpenSSH `authorized_keys` options prefix up to the first unquoted whitespace.
+/// Returns `(options, next_index)` or `.Err(reason)` if any option is unknown or malformed.
+priv fn parse_authorized_key_options(line: str) -> Result<(AuthorizedKeyOptions, u64), str> {
+    let opts = AuthorizedKeyOptions.default()
+    let pos: u64 = 0
+    let n = line.len()
+
+    while (pos < n) {
+        // Read option name up to ',', '=', or whitespace.
+        let name_start = pos
+        while (pos < n) {
+            let b = line.byte(pos)
+            if (b == 0x2c || b == 0x3d || b == 0x20 || b == 0x09) {
+                break
+            }
+            pos += 1
+        }
+        let opt_name = line[name_start..pos]
+        if (opt_name.is_empty()) {
+            return .Err("empty option in authorized_keys")
+        }
+
+        // Check if option has `="value"`.
+        let has_val = pos < n && line.byte(pos) == 0x3d
+        let opt_val = ""
+        if (has_val) {
+            pos += 1 // skip '='
+            if (pos >= n || line.byte(pos) != 0x22) {
+                return .Err("option '$opt_name' requires a quoted value")
+            }
+            pos += 1 // skip opening '"'
+            let val_buf = std.bytes.Bytes.new()
+            let closed = false
+            while (pos < n) {
+                let b = line.byte(pos)
+                if (b == 0x5c && pos + 1 < n) {
+                    // Escape sequence inside quotes.
+                    pos += 1
+                    val_buf.push_byte(line.byte(pos))
+                    pos += 1
+                } else if (b == 0x22) {
+                    pos += 1
+                    closed = true
+                    break
+                } else {
+                    val_buf.push_byte(b)
+                    pos += 1
+                }
+                if (val_buf.len() > MAX_COMMAND_OPTION_LEN) {
+                    return .Err("option '$opt_name' value exceeds limit")
+                }
+            }
+            if (!closed) {
+                return .Err("unterminated quote in option '$opt_name'")
+            }
+            opt_val = val_buf.to_str() catch { _ => return .Err("invalid UTF-8 in option '$opt_name'") }
+        }
+
+        // Match strictly against the allowed option set; reject EVERYTHING else!
+        if (opt_name == "restrict" && !has_val) {
+            opts.restrict = true
+        } else if (opt_name == "no-port-forwarding" && !has_val) {
+            opts.no_port_forwarding = true
+        } else if (opt_name == "no-agent-forwarding" && !has_val) {
+            opts.no_agent_forwarding = true
+        } else if (opt_name == "no-X11-forwarding" && !has_val) {
+            opts.no_x11_forwarding = true
+        } else if (opt_name == "no-pty" && !has_val) {
+            opts.no_pty = true
+        } else if (opt_name == "no-user-rc" && !has_val) {
+            opts.no_user_rc = true
+        } else if (opt_name == "command" && has_val) {
+            opts.command = .Some(move opt_val)
+        } else {
+            let safe_opt = core.transport.sanitize_peer_text(opt_name)
+            return .Err("unknown or unsupported authorized_keys option '$safe_opt'")
+        }
+
+        if (pos >= n) {
+            return .Err("missing key after authorized_keys options")
+        }
+        let sep = line.byte(pos)
+        if (sep == 0x2c) {
+            pos += 1 // ',' -> next option
+            continue
+        }
+        if (sep == 0x20 || sep == 0x09) {
+            while (pos < n && (line.byte(pos) == 0x20 || line.byte(pos) == 0x09)) {
+                pos += 1
+            }
+            return .Ok((move opts, pos))
+        }
+        return .Err("malformed authorized_keys options separator")
+    }
+    .Err("missing key after authorized_keys options")
+}
+
+/// Checks whether the first whitespace-delimited token looks like an SSH key type name
+/// rather than an `authorized_keys` options list.
+priv fn looks_like_key_type_token(tok: str) -> bool {
+    if (tok.contains(",") || tok.contains("=")) {
+        return false
+    }
+    if (tok == "ssh-mldsa87-p384" || tok == "ecdsa-sha2-nistp384") {
+        return true
+    }
+    tok.starts_with("ssh-") || tok.starts_with("ecdsa-sha2-") || tok.starts_with("sk-ssh-") || tok.starts_with("sk-ecdsa-")
+}
+
+/// Parses an OpenSSH `authorized_keys` file (`AUTH-1`).
+///
+/// Any line with unknown options or an unsupported key type is rejected and reported in `rejected`,
+/// NEVER silently accepted without its options.
+pub fn parse_authorized_keys(text: str) -> AuthorizedKeysParseResult fails { AuthError } {
+    if (text.len() > MAX_AUTHORIZED_KEYS_BYTES) {
+        fail .FileTooLarge
+    }
+    let lines = text.lines()
+    let keys: Vec<AuthorizedKey> = []
+    let rejected: Vec<RejectedAuthorizedKeyLine> = []
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let trimmed = lines[idx].trim()
+        if (trimmed.is_empty() || trimmed.starts_with("#")) {
+            continue
+        }
+
+        // Extract first whitespace-delimited token to see if options precede the key type.
+        let sp: u64 = 0
+        while (sp < trimmed.len() && trimmed.byte(sp) != 0x20 && trimmed.byte(sp) != 0x09) {
+            sp += 1
+        }
+        let first_tok = trimmed[0..sp]
+
+        let opts = AuthorizedKeyOptions.default()
+        let key_start: u64 = 0
+        if (!looks_like_key_type_token(first_tok)) {
+            match (parse_authorized_key_options(trimmed)) {
+                .Ok((parsed_opts, next_pos)) => {
+                    opts = move parsed_opts
+                    key_start = next_pos
+                }
+                .Err(reason) => {
+                    rejected.push(RejectedAuthorizedKeyLine {
+                        line_number: line_no
+                        reason: move reason
+                    })
+                    continue
+                }
+            }
+        }
+
+        let key_part = trimmed[key_start..trimmed.len()]
+        let parsed = match (try core.keyfile.decode_public_key_line(key_part)) {
+            .Ok(pk) => pk
+            .Err(.UnsupportedKeyType { name }) => {
+                rejected.push(RejectedAuthorizedKeyLine {
+                    line_number: line_no
+                    reason: "unsupported key type '$name'"
+                })
+                continue
+            }
+            .Err(_) => {
+                rejected.push(RejectedAuthorizedKeyLine {
+                    line_number: line_no
+                    reason: "malformed public key in authorized_keys"
+                })
+                continue
+            }
+        }
+
+        if (keys.len() >= MAX_AUTHORIZED_KEYS_ENTRIES) {
+            fail .TooManyEntries
+        }
+        keys.push(AuthorizedKey {
+            key: move parsed.key
+            options: move opts
+            comment: move parsed.comment
+        })
+    }
+
+    AuthorizedKeysParseResult {
+        keys: move keys
+        rejected: move rejected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server-side `ssh-userauth` state machine (`AUTH-1`, `AUTH-2`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for `ServerAuth`.
+@derive(Copy)
+pub struct ServerAuthConfig {
+    pub policy: core.kex.Policy
+    pub max_attempts: u64
+    pub timeout_secs: u64
+}
+
+pub fn ServerAuthConfig.default() -> ServerAuthConfig {
+    ServerAuthConfig {
+        policy: core.kex.Policy.default()
+        max_attempts: DEFAULT_MAX_ATTEMPTS
+        timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS
+    }
+}
+
+/// Sans-I/O server-side authentication state machine (`AUTH-1`, `AUTH-2`, `SEC-4`).
+pub struct ServerAuth {
+    session_id: Vec<u8>
+    config: ServerAuthConfig
+    started_at_secs: u64
+    attempts: u64
+    service_accepted: bool
+    authenticated: bool
+    users: std.SecureMap<str, Vec<AuthorizedKey>>
+}
+
+/// Creates a new `ServerAuth` bound to `session_id` and `now_secs`.
+pub fn ServerAuth.new(
+    session_id: [u8],
+    config: ServerAuthConfig,
+    now_secs: u64,
+) -> ServerAuth needs { std.sys.Random } fails { AuthError } {
+    if (session_id.len() == 0) {
+        fail .EmptySessionId
+    }
+    let sid: Vec<u8> = []
+    for i in 0..session_id.len() { sid.push(session_id[i]) }
+    let users = std.SecureMap.new<str, Vec<AuthorizedKey>>() catch {
+        _ => fail .RandomFailed
+    }
+    ServerAuth {
+        session_id: move sid
+        config: config
+        started_at_secs: now_secs
+        attempts: 0
+        service_accepted: false
+        authenticated: false
+        users: move users
+    }
+}
+
+/// Registers authorized keys for `username`.
+pub fn ServerAuth.set_user_keys(mut sa: ServerAuth, username: str, move keys: Vec<AuthorizedKey>) {
+    sa.users.insert(username.clone(), move keys)
+}
+
+pub fn ServerAuth.attempts(sa: ServerAuth) -> u64 { sa.attempts }
+pub fn ServerAuth.is_authenticated(sa: ServerAuth) -> bool { sa.authenticated }
+
+/// Returns whether the authentication window has expired at `now_secs`.
+pub fn ServerAuth.is_expired(sa: ServerAuth, now_secs: u64) -> bool {
+    if (now_secs < sa.started_at_secs) {
+        return false
+    }
+    (now_secs - sa.started_at_secs) >= sa.config.timeout_secs
+}
+
+/// Processes one inbound SSH payload during the authentication phase.
+///
+/// Guarantees:
+/// - Enforces time limit (`timeout_secs`) and attempt limit (`max_attempts`).
+/// - Unknown user and wrong key return the EXACT SAME `SSH_MSG_USERAUTH_FAILURE` (`AUTH-2`).
+/// - Only `"publickey"` for `"ssh-connection"` with an approved algorithm is accepted.
+pub fn ServerAuth.handle_payload(
+    mut sa: ServerAuth,
+    payload: [u8],
+    now_secs: u64,
+) -> ServerAuthAction {
+    if (sa.authenticated) {
+        return .Disconnect {
+            reason: .ProtocolError
+            description: "unexpected userauth message after authentication"
+        }
+    }
+    if (sa.is_expired(now_secs)) {
+        return .Disconnect {
+            reason: .ByApplication
+            description: "authentication timeout exceeded"
+        }
+    }
+    if (payload.len() == 0) {
+        return .Disconnect {
+            reason: .ProtocolError
+            description: "empty packet during authentication"
+        }
+    }
+
+    let mtype = payload[0]
+    if (!sa.service_accepted) {
+        if (mtype != MSG_SERVICE_REQUEST) {
+            return .Disconnect {
+                reason: .ProtocolError
+                description: "expected SSH_MSG_SERVICE_REQUEST"
+            }
+        }
+        let svc = match (try decode_service_request(payload)) {
+            .Ok(v) => v
+            .Err(_) => {
+                return .Disconnect {
+                    reason: .ProtocolError
+                    description: "malformed SSH_MSG_SERVICE_REQUEST"
+                }
+            }
+        }
+        if (svc != SERVICE_USERAUTH) {
+            return .Disconnect {
+                reason: .ServiceNotAvailable
+                description: "only ssh-userauth service is supported"
+            }
+        }
+        sa.service_accepted = true
+        let accept = match (try encode_service_accept(SERVICE_USERAUTH)) {
+            .Ok(v) => v
+            .Err(_) => {
+                return .Disconnect {
+                    reason: .ProtocolError
+                    description: "failed to encode service accept"
+                }
+            }
+        }
+        return .Send { payload: move accept }
+    }
+
+    if (mtype != MSG_USERAUTH_REQUEST) {
+        return .Disconnect {
+            reason: .ProtocolError
+            description: "expected SSH_MSG_USERAUTH_REQUEST"
+        }
+    }
+
+    if (sa.attempts >= sa.config.max_attempts) {
+        return .Disconnect {
+            reason: .NoMoreAuthMethodsAvailable
+            description: "too many authentication failures"
+        }
+    }
+    sa.attempts += 1
+
+    let cur = core.wire.Cursor.new()
+    let _mt = match (try cur.read_byte(payload)) {
+        .Ok(v) => v
+        .Err(_) => return .Disconnect { reason: .ProtocolError, description: "malformed userauth request" }
+    }
+    let username = match (try cur.read_string_utf8(payload, MAX_USERNAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+    let service = match (try cur.read_string_utf8(payload, MAX_SERVICE_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+    let method = match (try cur.read_string_utf8(payload, MAX_METHOD_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+
+    if (service != SERVICE_CONNECTION || method != METHOD_PUBLICKEY) {
+        return .Send { payload: encode_userauth_failure() }
+    }
+
+    let has_sig = match (try cur.read_bool(payload)) {
+        .Ok(v) => v
+        .Err(_) => return .Disconnect { reason: .ProtocolError, description: "malformed publickey request" }
+    }
+    let alg_name = match (try cur.read_string_utf8(payload, core.wire.MAX_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+    let key_blob = match (try cur.read_string_slice(payload, core.kex.MAX_HOST_KEY_BLOB_LEN)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+    let sig_blob_opt: Option<[u8]> = if (has_sig) {
+        let sb = match (try cur.read_string_slice(payload, MAX_SIGNATURE_BLOB_LEN)) {
+            .Ok(v) => v
+            .Err(_) => return .Send { payload: encode_userauth_failure() }
+        }
+        .Some(sb)
+    } else {
+        .None
+    }
+    let eof_ok = (try cur.finish(payload)).is_ok()
+    if (!eof_ok) {
+        return .Disconnect { reason: .ProtocolError, description: "trailing bytes in userauth request" }
+    }
+
+    // Check algorithm is approved and allowed by policy.
+    let .Some(alg) = core.kex.HostKeyAlg.from_wire_name(alg_name) else {
+        return .Send { payload: encode_userauth_failure() }
+    }
+    if (!sa.config.policy.allows_host_key(alg)) {
+        return .Send { payload: encode_userauth_failure() }
+    }
+
+    // Decode and validate public key blob.
+    let pk = match (try core.kex.decode_host_public_key(alg, key_blob)) {
+        .Ok(v) => v
+        .Err(_) => return .Send { payload: encode_userauth_failure() }
+    }
+
+    // Look up user and key. Unknown user and wrong key take the EXACT same failure path!
+    let matched_opts: Option<AuthorizedKeyOptions> = match (sa.users.get_view_str(username)) {
+        .None => .None
+        .Some(user_keys) => {
+            let found: Option<AuthorizedKeyOptions> = .None
+            for i in 0..user_keys.len() {
+                if (user_keys[i].key.alg == pk.alg && user_keys[i].key.blob == pk.blob) {
+                    found = .Some(user_keys[i].options.clone())
+                    break
+                }
+            }
+            found
+        }
+    }
+
+    let .Some(opts) = matched_opts else {
+        return .Send { payload: encode_userauth_failure() }
+    }
+
+    if (!has_sig) {
+        // Probe matched an authorized key: send SSH_MSG_USERAUTH_PK_OK.
+        let pk_ok = match (try encode_userauth_pk_ok(pk)) {
+            .Ok(v) => v
+            .Err(_) => return .Send { payload: encode_userauth_failure() }
+        }
+        return .Send { payload: move pk_ok }
+    }
+
+    let .Some(sig_blob) = sig_blob_opt else {
+        return .Send { payload: encode_userauth_failure() }
+    }
+
+    // Verify signature bound to session_id, username, service, alg, and key_blob.
+    let verified = (try verify_publickey_signature(
+        sa.session_id.view_of(),
+        username,
+        service,
+        pk,
+        sig_blob,
+    )).is_ok()
+    if (!verified) {
+        return .Send { payload: encode_userauth_failure() }
+    }
+
+    sa.authenticated = true
+    .Authenticated {
+        username: move username
+        alg: pk.alg
+        key: move pk
+        options: move opts
+        payload: encode_userauth_success()
+    }
+}

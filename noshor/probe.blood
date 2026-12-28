@@ -259,7 +259,7 @@ priv fn format_probe_failure(
 }
 
 /// Resolves `host:port` to a `SocketAddr` (literal IPv4, literal IPv6, or DNS lookup).
-priv fn resolve_target(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+pub fn resolve_target(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
     match (try std.sys.Ipv4Addr.parse(host)) {
         .Ok(ip4) => return .Some(.V4 { ip: ip4, port: port })
         .Err(_) => {}
@@ -286,7 +286,7 @@ priv fn resolve_target(host: str, port: u16) -> Option<std.sys.SocketAddr> needs
 }
 
 /// Formats a `core.session.Error` into an actionable user message and optional offered lists.
-priv fn describe_session_error(err: core.session.Error) -> (str, Vec<str>, Vec<str>) {
+pub fn describe_session_error(err: core.session.Error) -> (str, Vec<str>, Vec<str>) {
     match (err) {
         .NegotiationFailed { err: ne } => {
             (ne.message.clone(), ne.client_offered.clone(), ne.server_offered.clone())
@@ -336,15 +336,15 @@ priv enum PollWait {
     Failed
 }
 
-@derive(Copy)
-priv enum SendOutcome {
+@derive(Copy, Eq)
+pub enum SendOutcome {
     Sent
     TimedOut
     Failed
 }
 
 @derive(Copy)
-priv enum RecvOutcome {
+pub enum RecvOutcome {
     Data { n: u64 }
     Closed
     TimedOut
@@ -400,7 +400,7 @@ priv fn wait_ready(
     .TimedOut
 }
 
-priv fn send_all_deadline(
+pub fn send_all_deadline(
     raw_fd: i32,
     mut poller: std.sys.Poller,
     tx: std.bytes.Bytes,
@@ -434,7 +434,7 @@ priv fn send_all_deadline(
     .Sent
 }
 
-priv fn recv_some_deadline(
+pub fn recv_some_deadline(
     raw_fd: i32,
     mut poller: std.sys.Poller,
     mut rx: std.bytes.Bytes,

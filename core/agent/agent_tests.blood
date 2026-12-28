@@ -1,0 +1,100 @@
+namespace core.agent
+
+test "agent request identities encoding and filtering of approved vs unsupported keys" {
+    provide { std.sys.Random.Live } {
+        let req = encode_request_identities()
+        assert req == [0, 0, 0, 1, 11]
+
+        let kp_pq = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_pq.wipe()
+        let kp_cl = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp_cl.wipe()
+        let pq_blob = kp_pq.public_key_blob()?
+        let cl_blob = kp_cl.public_key_blob()?
+
+        // Build a synthetic unsupported ssh-ed25519 blob.
+        let ed_buf = std.bytes.Bytes.new()
+        core.wire.write_string_str(mut ed_buf, "ssh-ed25519")?
+        core.wire.write_string_bytes(mut ed_buf, [7u8; 32])?
+        let ed_blob = ed_buf.into_vec()
+
+        // Build SSH_AGENT_IDENTITIES_ANSWER containing 3 keys (1 ed25519 + 1 pq + 1 p384).
+        let ans = std.bytes.Bytes.new()
+        core.wire.write_byte(mut ans, SSH_AGENT_IDENTITIES_ANSWER)
+        core.wire.write_u32(mut ans, 3)
+        core.wire.write_string_bytes(mut ans, ed_blob.view_of())?
+        core.wire.write_string_str(mut ans, "ignored-ed25519")?
+        core.wire.write_string_bytes(mut ans, pq_blob.view_of())?
+        core.wire.write_string_str(mut ans, "pq-key")?
+        core.wire.write_string_bytes(mut ans, cl_blob.view_of())?
+        core.wire.write_string_str(mut ans, "p384-key")?
+
+        let res = decode_identities_answer(ans.view_of())?
+        assert res.skipped_unsupported == 1
+        assert res.keys.len() == 2
+        assert res.keys[0].key.alg == .SshMldsa87P384
+        assert res.keys[0].comment == "pq-key"
+        assert res.keys[1].key.alg == .EcdsaSha2Nistp384
+        assert res.keys[1].comment == "p384-key"
+    }
+}
+
+test "agent sign request flags=0 and response signature verification" {
+    provide { std.sys.Random.Live } {
+        let kp = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp.wipe()
+        let blob = kp.public_key_blob()?
+        let pk = core.kex.decode_host_public_key(.SshMldsa87P384, blob.view_of())?
+        let data = std.bytes.of_str("session-bound-auth-payload")
+
+        let framed = encode_sign_request(pk, data)?
+        let frame_len = decode_frame_header(framed[0..4])?
+        assert frame_len + 4 == framed.len()
+        // Last 4 bytes must be flags == 0.
+        let n = framed.len()
+        assert framed[n - 4] == 0 && framed[n - 3] == 0 && framed[n - 2] == 0 && framed[n - 1] == 0
+
+        // Valid agent sign response.
+        let sig = kp.sign(data)?
+        let resp = std.bytes.Bytes.new()
+        core.wire.write_byte(mut resp, SSH_AGENT_SIGN_RESPONSE)
+        core.wire.write_string_bytes(mut resp, sig.view_of())?
+        let decoded_sig = decode_sign_response(pk, data, resp.view_of())?
+        assert decoded_sig == sig
+
+        // Tampered signature from a hostile agent must be rejected.
+        let bad_sig = sig.clone()
+        let last = bad_sig.len() - 1
+        bad_sig[last] = bad_sig[last] ^ 0x01
+        let bad_resp = std.bytes.Bytes.new()
+        core.wire.write_byte(mut bad_resp, SSH_AGENT_SIGN_RESPONSE)
+        core.wire.write_string_bytes(mut bad_resp, bad_sig.view_of())?
+        let bad_res = try decode_sign_response(pk, data, bad_resp.view_of())
+        assert bad_res == .Err(.InvalidSignature)
+    }
+}
+
+test "agent rejects oversized frames, too many identities, and failure responses" {
+    assert (try validate_frame_len(0)) == .Err(.EmptyMessage)
+    assert (try validate_frame_len(300_000)) == .Err(.MessageTooLarge)
+    assert (try validate_frame_len(128)) == .Ok(128)
+
+    let fail_msg: [u8; 1] = [SSH_AGENT_FAILURE]
+    assert (try decode_identities_answer(fail_msg)) == .Err(.AgentFailure)
+
+    let huge = std.bytes.Bytes.new()
+    core.wire.write_byte(mut huge, SSH_AGENT_IDENTITIES_ANSWER)
+    core.wire.write_u32(mut huge, 50_000)
+    assert (try decode_identities_answer(huge.view_of())) == .Err(.TooManyIdentities)
+}
+
+test "agent parser fuzzing never traps" {
+    verify.property(verify.TrialOptions { seed: 505, trials: 300, name: "agent_fuzz" }) { mut t =>
+        let raw = t.bytes(256)
+        let _ = (try decode_identities_answer(raw)).is_ok()
+        if (raw.len() >= 4) {
+            let _ = (try decode_frame_header(raw[0..4])).is_ok()
+        }
+        true
+    }
+}

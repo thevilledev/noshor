@@ -1,0 +1,568 @@
+/// Sans-I/O OpenSSH private key (`openssh-key-v1`) and `.pub` key codec
+/// for `ssh-mldsa87-p384` and `ecdsa-sha2-nistp384`
+/// (OpenSSH `PROTOCOL.key` §1–§5; `draft-ietf-sshm-composite-sigs-04` §4.1;
+/// RFC 5656 §3.1; `docs/spec.md` §3.2, §9 KEY-1..7).
+///
+/// Performs zero I/O: file permissions, atomic creation, and disk reads live in `noshor/`.
+namespace core.keyfile
+
+/// PEM armor headers for OpenSSH private keys (`PROTOCOL.key` §1).
+pub const PEM_BEGIN: str = "-----BEGIN OPENSSH PRIVATE KEY-----"
+pub const PEM_END: str = "-----END OPENSSH PRIVATE KEY-----"
+
+/// Binary header magic (`PROTOCOL.key` §1): `"openssh-key-v1\0"` (15 bytes).
+pub const AUTH_MAGIC_LEN: u64 = 15
+
+/// Hard upper bound on input key file size before decoding or allocating.
+pub const MAX_KEY_FILE_BYTES: u64 = 65_536
+
+/// Hard upper bound on `.pub` line length before decoding or allocating.
+pub const MAX_PUB_LINE_BYTES: u64 = 16_384
+
+/// Maximum UTF-8 comment length in private or public key files.
+pub const MAX_COMMENT_LEN: u64 = 1_024
+
+/// Base64 wrap width matching OpenSSH `sshkey.c`.
+pub const PEM_LINE_WIDTH: u64 = 70
+
+/// Block size for unencrypted (`cipher="none"`) OpenSSH private keys (`PROTOCOL.key` §5).
+pub const UNENCRYPTED_BLOCK_SIZE: u64 = 8
+
+/// Errors produced when encoding or decoding OpenSSH private or public key files.
+@derive(Eq, Show)
+pub enum KeyFileError {
+    FileTooLarge
+    BadArmor
+    BadBase64
+    BadMagic
+    EncryptedKey { cipher: str, kdf: str }
+    BadKdfOptions
+    UnsupportedKeyCount { count: u32 }
+    UnsupportedKeyType { name: str }
+    KeyTypeMismatch
+    PublicKeyMismatch
+    BadCheckint
+    BadPadding
+    BadPublicKey
+    BadPrivateKey
+    CommentTooLong
+    BadPublicKeyLine
+    WireError { err: core.wire.Error }
+    RandomFailed
+}
+
+/// Human-readable algorithm label marking plain P-384 as classical (`Task S3` §7).
+pub fn format_key_type_label(alg: core.kex.HostKeyAlg) -> str {
+    match (alg) {
+        .SshMldsa87P384 => "ssh-mldsa87-p384 (post-quantum)"
+        .EcdsaSha2Nistp384 => "ecdsa-sha2-nistp384 (classical)"
+    }
+}
+
+/// Short status tag for an approved key algorithm (`"post-quantum"` or `"classical"`).
+pub fn key_type_status(alg: core.kex.HostKeyAlg) -> str {
+    if (alg.is_post_quantum()) {
+        "post-quantum"
+    } else {
+        "classical"
+    }
+}
+
+/// Validated unencrypted private key loaded from an OpenSSH `openssh-key-v1` file.
+/// Must be explicitly consumed via `LoadedPrivateKey.wipe`.
+pub linear struct LoadedPrivateKey {
+    pub pair: core.kex.HostKeyPair
+    pub comment: str
+}
+
+/// Wipes all private key material and consumes `k`.
+pub fn LoadedPrivateKey.wipe(move k: LoadedPrivateKey) {
+    let LoadedPrivateKey { pair, comment: _ } = move k
+    pair.wipe()
+}
+
+/// Returns the algorithm of `k`.
+pub fn LoadedPrivateKey.alg(k: LoadedPrivateKey) -> core.kex.HostKeyAlg {
+    k.pair.alg()
+}
+
+/// Returns the validated public key for `k`.
+pub fn LoadedPrivateKey.public_key(k: LoadedPrivateKey) -> core.kex.HostPublicKey fails { KeyFileError } {
+    let blob = k.pair.public_key_blob() catch {
+        _ => fail .BadPublicKey
+    }
+    core.kex.decode_host_public_key(k.pair.alg(), blob.view_of()) catch {
+        _ => fail .BadPublicKey
+    }
+}
+
+/// Returns `SHA256:` and `SHA384:` fingerprints for `k` (`KEY-7`).
+pub fn LoadedPrivateKey.fingerprints(k: LoadedPrivateKey) -> core.kex.Fingerprints fails { KeyFileError } {
+    let blob = k.pair.public_key_blob() catch {
+        _ => fail .BadPublicKey
+    }
+    core.kex.host_key_fingerprints(blob.view_of())
+}
+
+/// Returns a control-character-sanitized comment for safe display (`SEC-5`).
+pub fn LoadedPrivateKey.safe_comment(k: LoadedPrivateKey) -> str {
+    core.transport.sanitize_peer_text(k.comment)
+}
+
+/// Validated public key parsed from an OpenSSH `.pub` line.
+@derive(Eq)
+pub struct LoadedPublicKey {
+    pub key: core.kex.HostPublicKey
+    pub comment: str
+}
+
+/// Returns a control-character-sanitized comment for safe display (`SEC-5`).
+pub fn LoadedPublicKey.safe_comment(k: LoadedPublicKey) -> str {
+    core.transport.sanitize_peer_text(k.comment)
+}
+
+/// Checks whether `raw` begins with the 15-byte `openssh-key-v1\0` magic (`PROTOCOL.key` §1).
+priv fn has_auth_magic(raw: [u8]) -> bool {
+    if (raw.len() < AUTH_MAGIC_LEN) {
+        return false
+    }
+    let expected: [u8; 15] = [
+        0x6f, 0x70, 0x65, 0x6e, 0x73, 0x73, 0x68, 0x2d,
+        0x6b, 0x65, 0x79, 0x2d, 0x76, 0x31, 0x00,
+    ]
+    for i in 0..15 {
+        if (raw[i] != expected[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends the 15-byte `openssh-key-v1\0` magic to `out`.
+priv fn push_auth_magic(mut out: std.bytes.Bytes) {
+    let magic: [u8; 15] = [
+        0x6f, 0x70, 0x65, 0x6e, 0x73, 0x73, 0x68, 0x2d,
+        0x6b, 0x65, 0x79, 0x2d, 0x76, 0x31, 0x00,
+    ]
+    out.push_bytes(magic)
+}
+
+/// Encodes `kp` as an unencrypted OpenSSH `openssh-key-v1` PEM byte buffer using a random `checkint`
+/// (`PROTOCOL.key` §1, §3, §5; `docs/spec.md` §3.2, §9 KEY-5).
+pub fn encode_openssh_private_key(
+    kp: core.kex.HostKeyPair,
+    comment: str,
+) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Random } fails { KeyFileError } {
+    let rnd = std.sys.Random.bytes(4) catch {
+        _ => fail .RandomFailed
+    }
+    if (rnd.len() != 4) {
+        fail .RandomFailed
+    }
+    let checkint = (rnd[0].to_u32() << 24)
+        | (rnd[1].to_u32() << 16)
+        | (rnd[2].to_u32() << 8)
+        | rnd[3].to_u32()
+    encode_openssh_private_key_with_checkint(kp, comment, checkint)?
+}
+
+/// Deterministic OpenSSH private key encoder with caller-supplied `checkint` (for tests).
+pub fn encode_openssh_private_key_with_checkint(
+    kp: core.kex.HostKeyPair,
+    comment: str,
+    checkint: u32,
+) -> std.crypto.Secret<Vec<u8>> fails { KeyFileError } {
+    if (comment.len() > MAX_COMMENT_LEN) {
+        fail .CommentTooLong
+    }
+    let pub_blob = kp.public_key_blob() catch {
+        _ => fail .BadPublicKey
+    }
+
+    // Build inner private_section (`PROTOCOL.key` §3).
+    let priv_sec = std.bytes.Bytes.with_capacity(3072)
+    let priv_vec: Vec<u8> = []
+    defer std.mem.volatile_zero(mut priv_vec)
+
+    core.wire.write_u32(mut priv_sec, checkint)
+    core.wire.write_u32(mut priv_sec, checkint)
+    let inner_secret = kp.encode_openssh_inner() catch {
+        _ => fail .BadPrivateKey
+    }
+    defer inner_secret.wipe()
+    priv_sec.push_bytes(inner_secret.expose_bytes())
+    core.wire.write_string_str(mut priv_sec, comment) catch {
+        e => fail .WireError { err: e }
+    }
+    let rem = priv_sec.len() % UNENCRYPTED_BLOCK_SIZE
+    let pad_len: u64 = if (rem == 0) { 0 } else { UNENCRYPTED_BLOCK_SIZE - rem }
+    for i in 0..pad_len {
+        priv_sec.push_byte((i + 1).to_u8())
+    }
+    priv_vec = priv_sec.into_vec()
+
+    // Build outer `openssh-key-v1` envelope (`PROTOCOL.key` §1).
+    let raw = std.bytes.Bytes.with_capacity(64 + pub_blob.len() + priv_vec.len())
+    let raw_vec: Vec<u8> = []
+    defer std.mem.volatile_zero(mut raw_vec)
+
+    push_auth_magic(mut raw)
+    core.wire.write_string_str(mut raw, "none") catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_str(mut raw, "none") catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_str(mut raw, "") catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_u32(mut raw, 1)
+    core.wire.write_string_bytes(mut raw, pub_blob.view_of()) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_bytes(mut raw, priv_vec.view_of()) catch {
+        e => fail .WireError { err: e }
+    }
+    raw_vec = raw.into_vec()
+
+    // Base64-encode and wrap at 70 characters with OpenSSH PEM armor.
+    let b64 = std.enc.base64_str(raw_vec.view_of(), .Standard)
+    let pem = std.bytes.Bytes.with_capacity(b64.len() + 128)
+    pem.push_str(PEM_BEGIN)
+    pem.push_byte(0x0a)
+    let pos: u64 = 0
+    while (pos < b64.len()) {
+        let end = if (pos + PEM_LINE_WIDTH < b64.len()) { pos + PEM_LINE_WIDTH } else { b64.len() }
+        pem.push_str(b64[pos..end])
+        pem.push_byte(0x0a)
+        pos = end
+    }
+    pem.push_str(PEM_END)
+    pem.push_byte(0x0a)
+    let pem_vec = pem.into_vec()
+    std.crypto.Secret.new(move pem_vec)
+}
+
+/// Strips OpenSSH PEM armor and returns the concatenated base64 body bytes.
+priv fn strip_openssh_pem_armor(pem_bytes: [u8]) -> Vec<u8> fails { KeyFileError } {
+    if (pem_bytes.len() > MAX_KEY_FILE_BYTES) {
+        fail .FileTooLarge
+    }
+    let pem = std.text.from_utf8_slice(pem_bytes) catch {
+        _ => fail .BadArmor
+    }
+    let lines = pem.lines()
+    let in_body = false
+    let found_begin = false
+    let found_end = false
+    let b64 = Vec.with_capacity<u8>(pem.len())
+
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let line = if (raw_line.ends_with("\r")) {
+            raw_line[0..(raw_line.len() - 1)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if (!found_begin) {
+            if (line.trim().is_empty()) {
+                continue
+            }
+            if (line == PEM_BEGIN) {
+                found_begin = true
+                in_body = true
+                continue
+            }
+            fail .BadArmor
+        }
+        if (in_body) {
+            if (line == PEM_END) {
+                in_body = false
+                found_end = true
+                continue
+            }
+            if (line.is_empty()) {
+                fail .BadArmor
+            }
+            for j in 0..line.len() {
+                let b = line.byte(j)
+                if (b == 0x20 || b == 0x09) {
+                    fail .BadArmor
+                }
+                b64.push(b)
+            }
+        } else {
+            // Only blank lines allowed after END marker.
+            if (!line.trim().is_empty()) {
+                fail .BadArmor
+            }
+        }
+    }
+    if (!found_begin || !found_end || b64.len() == 0) {
+        fail .BadArmor
+    }
+    b64
+}
+
+/// Peeks the SSH key type string at the start of a wire public key blob.
+priv fn peek_key_type(blob: [u8]) -> str fails { KeyFileError } {
+    let c = core.wire.Cursor.new()
+    c.read_string_utf8(blob, core.wire.MAX_NAME_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Parses an approved `HostKeyAlg` or fails with `UnsupportedKeyType { name }` naming the rejected type.
+priv fn require_approved_key_type(name: str) -> core.kex.HostKeyAlg fails { KeyFileError } {
+    match (core.kex.HostKeyAlg.from_wire_name(name)) {
+        .Some(alg) => alg
+        .None => fail .UnsupportedKeyType { name: core.transport.sanitize_peer_text(name) }
+    }
+}
+
+/// Decodes and validates an unencrypted OpenSSH `openssh-key-v1` private key PEM file
+/// for `ssh-mldsa87-p384` or `ecdsa-sha2-nistp384`
+/// (`PROTOCOL.key` §1–§5; `draft-ietf-sshm-composite-sigs-04` §4.1.4; `docs/spec.md` §3.2, §9 KEY-5, KEY-6).
+///
+/// Rejects encrypted keys with `KeyFileError.EncryptedKey` (directing callers to `ssh-agent`),
+/// rejects every other key type by name (`UnsupportedKeyType`), verifies `KEY-6` keypair consistency,
+/// and wipes all intermediate secret buffers on every exit path.
+pub fn decode_openssh_private_key(pem: [u8]) -> LoadedPrivateKey fails { KeyFileError } {
+    let b64 = strip_openssh_pem_armor(pem)?
+    defer std.mem.volatile_zero(mut b64)
+
+    let raw = std.enc.base64_decode_vec(b64.view_of(), .Standard) catch {
+        _ => fail .BadBase64
+    }
+    defer std.mem.volatile_zero(mut raw)
+
+    if (!has_auth_magic(raw.view_of())) {
+        fail .BadMagic
+    }
+    let c = core.wire.Cursor.new()
+    let _magic = c.read_slice(raw.view_of(), AUTH_MAGIC_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    let cipher = c.read_string_utf8(raw.view_of(), core.wire.MAX_NAME_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    let kdf = c.read_string_utf8(raw.view_of(), core.wire.MAX_NAME_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    let kdf_opts = c.read_string_slice(raw.view_of(), 1024) catch {
+        e => fail .WireError { err: e }
+    }
+    if (cipher != "none" || kdf != "none") {
+        fail .EncryptedKey {
+            cipher: core.transport.sanitize_peer_text(cipher)
+            kdf: core.transport.sanitize_peer_text(kdf)
+        }
+    }
+    if (kdf_opts.len() != 0) {
+        fail .BadKdfOptions
+    }
+    let num_keys = c.read_u32(raw.view_of()) catch {
+        e => fail .WireError { err: e }
+    }
+    if (num_keys != 1) {
+        fail .UnsupportedKeyCount { count: num_keys }
+    }
+
+    let pub1_blob = c.read_string_slice(raw.view_of(), 8192) catch {
+        e => fail .WireError { err: e }
+    }
+    let pub_type_name = peek_key_type(pub1_blob)?
+    let pub_alg = require_approved_key_type(pub_type_name)?
+    let pub1 = core.kex.decode_host_public_key(pub_alg, pub1_blob) catch {
+        _ => fail .BadPublicKey
+    }
+
+    let priv_sec = c.read_string_slice(raw.view_of(), 16_384) catch {
+        e => fail .WireError { err: e }
+    }
+    c.finish(raw.view_of()) catch {
+        e => fail .WireError { err: e }
+    }
+    if (priv_sec.len() == 0 || (priv_sec.len() % UNENCRYPTED_BLOCK_SIZE) != 0) {
+        fail .BadPadding
+    }
+
+    let pc = core.wire.Cursor.new()
+    let check1 = pc.read_u32(priv_sec) catch {
+        e => fail .WireError { err: e }
+    }
+    let check2 = pc.read_u32(priv_sec) catch {
+        e => fail .WireError { err: e }
+    }
+    if (check1 != check2) {
+        fail .BadCheckint
+    }
+
+    let priv_type_name = pc.read_string_utf8(priv_sec, core.wire.MAX_NAME_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    let priv_alg = require_approved_key_type(priv_type_name)?
+    if (priv_alg != pub_alg) {
+        fail .KeyTypeMismatch
+    }
+
+    let pair: core.kex.HostKeyPair = match (priv_alg) {
+        .SshMldsa87P384 => {
+            let pub_inner = pc.read_string_slice(priv_sec, 4096) catch {
+                e => fail .WireError { err: e }
+            }
+            let priv_inner = pc.read_string_slice(priv_sec, 256) catch {
+                e => fail .WireError { err: e }
+            }
+            // Verifies d in [1, n-1], d*G == Q, and ML-DSA-87.KeyGen(seed).pk == mldsa_pk (KEY-6).
+            let sk = composite.decode_private_key(pub_inner, priv_inner) catch {
+                _ => fail .BadPrivateKey
+            }
+            let derived_pub = sk.public_key().encode()
+            if (derived_pub != pub1.blob) {
+                sk.wipe()
+                fail .PublicKeyMismatch
+            }
+            core.kex.HostKeyPair.from_composite(move sk)
+        }
+        .EcdsaSha2Nistp384 => {
+            let curve_name = pc.read_string_utf8(priv_sec, core.wire.MAX_NAME_LEN) catch {
+                e => fail .WireError { err: e }
+            }
+            if (curve_name != p384.SSH_CURVE_NAME) {
+                fail .BadPrivateKey
+            }
+            let q_slice = pc.read_string_slice(priv_sec, p384.POINT_LEN) catch {
+                e => fail .WireError { err: e }
+            }
+            if (q_slice.len() != p384.POINT_LEN) {
+                fail .BadPublicKey
+            }
+            let q_pt: [u8; 97] = [0u8; 97]
+            for i in 0..97 {
+                q_pt[i] = q_slice[i]
+            }
+            // Read SSH mpint d (4B len + body) as a contiguous slice for p384.decode_mpint_private_key.
+            let mpint_start = pc.pos()
+            let _mpint_body = pc.read_string_slice(priv_sec, 64) catch {
+                e => fail .WireError { err: e }
+            }
+            let mpint_full = priv_sec[mpint_start..pc.pos()]
+            let sk = p384.decode_mpint_private_key(mpint_full) catch {
+                _ => fail .BadPrivateKey
+            }
+            if ((try p384.validate_keypair(sk, q_pt)).is_err()) {
+                sk.wipe()
+                fail .BadPrivateKey
+            }
+            let derived_pub = match (try p384.encode_ssh_public_key(q_pt)) {
+                .Ok(b) => b
+                .Err(_) => {
+                    sk.wipe()
+                    fail .BadPublicKey
+                }
+            }
+            if (derived_pub != pub1.blob) {
+                sk.wipe()
+                fail .PublicKeyMismatch
+            }
+            core.kex.HostKeyPair.from_p384(move sk, q_pt)
+        }
+    }
+
+    let comment = match (try pc.read_string_utf8(priv_sec, MAX_COMMENT_LEN)) {
+        .Ok(cm) => cm
+        .Err(e) => {
+            pair.wipe()
+            fail .WireError { err: e }
+        }
+    }
+
+    // Verify sequential 1, 2, ..., N padding (`PROTOCOL.key` §3).
+    let pad_rem = pc.remaining(priv_sec)
+    if (pad_rem >= UNENCRYPTED_BLOCK_SIZE) {
+        pair.wipe()
+        fail .BadPadding
+    }
+    for i in 0..pad_rem {
+        let b = priv_sec[pc.pos() + i]
+        if (b != (i + 1).to_u8()) {
+            pair.wipe()
+            fail .BadPadding
+        }
+    }
+
+    LoadedPrivateKey {
+        pair: move pair
+        comment: move comment
+    }
+}
+
+/// Encodes `pk` and optional `comment` as a single OpenSSH `.pub` line (`<alg> <b64>[ <comment>]\n`).
+pub fn encode_public_key_line(pk: core.kex.HostPublicKey, comment: str) -> str fails { KeyFileError } {
+    if (comment.len() > MAX_COMMENT_LEN) {
+        fail .CommentTooLong
+    }
+    let b64 = std.enc.base64_str(pk.blob.view_of(), .Standard)
+    let clean_comment = core.transport.sanitize_peer_text(comment).trim()
+    if (clean_comment.is_empty()) {
+        "${pk.alg.wire_name()} $b64\n"
+    } else {
+        "${pk.alg.wire_name()} $b64 $clean_comment\n"
+    }
+}
+
+/// Decodes a single OpenSSH `.pub` line (`<alg> <base64-blob> [comment]`).
+/// Refuses every unsupported key type by name (`UnsupportedKeyType`).
+pub fn decode_public_key_line(line: str) -> LoadedPublicKey fails { KeyFileError } {
+    if (line.len() > MAX_PUB_LINE_BYTES) {
+        fail .FileTooLarge
+    }
+    let trimmed = line.trim()
+    if (trimmed.is_empty()) {
+        fail .BadPublicKeyLine
+    }
+    // Split first token (key type), second token (base64 blob), and optional remainder (comment).
+    let i: u64 = 0
+    while (i < trimmed.len() && trimmed.byte(i) != 0x20 && trimmed.byte(i) != 0x09) {
+        i += 1
+    }
+    if (i == 0 || i >= trimmed.len()) {
+        fail .BadPublicKeyLine
+    }
+    let alg_name = trimmed[0..i].clone()
+    let alg = require_approved_key_type(alg_name)?
+
+    while (i < trimmed.len() && (trimmed.byte(i) == 0x20 || trimmed.byte(i) == 0x09)) {
+        i += 1
+    }
+    if (i >= trimmed.len()) {
+        fail .BadPublicKeyLine
+    }
+    let b64_start = i
+    while (i < trimmed.len() && trimmed.byte(i) != 0x20 && trimmed.byte(i) != 0x09) {
+        i += 1
+    }
+    let b64_str = trimmed[b64_start..i]
+    let comment = if (i < trimmed.len()) {
+        let rest = trimmed[i..trimmed.len()].trim()
+        if (rest.len() > MAX_COMMENT_LEN) {
+            fail .CommentTooLong
+        }
+        rest
+    } else {
+        ""
+    }
+
+    let blob = std.enc.base64_decode_vec(std.bytes.of_str(b64_str), .Standard) catch {
+        _ => fail .BadBase64
+    }
+    let pk = core.kex.decode_host_public_key(alg, blob.view_of()) catch {
+        core.kex.HostKeyError.AlgorithmMismatch => fail .KeyTypeMismatch
+        _ => fail .BadPublicKey
+    }
+    LoadedPublicKey {
+        key: move pk
+        comment: move comment
+    }
+}

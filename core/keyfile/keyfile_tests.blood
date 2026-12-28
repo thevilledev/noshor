@@ -1,0 +1,244 @@
+namespace core.keyfile
+
+/// Helper to build a synthetic unencrypted OpenSSH private key PEM with arbitrary key type name.
+priv fn build_synthetic_pem(cipher: str, kdf: str, kdf_opts: [u8], key_type: str) -> str {
+    let pub_buf = std.bytes.Bytes.new()
+    let _ = try core.wire.write_string_str(mut pub_buf, key_type)
+    let _ = try core.wire.write_string_str(mut pub_buf, "dummy")
+    let pub_blob = pub_buf.into_vec()
+
+    let priv_buf = std.bytes.Bytes.new()
+    core.wire.write_u32(mut priv_buf, 0x1122_3344)
+    core.wire.write_u32(mut priv_buf, 0x1122_3344)
+    let _ = try core.wire.write_string_str(mut priv_buf, key_type)
+    let _ = try core.wire.write_string_str(mut priv_buf, "")
+    let rem = priv_buf.len() % 8
+    let pad = if (rem == 0) { 0 } else { 8 - rem }
+    for i in 0..pad {
+        priv_buf.push_byte((i + 1).to_u8())
+    }
+    let priv_sec = priv_buf.into_vec()
+
+    let raw = std.bytes.Bytes.new()
+    push_auth_magic(mut raw)
+    let _ = try core.wire.write_string_str(mut raw, cipher)
+    let _ = try core.wire.write_string_str(mut raw, kdf)
+    let _ = try core.wire.write_string_bytes(mut raw, kdf_opts)
+    core.wire.write_u32(mut raw, 1)
+    let _ = try core.wire.write_string_bytes(mut raw, pub_blob.view_of())
+    let _ = try core.wire.write_string_bytes(mut raw, priv_sec.view_of())
+    let raw_vec = raw.into_vec()
+
+    let b64 = std.enc.base64_str(raw_vec.view_of(), .Standard)
+    "$PEM_BEGIN\n$b64\n$PEM_END\n"
+}
+
+test "openssh private key and pub round trip for ssh-mldsa87-p384 and ecdsa-sha2-nistp384" {
+    provide { std.sys.Random.Live } {
+    let algs: [core.kex.HostKeyAlg; 2] = [.SshMldsa87P384, .EcdsaSha2Nistp384]
+    let comments: [str; 4] = ["", "a", "user@host", "01234567"]
+
+    for ai in 0..algs.len() {
+        let alg = algs[ai]
+        let kp = core.kex.HostKeyPair.generate(alg)?
+        defer kp.wipe()
+        let orig_blob = kp.public_key_blob()?
+        let orig_fp = core.kex.host_key_fingerprints(orig_blob.view_of())
+
+        for ci in 0..comments.len() {
+            let cm = comments[ci]
+            let pem_secret = encode_openssh_private_key(kp, cm)?
+            defer pem_secret.wipe()
+            let pem_bytes = pem_secret.expose_bytes()
+            let pem_str = std.text.from_utf8_slice(pem_bytes)?
+            assert pem_str.starts_with(PEM_BEGIN)
+            assert pem_str.ends_with("$PEM_END\n")
+
+            let loaded = decode_openssh_private_key(pem_bytes)?
+            defer loaded.wipe()
+            assert loaded.alg() == alg
+            assert loaded.comment == cm
+            let loaded_pk = loaded.public_key()?
+            assert loaded_pk.blob == orig_blob
+            assert loaded.fingerprints()? == orig_fp
+
+            // Verify reloaded key produces valid signatures verified by original public key.
+            let msg = std.bytes.of_str("noshor-s3-roundtrip-message")
+            let sig = loaded.pair.sign(msg)?
+            let orig_pk = core.kex.decode_host_public_key(alg, orig_blob.view_of())?
+            orig_pk.verify(msg, sig.view_of())?
+
+            // Public key `.pub` line round-trip.
+            let pub_line = encode_public_key_line(loaded_pk, cm)?
+            let parsed_pub = decode_public_key_line(pub_line)?
+            assert parsed_pub.key.alg == alg
+            assert parsed_pub.key.blob == orig_blob
+            assert parsed_pub.comment == cm
+        }
+    }
+    }
+}
+
+test "encrypted openssh private key is rejected with cipher and kdf" {
+    let pem = build_synthetic_pem("aes256-ctr", "bcrypt", [1u8, 2u8, 3u8], "ssh-mldsa87-p384")
+    let res = try decode_openssh_private_key(std.bytes.of_str(pem))
+    match (res) {
+        .Ok(k) => {
+            k.wipe()
+            assert false
+        }
+        .Err(.EncryptedKey { cipher, kdf }) => {
+            assert cipher == "aes256-ctr"
+            assert kdf == "bcrypt"
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "every unsupported key type is refused by name in private and public key files" {
+    let unsupported: [str; 6] = [
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp521",
+        "ssh-mldsa44-ed25519",
+        "sk-ssh-ed25519@openssh.com",
+    ]
+    for i in 0..unsupported.len() {
+        let name = unsupported[i]
+        let pem = build_synthetic_pem("none", "none", [], name)
+        let priv_res = try decode_openssh_private_key(std.bytes.of_str(pem))
+        match (priv_res) {
+            .Ok(k) => {
+                k.wipe()
+                assert false
+            }
+            .Err(.UnsupportedKeyType { name: got }) => assert got == name
+            .Err(_) => assert false
+        }
+
+        let pub_line = "$name AAAA comment\n"
+        let pub_res = try decode_public_key_line(pub_line)
+        match (pub_res) {
+            .Ok(_) => assert false
+            .Err(.UnsupportedKeyType { name: got }) => assert got == name
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "tampered checkint, padding, or private key material fails KEY-6" {
+    provide { std.sys.Random.Live } {
+    let kp = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    defer kp.wipe()
+    let pem_secret = encode_openssh_private_key_with_checkint(kp, "test", 0xdead_beef)?
+    defer pem_secret.wipe()
+
+    // Decode raw bytes to tamper specific fields.
+    let b64 = strip_openssh_pem_armor(pem_secret.expose_bytes())?
+    let orig_raw = std.enc.base64_decode_vec(b64.view_of(), .Standard)?
+
+    // 1. Corrupt last byte (padding byte).
+    let bad_pad = orig_raw.clone()
+    let last_idx = bad_pad.len() - 1
+    bad_pad[last_idx] = bad_pad[last_idx] ^ 0xff
+    let bad_pad_pem = "$PEM_BEGIN\n${std.enc.base64_str(bad_pad.view_of(), .Standard)}\n$PEM_END\n"
+    let r1 = try decode_openssh_private_key(std.bytes.of_str(bad_pad_pem))
+    match (r1) {
+        .Ok(k) => {
+            k.wipe()
+            assert false
+        }
+        .Err(.BadPadding) => {}
+        .Err(_) => assert false
+    }
+
+    // 2. Corrupt checkint2 (find 0xdeadbeef twice and flip the second).
+    let bad_chk = orig_raw.clone()
+    let hits: u64 = 0
+    for i in 0..(bad_chk.len() - 4) {
+        if (bad_chk[i] == 0xde && bad_chk[i + 1] == 0xad && bad_chk[i + 2] == 0xbe && bad_chk[i + 3] == 0xef) {
+            hits += 1
+            if (hits == 2) {
+                bad_chk[i] = bad_chk[i] ^ 0x01
+            }
+        }
+    }
+    assert hits == 2
+    let bad_chk_pem = "$PEM_BEGIN\n${std.enc.base64_str(bad_chk.view_of(), .Standard)}\n$PEM_END\n"
+    let r2 = try decode_openssh_private_key(std.bytes.of_str(bad_chk_pem))
+    match (r2) {
+        .Ok(k) => {
+            k.wipe()
+            assert false
+        }
+        .Err(.BadCheckint) => {}
+        .Err(_) => assert false
+    }
+    }
+}
+
+test "classical label marks plain P-384 as classical" {
+    assert format_key_type_label(.SshMldsa87P384) == "ssh-mldsa87-p384 (post-quantum)"
+    assert format_key_type_label(.EcdsaSha2Nistp384) == "ecdsa-sha2-nistp384 (classical)"
+    assert key_type_status(.SshMldsa87P384) == "post-quantum"
+    assert key_type_status(.EcdsaSha2Nistp384) == "classical"
+}
+
+test "keyfile property round trip and untrusted parser fuzzing" {
+    provide { std.sys.Random.Live } {
+    let kp = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    defer kp.wipe()
+
+    // Property: arbitrary ASCII comments and checkints round-trip cleanly across all padding mod-8 cases.
+    verify.property(verify.TrialOptions { seed: 303, trials: 64, name: "keyfile_roundtrip" }) { mut t =>
+        let chk = t.draw<u32>()
+        let raw_cm = t.bytes(24)
+        let cm = ""
+        for i in 0..raw_cm.len() {
+            let b = 0x20 + (raw_cm[i] % 95)
+            let s = match (try std.text.from_utf8_slice([b])) {
+                .Ok(v) => v
+                .Err(_) => "x"
+            }
+            cm.push(s)
+        }
+        let ok = match (try encode_openssh_private_key_with_checkint(kp, cm, chk)) {
+            .Ok(pem_sec) => {
+                let decoded_ok = match (try decode_openssh_private_key(pem_sec.expose_bytes())) {
+                    .Ok(loaded) => {
+                        let same = loaded.alg() == .EcdsaSha2Nistp384 && loaded.comment == cm
+                        loaded.wipe()
+                        same
+                    }
+                    .Err(_) => false
+                }
+                pem_sec.wipe()
+                decoded_ok
+            }
+            .Err(_) => false
+        }
+        ok
+    }
+
+    // Fuzz both decoders with arbitrary untrusted bytes: must never trap.
+    verify.property(verify.TrialOptions { seed: 404, trials: 300, name: "keyfile_fuzz" }) { mut t =>
+        let raw = t.bytes(256)
+        let s = match (try std.text.from_utf8_slice(raw)) {
+            .Ok(v) => v
+            .Err(_) => std.enc.base64_str(raw, .Standard)
+        }
+        match (try decode_openssh_private_key(raw)) {
+            .Ok(k) => k.wipe()
+            .Err(_) => {}
+        }
+        let wrapped = "$PEM_BEGIN\n$s\n$PEM_END\n"
+        match (try decode_openssh_private_key(std.bytes.of_str(wrapped))) {
+            .Ok(k) => k.wipe()
+            .Err(_) => {}
+        }
+        let _ = (try decode_public_key_line(s)).is_ok()
+        true
+    }
+    }
+}

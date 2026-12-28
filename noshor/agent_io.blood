@@ -1,0 +1,90 @@
+/// Thin Unix-domain socket I/O layer for `ssh-agent` (`SSH_AUTH_SOCK`, RFC 9987, `AGENT-1..3`).
+///
+/// Protocol framing, length limits, key-type filtering, and signature verification live in `core.agent`.
+/// Agent forwarding is never implemented or offered.
+namespace noshor
+
+/// Reads `SSH_AUTH_SOCK` from the environment.
+pub fn get_agent_socket_path() -> Result<str, str> needs { std.sys.Env } {
+    match (std.sys.Env.var("SSH_AUTH_SOCK")) {
+        .Some(p) => {
+            if (p.is_empty()) {
+                return .Err("SSH_AUTH_SOCK is empty")
+            }
+            .Ok(move p)
+        }
+        .None => .Err("SSH_AUTH_SOCK is not set (start ssh-agent and add your key with ssh-add)")
+    }
+}
+
+/// Reads exactly `want` bytes from `fd` into `buf` using bounded `read_some_max`.
+priv fn read_exact_bounded(fd: std.os.Fd, want: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while (buf.len() < want) {
+        let rem = want - buf.len()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, rem) catch {
+            _ => return .Err("failed reading from ssh-agent socket")
+        }
+        if (n == 0) {
+            return .Err("unexpected EOF from ssh-agent")
+        }
+    }
+    .Ok(buf.into_vec())
+}
+
+/// Sends one framed RFC 9987 request to `sock_path` and reads one bounded response payload.
+priv fn agent_exchange(sock_path: str, req_frame: [u8]) -> Result<Vec<u8>, str>
+    needs { std.sys.Unix, std.sys.Fs }
+{
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        _ => return .Err("failed to connect to ssh-agent at '$sock_path'")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    std.sys.Fs.write_all(fd, req_frame) catch {
+        _ => return .Err("failed writing request to ssh-agent")
+    }
+
+    let hdr = read_exact_bounded(fd, 4)?
+    let msg_len = core.agent.decode_frame_header(hdr.view_of()) catch {
+        core.agent.AgentError.EmptyMessage => return .Err("ssh-agent returned an empty message")
+        core.agent.AgentError.MessageTooLarge => return .Err("ssh-agent response exceeds maximum allowed size (${core.agent.MAX_AGENT_MSG_LEN} bytes)")
+        _ => return .Err("invalid frame header from ssh-agent")
+    }
+
+    read_exact_bounded(fd, msg_len)
+}
+
+/// Lists approved identities (`ssh-mldsa87-p384` and `ecdsa-sha2-nistp384`) from `SSH_AUTH_SOCK`.
+pub fn agent_list_identities() -> Result<core.agent.IdentitiesResult, str>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Fs }
+{
+    let sock = get_agent_socket_path()?
+    let req = core.agent.encode_request_identities()
+    let payload = agent_exchange(sock, req.view_of())?
+    let res = core.agent.decode_identities_answer(payload.view_of()) catch {
+        core.agent.AgentError.AgentFailure => return .Err("ssh-agent returned SSH_AGENT_FAILURE")
+        core.agent.AgentError.TooManyIdentities => return .Err("ssh-agent returned more than ${core.agent.MAX_AGENT_IDENTITIES} identities")
+        core.agent.AgentError.MalformedKeyBlob => return .Err("ssh-agent returned a malformed approved key blob")
+        _ => return .Err("failed to decode ssh-agent identities answer")
+    }
+    .Ok(move res)
+}
+
+/// Requests a signature from `SSH_AUTH_SOCK` (`flags = 0`) and locally verifies the returned signature
+/// against `pk` and `data` before returning it (`AGENT-1`, `AGENT-2`, `AGENT-3`).
+pub fn agent_sign(pk: core.kex.HostPublicKey, data: [u8]) -> Result<Vec<u8>, str>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Fs }
+{
+    let sock = get_agent_socket_path()?
+    let req = core.agent.encode_sign_request(pk, data) catch {
+        _ => return .Err("failed to encode ssh-agent sign request")
+    }
+    let payload = agent_exchange(sock, req.view_of())?
+    let sig = core.agent.decode_sign_response(pk, data, payload.view_of()) catch {
+        core.agent.AgentError.AgentFailure => return .Err("ssh-agent refused to sign with key ${pk.alg.wire_name()}")
+        core.agent.AgentError.InvalidSignature => return .Err("ssh-agent returned an invalid signature (rejected locally)")
+        _ => return .Err("failed to decode ssh-agent sign response")
+    }
+    .Ok(move sig)
+}

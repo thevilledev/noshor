@@ -1,0 +1,362 @@
+/// CLI commands for `noshor key new|show|check` (`docs/spec.md` §3.2, §9 KEY-1..7).
+namespace noshor
+
+/// Checks that a private key file is a regular file and is NOT accessible by group or others (`mode & 0o077 == 0`).
+pub fn check_private_key_permissions(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let st = std.sys.Fs.stat_os(os_path) catch {
+        _ => return .Err("cannot stat private key file '$path'")
+    }
+    if (st.kind != .File) {
+        return .Err("private key path '$path' is not a regular file")
+    }
+    let perm = st.mode & 0o777u16
+    if ((perm & 0o077u16) != 0u16) {
+        return .Err("refusing private key '$path': permissions are too open (accessible by group or others); run: chmod 0600 '$path'")
+    }
+    if (st.len > core.keyfile.MAX_KEY_FILE_BYTES) {
+        return .Err("private key file '$path' exceeds maximum size (${core.keyfile.MAX_KEY_FILE_BYTES} bytes)")
+    }
+    .Ok(())
+}
+
+/// Atomically writes `data` to `path` with explicit POSIX `mode` (e.g. `0o600` or `0o644`).
+/// When `force == false`, uses hard-link publication (`link_os`) so an existing file is NEVER overwritten.
+/// When `force == true`, uses atomic rename (`rename_os`).
+pub fn write_file_atomic_mode(
+    path: str,
+    data: [u8],
+    mode: u32,
+    force: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let nonce_bytes = std.sys.Random.bytes(8) catch {
+        _ => return .Err("randomness source failed while creating temporary file")
+    }
+    let nonce_hex = std.enc.hex_str(nonce_bytes.view_of())
+    let tmp_path = "$path.noshor-tmp-$nonce_hex"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let dst_os = std.path.OsPath.from_str(path)
+
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, mode) catch {
+        _ => return .Err("failed to create temporary file '$tmp_path'")
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if (write_res.is_err()) {
+        let _rm = match (try std.sys.Fs.remove_os(tmp_os)) { .Ok(_) => true, .Err(_) => false }
+        return .Err("failed to write file '$path'")
+    }
+
+    if (force) {
+        std.sys.Fs.rename_os(tmp_os, dst_os) catch {
+            _ => {
+                let _rm = match (try std.sys.Fs.remove_os(tmp_os)) { .Ok(_) => true, .Err(_) => false }
+                return .Err("failed to atomically replace '$path'")
+            }
+        }
+    } else {
+        let link_res = try std.sys.Fs.link_os(tmp_os, dst_os)
+        let _rm = match (try std.sys.Fs.remove_os(tmp_os)) { .Ok(_) => true, .Err(_) => false }
+        match (link_res) {
+            .Ok(_) => {}
+            .Err(ioe) => {
+                if (ioe.kind == .Exists) {
+                    return .Err("refusing to overwrite existing file '$path' (pass --force to overwrite)")
+                }
+                return .Err("failed to publish '$path'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Formats a `core.keyfile.KeyFileError` into an actionable user message.
+pub fn format_keyfile_error(path: str, err: core.keyfile.KeyFileError) -> str {
+    match (err) {
+        .EncryptedKey { cipher, kdf } => {
+            "private key '$path' is encrypted (cipher=$cipher, kdf=$kdf).\n  noshor does not decrypt passphrase-protected key files directly.\n  load the key into ssh-agent instead:\n    eval \"$(ssh-agent -s)\"\n    ssh-add '$path'\n  then run noshor with --agent."
+        }
+        .UnsupportedKeyType { name } => {
+            "unsupported key type '$name' in '$path' (noshor accepts only ssh-mldsa87-p384 and ecdsa-sha2-nistp384)"
+        }
+        .FileTooLarge => "key file '$path' exceeds maximum allowed size"
+        .BadArmor => "key file '$path' does not have valid OpenSSH private key PEM armor"
+        .BadBase64 => "key file '$path' contains invalid base64 data"
+        .BadMagic => "key file '$path' does not start with openssh-key-v1 magic"
+        .BadCheckint => "key file '$path' failed OpenSSH checkint integrity check"
+        .BadPadding => "key file '$path' has invalid OpenSSH private key padding"
+        .KeyTypeMismatch => "key file '$path' has mismatched outer and inner key types"
+        .PublicKeyMismatch => "key file '$path' private key does not match its embedded public key"
+        .BadPublicKey => "key file '$path' contains an invalid public key"
+        .BadPrivateKey => "key file '$path' contains an invalid private key"
+        .UnsupportedKeyCount => "key file '$path' must contain exactly one key"
+        _ => "failed to parse OpenSSH key file '$path'"
+    }
+}
+
+/// Loads and validates an OpenSSH private key file after checking `0600` permissions.
+pub fn load_private_key_file(path: str) -> Result<core.keyfile.LoadedPrivateKey, str> needs { std.sys.Fs } {
+    check_private_key_permissions(path)?
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, core.keyfile.MAX_KEY_FILE_BYTES) catch {
+        _ => return .Err("failed to read private key file '$path'")
+    }
+    let raw_vec = raw_bytes.into_vec()
+    let secret_buf = std.crypto.Secret.new(move raw_vec)
+    defer secret_buf.wipe()
+    let loaded = core.keyfile.decode_openssh_private_key(secret_buf.expose_bytes()) catch {
+        e => return .Err(format_keyfile_error(path, e))
+    }
+    .Ok(move loaded)
+}
+
+/// Runs `noshor key <new|show|check> ...`.
+pub fn run_key_cmd(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    if (args.len() == 0 || args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "usage:\n  noshor key new -f PATH [-C COMMENT] [--force]\n  noshor key show PATH\n  noshor key check PATH\n"
+        ))?
+        return 0
+    }
+    let sub = args[0]
+    if (sub == "new") {
+        return run_key_new(args[1..args.len()])?
+    }
+    if (sub == "show") {
+        return run_key_show(args[1..args.len()])?
+    }
+    if (sub == "check") {
+        return run_key_check(args[1..args.len()])?
+    }
+    std.sys.Stdio.eprintln("noshor key: unknown subcommand '$sub' (expected new, show, or check)")
+    2
+}
+
+priv fn run_key_new(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let out_path = ""
+    let comment = ""
+    let force = false
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-f" || a == "--output") {
+            if (i + 1 >= args.len()) {
+                std.sys.Stdio.eprintln("noshor key new: missing path after $a")
+                return 2
+            }
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if (a == "-C" || a == "--comment") {
+            if (i + 1 >= args.len()) {
+                std.sys.Stdio.eprintln("noshor key new: missing comment after $a")
+                return 2
+            }
+            comment = args[i + 1].clone()
+            i += 2
+        } else if (a == "--force") {
+            force = true
+            i += 1
+        } else if (a == "--help" || a == "-h") {
+            std.sys.Stdio.write_out(std.bytes.of_str(
+                "usage: noshor key new -f PATH [-C COMMENT] [--force]\n"
+            ))?
+            return 0
+        } else if (!a.starts_with("-") && out_path.is_empty()) {
+            out_path = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("noshor key new: unknown argument '$a'")
+            return 2
+        }
+    }
+    if (out_path.is_empty()) {
+        std.sys.Stdio.eprintln("noshor key new: output path required (-f PATH)")
+        return 2
+    }
+
+    let kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key new: key generation failed")
+            return 1
+        }
+    }
+    defer kp.wipe()
+
+    let pub_blob = kp.public_key_blob() catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key new: failed to encode public key")
+            return 1
+        }
+    }
+    let pk = core.kex.decode_host_public_key(.SshMldsa87P384, pub_blob.view_of()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key new: failed to validate generated public key")
+            return 1
+        }
+    }
+    let fps = pk.fingerprints()
+
+    let pem_secret = core.keyfile.encode_openssh_private_key(kp, comment) catch {
+        e => {
+            std.sys.Stdio.eprintln("noshor key new: ${format_keyfile_error(out_path, e)}")
+            return 1
+        }
+    }
+    defer pem_secret.wipe()
+
+    let pub_line = core.keyfile.encode_public_key_line(pk, comment) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key new: failed to encode .pub line")
+            return 1
+        }
+    }
+    let pub_path = "$out_path.pub"
+
+    match (write_file_atomic_mode(out_path, pem_secret.expose_bytes(), 0o600, force)) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("noshor key new: $msg")
+            return 1
+        }
+    }
+    let pub_with_nl = if (pub_line.ends_with("\n")) { pub_line.clone() } else { "$pub_line\n" }
+    match (write_file_atomic_mode(pub_path, std.bytes.of_str(pub_with_nl), 0o644, force)) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("noshor key new: private key written to '$out_path', but failed to write '$pub_path': $msg")
+            return 1
+        }
+    }
+
+    let label = core.keyfile.format_key_type_label(.SshMldsa87P384)
+    let out = "created key:   $out_path (mode 0600)\n"
+    out.push("public key:    $pub_path\n")
+    out.push("type:          $label\n")
+    out.push("fingerprint:   ${fps.sha256}\n")
+    out.push("fingerprint:   ${fps.sha384}\n")
+    out.push("\nNOTICE: this private key file is NOT encrypted (no passphrase).\n")
+    out.push("To protect it with a passphrase and use it via ssh-agent:\n")
+    out.push("  ssh-keygen -p -f '$out_path'\n")
+    out.push("  eval \"$(ssh-agent -s)\" && ssh-add '$out_path'\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+    0
+}
+
+priv fn run_key_show(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if (args.len() != 1 || args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.eprintln("usage: noshor key show PATH")
+        return 2
+    }
+    let path = args[0]
+
+    // Try public key file first if it ends with ".pub".
+    if (path.ends_with(".pub")) {
+        let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, core.keyfile.MAX_PUB_LINE_BYTES) catch {
+            _ => {
+                std.sys.Stdio.eprintln("noshor key show: cannot read '$path'")
+                return 1
+            }
+        }
+        let txt = raw_bytes.to_str() catch {
+            _ => {
+                std.sys.Stdio.eprintln("noshor key show: '$path' is not valid UTF-8")
+                return 1
+            }
+        }
+        let loaded = core.keyfile.decode_public_key_line(txt) catch {
+            e => {
+                std.sys.Stdio.eprintln("noshor key show: ${format_keyfile_error(path, e)}")
+                return 1
+            }
+        }
+        let fps = loaded.key.fingerprints()
+        let label = core.keyfile.format_key_type_label(loaded.key.alg)
+        let pub_line = match (try core.keyfile.encode_public_key_line(loaded.key, loaded.comment)) {
+            .Ok(line) => line
+            .Err(_) => ""
+        }
+        let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       ${loaded.comment}\npublic key:    $pub_line\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(out))?
+        return 0
+    }
+
+    // Otherwise load as a private key (enforcing 0600 permissions).
+    let loaded = match (load_private_key_file(path)) {
+        .Ok(l) => l
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("noshor key show: $msg")
+            return 1
+        }
+    }
+    defer loaded.wipe()
+    let alg = loaded.pair.alg()
+    let blob = loaded.pair.public_key_blob() catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key show: failed to encode public key")
+            return 1
+        }
+    }
+    let pk = core.kex.decode_host_public_key(alg, blob.view_of()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key show: invalid public key")
+            return 1
+        }
+    }
+    let fps = pk.fingerprints()
+    let label = core.keyfile.format_key_type_label(alg)
+    let pub_line = match (try core.keyfile.encode_public_key_line(pk, loaded.comment)) {
+        .Ok(line) => line
+        .Err(_) => ""
+    }
+    let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       ${loaded.comment}\npublic key:    $pub_line\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+    0
+}
+
+priv fn run_key_check(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if (args.len() != 1 || args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.eprintln("usage: noshor key check PATH")
+        return 2
+    }
+    let path = args[0]
+    let loaded = match (load_private_key_file(path)) {
+        .Ok(l) => l
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("noshor key check: $msg")
+            return 1
+        }
+    }
+    defer loaded.wipe()
+    let alg = loaded.pair.alg()
+    let blob = loaded.pair.public_key_blob() catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key check: failed to encode public key")
+            return 1
+        }
+    }
+    let pk = core.kex.decode_host_public_key(alg, blob.view_of()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor key check: invalid public key")
+            return 1
+        }
+    }
+    let fps = pk.fingerprints()
+    let label = core.keyfile.format_key_type_label(alg)
+    let out = "ok: $path\ntype:          $label\npermissions:   ok (not accessible by group or others)\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+    0
+}
