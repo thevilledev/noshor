@@ -142,23 +142,35 @@ pub fn main() -> u8
         return 2
     }
 
-    let hk_raw = std.sys.Fs.read(host_key_path) catch {
+    let hk_raw = std.sys.Fs.read_regular_bounded_nofollow(host_key_path, core.keyfile.MAX_KEY_FILE_BYTES) catch {
         _ => {
             std.sys.Stdio.eprintln("turmur_example: failed to read host key '$host_key_path' (create with: noshor key new -f '$host_key_path')")
             return 2
         }
     }
-    let hk_bundle = server.HostKeyBundle.single_pem(std.crypto.Secret.new<Vec<u8>>(move hk_raw)) catch {
+    let hk_bundle = server.HostKeyBundle.single_pem(std.crypto.Secret.new<Vec<u8>>(hk_raw.view_of().to_vec())) catch {
         e => {
             std.sys.Stdio.eprintln("turmur_example: invalid host key: $e")
             return 2
         }
     }
+    if (strict && !hk_bundle.has_alg(.SshMldsa87P384)) {
+        hk_bundle.wipe()
+        std.sys.Stdio.eprintln("turmur_example: --strict requires an ssh-mldsa87-p384 host key")
+        return 2
+    }
 
-    let ak_text = std.sys.Fs.read_text(auth_keys_path) catch {
+    let ak_raw = std.sys.Fs.read_regular_bounded_nofollow(auth_keys_path, core.auth.MAX_AUTHORIZED_KEYS_BYTES) catch {
         _ => {
             hk_bundle.wipe()
             std.sys.Stdio.eprintln("turmur_example: failed to read authorized_keys '$auth_keys_path'")
+            return 2
+        }
+    }
+    let ak_text = std.text.from_utf8(ak_raw.view_of().to_vec()) catch {
+        _ => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("turmur_example: authorized_keys '$auth_keys_path' is not valid UTF-8")
             return 2
         }
     }
@@ -201,38 +213,49 @@ pub fn main() -> u8
                 .AuthCheck { req_id, username: _, key, fingerprints: _, is_probe: _ } => {
                     let alg_ok = if (strict) { key.alg == .SshMldsa87P384 } else { true }
                     let allow = alg_ok && is_key_authorized(ak_parsed.keys.view_of(), key)
-                    let _ = try srv.decide_auth(cid, req_id, allow)
+                    let _ok = (try srv.decide_auth(cid, req_id, allow)).is_ok()
                 }
                 .ChannelOpen { req_id, channel_type, sender_channel: _, initial_window: _, max_packet_size: _ } => {
                     if (channel_type == "session") {
-                        let _ = try srv.approve_channel_open(cid, req_id)
+                        let _ok = (try srv.approve_channel_open(cid, req_id)).is_ok()
                     } else {
-                        let _ = try srv.deny_channel_open(cid, req_id, core.channel.OPEN_UNKNOWN_CHANNEL_TYPE, "only session allowed")
+                        let _ok = (try srv.deny_channel_open(cid, req_id, core.channel.OPEN_UNKNOWN_CHANNEL_TYPE, "only session allowed")).is_ok()
                     }
                 }
                 .PtyReq { req_id, channel_id: _, term: _, width_chars: _, height_rows: _, width_px: _, height_px: _, modes: _, want_reply: _ } => {
-                    let _ = try srv.decide_channel_request(cid, req_id, true)
+                    let _ok = (try srv.decide_channel_request(cid, req_id, true)).is_ok()
                 }
                 .Shell { req_id, channel_id, want_reply: _ } => {
-                    let _ = try srv.decide_channel_request(cid, req_id, true)
-                    let user = match (srv.authenticated_user(cid)) {
-                        .Some(u) => u
-                        .None => "guest"
+                    let dup = for s_i in 0..sessions.len() {
+                        if (sessions[s_i].conn_id == cid && sessions[s_i].channel_id == channel_id) {
+                            break true
+                        }
+                    } else {
+                        false
                     }
-                    sessions.push(AnimSession {
-                        conn_id: cid
-                        channel_id: channel_id
-                        frame: 0
-                        max_frames: max_frames
-                        last_frame_ns: 0
-                        width: 80
-                        height: 24
-                        user: move user
-                    })
+                    if (dup) {
+                        let _ok = (try srv.decide_channel_request(cid, req_id, false)).is_ok()
+                    } else {
+                        let _ok = (try srv.decide_channel_request(cid, req_id, true)).is_ok()
+                        let user = match (srv.authenticated_user(cid)) {
+                            .Some(u) => u
+                            .None => "guest"
+                        }
+                        sessions.push(AnimSession {
+                            conn_id: cid
+                            channel_id: channel_id
+                            frame: 0
+                            max_frames: max_frames
+                            last_frame_ns: 0
+                            width: 80
+                            height: 24
+                            user: move user
+                        })
+                    }
                 }
                 // Exec, Subsystem, GlobalRequest, UnknownChannelRequest are all denied by default!
                 .ChannelData { channel_id, data } => {
-                    let _ = try srv.consume_channel_rx(cid, channel_id, data.len())
+                    let _ok = (try srv.consume_channel_rx(cid, channel_id, data.len())).is_ok()
                     let quit = false
                     for b_i in 0..data.len() {
                         let b = data[b_i]
@@ -244,10 +267,10 @@ pub fn main() -> u8
                         let next: Vec<AnimSession> = []
                         for s_i in 0..sessions.len() {
                             if (sessions[s_i].conn_id == cid && sessions[s_i].channel_id == channel_id) {
-                                let _ = try srv.write_channel_data(cid, channel_id, std.bytes.of_str("\x1b[0m\r\ngoodbye!\r\n"))
-                                let _ = try srv.send_exit_status(cid, channel_id, 0)
-                                let _ = try srv.send_channel_eof(cid, channel_id)
-                                let _ = try srv.close_channel(cid, channel_id)
+                                let _w = (try srv.write_channel_data(cid, channel_id, std.bytes.of_str("\x1b[0m\r\ngoodbye!\r\n"))).is_ok()
+                                let _e = (try srv.send_exit_status(cid, channel_id, 0)).is_ok()
+                                let _eof = (try srv.send_channel_eof(cid, channel_id)).is_ok()
+                                let _cl = (try srv.close_channel(cid, channel_id)).is_ok()
                             } else {
                                 next.push(sessions[s_i].clone())
                             }
@@ -284,15 +307,15 @@ pub fn main() -> u8
             let sess = sessions[s_i].clone()
             if (sess.last_frame_ns == 0 || now_ns >= sess.last_frame_ns + frame_interval_ns) {
                 if (sess.frame >= sess.max_frames) {
-                    let _ = try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str("\x1b[0m\r\nend of animation.\r\n"))
-                    let _ = try srv.send_exit_status(sess.conn_id, sess.channel_id, 0)
-                    let _ = try srv.send_channel_eof(sess.conn_id, sess.channel_id)
-                    let _ = try srv.close_channel(sess.conn_id, sess.channel_id)
+                    let _w = (try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str("\x1b[0m\r\nend of animation.\r\n"))).is_ok()
+                    let _e = (try srv.send_exit_status(sess.conn_id, sess.channel_id, 0)).is_ok()
+                    let _eof = (try srv.send_channel_eof(sess.conn_id, sess.channel_id)).is_ok()
+                    let _cl = (try srv.close_channel(sess.conn_id, sess.channel_id)).is_ok()
                     completed_sessions += 1
                     continue
                 }
                 let txt = render_frame(sess.frame, sess.max_frames, sess.user)
-                let _ = try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str(txt))
+                let _w = (try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str(txt))).is_ok()
                 sess.frame += 1
                 sess.last_frame_ns = now_ns
             }

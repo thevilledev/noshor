@@ -344,3 +344,135 @@ test "structured log line sanitizes peer text and includes PQ/classical labels" 
     assert !line.contains("\n")
     assert !line.contains("\x1b")
 }
+
+test "control-char username rejected before AuthCheck and max_auth_attempts disconnects immediately" {
+    provide { std.sys.Random.Live } {
+        let user_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        defer user_kp.wipe()
+        let user_pub_blob = user_kp.public_key_blob() catch { _ => { assert false; return } }
+        let user_pk = core.kex.decode_host_public_key(user_kp.alg(), user_pub_blob.view_of()) catch {
+            _ => { assert false; return }
+        }
+
+        let (cli, srv, _) = handshake_pair(core.kex.Policy.default()) catch { _ => { assert false; return } }
+        defer cli.wipe()
+        defer srv.wipe()
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+
+        let sr = core.auth.encode_service_request(core.auth.SERVICE_USERAUTH) catch { _ => { assert false; return } }
+        cli.send_payload(sr.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let _ = srv.feed(c2s.view_of(), 1001, mut s2c)
+        c2s.clear()
+        s2c.clear()
+
+        // Attempt 1: username with control char -> rejected BEFORE AuthCheck (0 AuthCheck events), auth_attempts becomes 1.
+        let bad_user_req = core.auth.encode_publickey_probe("alice\x1b[31m", core.auth.SERVICE_CONNECTION, user_pk) catch { _ => { assert false; return } }
+        cli.send_payload(bad_user_req.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs1 = srv.feed(c2s.view_of(), 1002, mut s2c)
+        c2s.clear()
+        s2c.clear()
+        assert evs1.len() == 0
+        assert !srv.is_closed()
+
+        // Attempts 2..6: policy-rejected ed25519 signed requests hit max_auth_attempts == 6 -> disconnects IMMEDIATELY on attempt 6!
+        let bad_alg_pkt = std.bytes.Bytes.new()
+        core.wire.write_byte(mut bad_alg_pkt, core.auth.MSG_USERAUTH_REQUEST)
+        core.wire.write_string_str(mut bad_alg_pkt, "alice") catch { _ => { assert false; return } }
+        core.wire.write_string_str(mut bad_alg_pkt, core.auth.SERVICE_CONNECTION) catch { _ => { assert false; return } }
+        core.wire.write_string_str(mut bad_alg_pkt, core.auth.METHOD_PUBLICKEY) catch { _ => { assert false; return } }
+        core.wire.write_bool(mut bad_alg_pkt, true)
+        core.wire.write_string_str(mut bad_alg_pkt, "ssh-ed25519") catch { _ => { assert false; return } }
+        core.wire.write_string_bytes(mut bad_alg_pkt, [1u8, 2u8, 3u8, 4u8]) catch { _ => { assert false; return } }
+        core.wire.write_string_bytes(mut bad_alg_pkt, [5u8, 6u8, 7u8, 8u8]) catch { _ => { assert false; return } }
+        for attempt in 2..7 {
+            cli.send_payload(bad_alg_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+            let evs = srv.feed(c2s.view_of(), 1002 + attempt, mut s2c)
+            c2s.clear()
+            s2c.clear()
+            if (attempt < 6) {
+                assert !srv.is_closed()
+                assert evs.len() == 0
+            } else {
+                assert srv.is_closed()
+                assert evs.len() == 1
+                assert evs[0] is .Disconnected { .. }
+            }
+        }
+    }
+}
+
+test "stalled remote_window=0 channel close drains after deadline and emits CHANNEL_CLOSE" {
+    provide { std.sys.Random.Live } {
+        let user_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        defer user_kp.wipe()
+
+        let (cli, srv, _) = handshake_pair(core.kex.Policy.default()) catch { _ => { assert false; return } }
+        defer cli.wipe()
+        defer srv.wipe()
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+
+        let sr = core.auth.encode_service_request(core.auth.SERVICE_USERAUTH) catch { _ => { assert false; return } }
+        cli.send_payload(sr.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let _ = srv.feed(c2s.view_of(), 1001, mut s2c)
+        c2s.clear()
+        let _ = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+
+        let user_pub_blob = user_kp.public_key_blob() catch { _ => { assert false; return } }
+        let user_pk = core.kex.decode_host_public_key(user_kp.alg(), user_pub_blob.view_of()) catch {
+            _ => { assert false; return }
+        }
+        let sig_data = core.auth.build_publickey_sig_data(
+            cli.session_id(), "alice", core.auth.SERVICE_CONNECTION, user_pk.alg, user_pk.blob.view_of(),
+        ) catch { _ => { assert false; return } }
+        let sig = user_kp.sign(sig_data.view_of()) catch { _ => { assert false; return } }
+        let signed = core.auth.encode_publickey_auth("alice", core.auth.SERVICE_CONNECTION, user_pk, sig.view_of()) catch { _ => { assert false; return } }
+        cli.send_payload(signed.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_auth = srv.feed(c2s.view_of(), 1002, mut s2c)
+        c2s.clear()
+        let .AuthCheck { req_id: auth_rid, .. } = evs_auth[0].clone() else { assert false; return }
+        srv.decide_auth(auth_rid, true, mut s2c) catch { _ => { assert false; return } }
+        let _ = srv.flush(mut s2c, 8)
+        let _ = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+
+        // Client opens channel with initial_window == 0 (stalled window!).
+        let open_pkt = core.channel.encode_channel_open_session(9, 0, 32768) catch { _ => { assert false; return } }
+        cli.send_payload(open_pkt.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let evs_open = srv.feed(c2s.view_of(), 1003, mut s2c)
+        c2s.clear()
+        let .ChannelOpen { req_id: open_rid, .. } = evs_open[0].clone() else { assert false; return }
+        let local_ch = srv.approve_channel_open(open_rid) catch { _ => { assert false; return } }
+        let _ = srv.flush(mut s2c, 8)
+        let _ = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        s2c.clear()
+
+        // Queue outbound data that cannot drain because remote_window == 0, then request close_channel.
+        let n = srv.write_channel_data(local_ch, std.bytes.of_str("stalled bytes")) catch { _ => { assert false; return } }
+        assert n == 13
+        srv.close_channel(local_ch)
+        let _ = srv.flush(mut s2c, 8)
+        // Before deadline: CHANNEL_CLOSE not sent yet.
+        assert s2c.len() == 0
+
+        // Advance past CHANNEL_CLOSE_DRAIN_SECS -> tick drops stalled data and flush emits CHANNEL_CLOSE!
+        let _ = srv.tick(1003 + CHANNEL_CLOSE_DRAIN_SECS, mut s2c)
+        let sent = srv.flush(mut s2c, 8)
+        assert sent >= 1
+        let r = cli.feed(s2c.view_of(), mut c2s) catch { _ => { assert false; return } }
+        let saw_close = false
+        for i in 0..r.events.len() {
+            if (r.events[i].clone() is .Payload { data }) {
+                let m = core.channel.decode_message(data.view_of()) catch { _ => { assert false; return } }
+                if (m is .ChannelClose { recipient_channel: 9 }) {
+                    saw_close = true
+                }
+            }
+        }
+        assert saw_close
+    }
+}

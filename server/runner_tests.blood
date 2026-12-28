@@ -1,0 +1,117 @@
+namespace server
+
+test "HostKeyBundle.dual_pem rejects duplicate algorithms and normalizes reversed order" {
+    provide { std.sys.Random.Live } {
+        let kp_mldsa1 = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        let pem_mldsa1 = core.keyfile.encode_openssh_private_key(kp_mldsa1, "") catch {
+            _ => { kp_mldsa1.wipe(); assert false; return }
+        }
+        kp_mldsa1.wipe()
+
+        let kp_mldsa2 = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        let pem_mldsa2 = core.keyfile.encode_openssh_private_key(kp_mldsa2, "") catch {
+            _ => { kp_mldsa2.wipe(); assert false; return }
+        }
+        kp_mldsa2.wipe()
+
+        let kp_ecdsa = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384) catch { _ => { assert false; return } }
+        let pem_ecdsa = core.keyfile.encode_openssh_private_key(kp_ecdsa, "") catch {
+            _ => { kp_ecdsa.wipe(); assert false; return }
+        }
+        kp_ecdsa.wipe()
+
+        // Duplicate algorithms must be rejected.
+        let pem_mldsa1_dup = std.crypto.Secret.new(pem_mldsa1.expose_bytes().to_vec())
+        let dup = try HostKeyBundle.dual_pem(
+            move pem_mldsa1_dup,
+            move pem_mldsa2,
+        )
+        match (move dup) {
+            .Ok(b) => { b.wipe(); assert false }
+            .Err(_) => {}
+        }
+
+        // Reversed order (ecdsa first, mldsa second) must succeed and instantiate both canonical slots.
+        let bundle = HostKeyBundle.dual_pem(
+            move pem_ecdsa,
+            move pem_mldsa1,
+        ) catch { _ => { assert false; return } }
+        defer bundle.wipe()
+        assert bundle.has_alg(.SshMldsa87P384)
+        assert bundle.has_alg(.EcdsaSha2Nistp384)
+        let inst = bundle.instantiate() catch { _ => { assert false; return } }
+        defer inst.wipe()
+        let algs = inst.algorithms()
+        assert algs.len() == 2
+        assert algs[0] == .SshMldsa87P384
+        assert algs[1] == .EcdsaSha2Nistp384
+    }
+}
+
+test "ServerLoop poll tick and flush_all visit all 4 concurrent connections without skipping" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let kp = core.kex.HostKeyPair.generate(.SshMldsa87P384) catch { _ => { assert false; return } }
+        let pem = core.keyfile.encode_openssh_private_key(kp, "") catch {
+            _ => { kp.wipe(); assert false; return }
+        }
+        kp.wipe()
+        let bundle = HostKeyBundle.single_pem(move pem) catch {
+            _ => { assert false; return }
+        }
+
+        let cfg = ListenConfig.default("0.1.0", core.kex.Policy.default())
+        cfg.port = 0
+        cfg.max_connections = 8
+        cfg.max_unauth_connections = 8
+        cfg.server_config.handshake_timeout_secs = 1
+
+        let srv = ServerLoop.bind(cfg, move bundle) catch { _ => { assert false; return } }
+        defer srv.close()
+        let port = srv.local_port()
+        let addr = parse_bind_addr("127.0.0.1", port) catch { _ => { assert false; return } }
+
+        // Open 4 idle TCP clients concurrently.
+        let c1 = std.sys.Net.connect(addr, .None) catch { _ => { assert false; return } }
+        let c2 = std.sys.Net.connect(addr, .None) catch { _ => { assert false; return } }
+        let c3 = std.sys.Net.connect(addr, .None) catch { _ => { assert false; return } }
+        let c4 = std.sys.Net.connect(addr, .None) catch { _ => { assert false; return } }
+        defer { let _a = (try std.sys.Net.close(move c1)).is_ok() }
+        defer { let _b = (try std.sys.Net.close(move c2)).is_ok() }
+        defer { let _c = (try std.sys.Net.close(move c3)).is_ok() }
+        defer { let _d = (try std.sys.Net.close(move c4)).is_ok() }
+
+        // Accept all 4 connections and run flush_all.
+        let accepted_all = false
+        let disconnects: u64 = 0
+        for _iter in 0..40 {
+            let batch = srv.poll(25)
+            for i in 0..batch.events.len() {
+                if (batch.events[i].event is .Disconnected { .. }) {
+                    disconnects += 1
+                }
+            }
+            srv.flush_all()
+            if (srv.connection_count() == 4) {
+                accepted_all = true
+                break
+            }
+        }
+        assert accepted_all
+
+        // Wait up to 3s for handshake_timeout_secs=1 to expire ALL 4 connections (C1 regression!).
+        for _iter in 0..120 {
+            let batch = srv.poll(30)
+            for i in 0..batch.events.len() {
+                if (batch.events[i].event is .Disconnected { .. }) {
+                    disconnects += 1
+                }
+            }
+            srv.flush_all()
+            if (srv.connection_count() == 0 && disconnects >= 4) {
+                break
+            }
+        }
+        assert srv.connection_count() == 0
+        assert disconnects == 4
+    }
+}
