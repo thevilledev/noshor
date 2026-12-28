@@ -1117,14 +1117,19 @@ pub fn run_connect_cmd(args: [str]) -> u8
             }
             if (loop_err.is_some()) { break }
         }
-        if (loop_err.is_some() || remote_closed) { break }
         if (exec_or_shell_failed) {
             loop_err = .Some("server rejected shell/exec request")
             break
         }
+        if (loop_err.is_some() || remote_closed) { break }
         if (pty_req_failed) {
             pty_req_failed = false
-            vlog(cli.verbose, "server refused pty-req; continuing without remote PTY")
+            want_pty = false
+            if (saved_tty is .Some(m)) {
+                restore_stdin_mode(m)
+                saved_tty = .None
+            }
+            vlog(cli.verbose, "server refused pty-req; restored local terminal and continuing without remote PTY")
         }
 
         // 2. Check signals.
