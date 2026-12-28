@@ -510,13 +510,12 @@ pub fn run_login_cmd(args: [str]) -> u8
                     break
                 }
                 .Success => {
-                    // Server accepted without signature (unusual, but RFC 4252 allows it).
-                    let label = core.keyfile.format_key_type_label(pk.alg)
+                    // Reject unsolicited USERAUTH_SUCCESS on an unsigned publickey probe (no signature verified the key).
                     let disc = std.bytes.Bytes.new()
-                    session.disconnect(.ByApplication, "login verified", mut disc)
+                    session.disconnect(.ProtocolError, "unexpected USERAUTH_SUCCESS for unsigned publickey probe", mut disc)
                     if (disc.len() > 0) { let _ = send_all_deadline(raw_fd, mut poller, disc, deadline_ns) }
-                    std.sys.Stdio.write_out(std.bytes.of_str("authenticated: $username@$host:$port\n  identity:      $label (via $via)\n"))?
-                    return 0
+                    std.sys.Stdio.eprintln("noshor login: server returned USERAUTH_SUCCESS for unsigned key probe without signature verification")
+                    return 1
                 }
             }
         }
