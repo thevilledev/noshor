@@ -48,6 +48,9 @@ jobs:
           blood --version
           clang --version
 
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
       - name: Check
         run: blood check --frozen
 

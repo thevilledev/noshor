@@ -101,6 +101,27 @@ test "packet round trip every payload length 0..=1100 and max 32768 (unencrypted
         let max_enc_step = pr.step(max_enc.view_of())?
         let .Some(max_enc_got) = max_enc_step.payload else { assert false; return }
         assert max_enc_got == max_payload
+
+        // 3) PacketReader accepts OpenSSH 32 KiB SSH_MSG_CHANNEL_DATA (32,777 payload bytes).
+        let pr_big = PacketReader.new(true)
+        defer { pr_big.wipe() }
+        let se_big = core.seal.SealState.new(key, iv)?
+        defer { se_big.wipe() }
+        pr_big.activate_cipher(move core.seal.OpenState.new(key, iv)?)
+        let big_payload = make_payload(32_777)
+        let big_pad = encrypted_padding_len(big_payload.len())
+        let big_body = std.bytes.Bytes.with_capacity(1 + big_payload.len() + big_pad)
+        big_body.push_byte(big_pad.to_u8())
+        big_body.push_bytes(big_payload)
+        for _ in 0..big_pad {
+            big_body.push_byte(0x55)
+        }
+        let big_wire = std.bytes.Bytes.new()
+        se_big.seal_packet(big_body.view_of(), mut big_wire)?
+        assert big_wire.len() <= MAX_TOTAL_PACKET_LEN
+        let big_step = pr_big.step(big_wire.view_of())?
+        let .Some(big_got) = big_step.payload else { assert false; return }
+        assert big_got == big_payload
     }
 }
 
@@ -381,6 +402,83 @@ test "packet strict KEX enforces KEXINIT at seq 0, blocks IGNORE/DEBUG/UNIMPLEME
         assert pr2.step(b_ign.view_of())?.payload is .Some(_)
         assert pw2.seq() == 1
         assert pr2.seq() == 1
+
+        // Strict KEX pre-NEWKEYS allowlist: reject IGNORE, UNIMPLEMENTED, non-KEX (5, 7, 50), and empty payload at seq >= 1.
+        let rejected_payloads: Vec<Vec<u8>> = [
+            [],
+            [MSG_IGNORE, 0, 0, 0, 0],
+            [MSG_UNIMPLEMENTED, 0, 0, 0, 1],
+            [5, 0, 0, 0, 0],
+            [7, 0, 0, 0, 0],
+            [50, 0, 0, 0, 0],
+        ]
+        for i in 0..rejected_payloads.len() {
+            let pw_r = PacketWriter.new(true)
+            defer { pw_r.wipe() }
+            let pr_r = PacketReader.new(true)
+            defer { pr_r.wipe() }
+            let bk = std.bytes.Bytes.new()
+            pw_r.write_packet([MSG_KEXINIT, 1], mut bk)?
+            assert pr_r.step(bk.view_of())?.payload is .Some(_)
+            assert pr_r.seq() == 1
+
+            let br = std.bytes.Bytes.new()
+            pw_r.write_packet(rejected_payloads[i], mut br)?
+            let er = try {
+                let _ = pr_r.step(br.view_of())?
+                Error.ConnectionClosed
+            } catch {
+                e => e
+            }
+            assert er == .StrictKexViolation
+            assert pr_r.is_closed()
+        }
+
+        // Strict KEX pre-NEWKEYS allowlist accepts KEX_HYBRID_INIT (30), KEX_HYBRID_REPLY (31), and DISCONNECT (1).
+        let pw_ok = PacketWriter.new(true)
+        defer { pw_ok.wipe() }
+        let pr_ok = PacketReader.new(true)
+        defer { pr_ok.wipe() }
+        let allowed_msgs: Vec<Vec<u8>> = [
+            [MSG_KEXINIT, 1],
+            [MSG_KEX_HYBRID_INIT, 2],
+            [MSG_KEX_HYBRID_REPLY, 3],
+            [MSG_DISCONNECT, 0, 0, 0, 11],
+        ]
+        for i in 0..allowed_msgs.len() {
+            let bw = std.bytes.Bytes.new()
+            pw_ok.write_packet(allowed_msgs[i], mut bw)?
+            assert pr_ok.step(bw.view_of())?.payload is .Some(_)
+        }
+
+        // SequenceOverflow at seq == 0xffff_ffff during strict KEX for both PacketWriter and PacketReader.
+        let pw_ov = PacketWriter.new(true)
+        defer { pw_ov.wipe() }
+        pw_ov.seq = 0xffff_ffff
+        let b_ov = std.bytes.Bytes.new()
+        let w_ov_err = try {
+            pw_ov.write_packet([MSG_NEWKEYS], mut b_ov)?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert w_ov_err == .SequenceOverflow
+
+        let pw_src = PacketWriter.new(false)
+        defer { pw_src.wipe() }
+        let b_src = std.bytes.Bytes.new()
+        pw_src.write_packet([MSG_NEWKEYS], mut b_src)?
+        let pr_ov = PacketReader.new(true)
+        defer { pr_ov.wipe() }
+        pr_ov.seq = 0xffff_ffff
+        let r_ov_err = try {
+            let _ = pr_ov.step(b_src.view_of())?
+            Error.ConnectionClosed
+        } catch {
+            e => e
+        }
+        assert r_ov_err == .SequenceOverflow
+        assert pr_ov.is_closed()
     }
 }
 

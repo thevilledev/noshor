@@ -1,7 +1,12 @@
 namespace core.packet
 
-/// Minimum uncompressed payload capacity required by RFC 4253 §6.1 and RFC 10042 §3.
+/// Maximum outbound uncompressed payload capacity (RFC 4253 §6.1; RFC 10042 §3).
 pub const MAX_PAYLOAD_LEN: u64 = 32_768
+
+/// Maximum inbound payload accepted by `PacketReader` (`MAX_ENCRYPTED_PACKET_LEN - 5 = 34_971`),
+/// accommodating OpenSSH 32 KiB `SSH_MSG_CHANNEL_DATA` (32,777 payload bytes) while keeping total
+/// wire size capped at `<= 35_000` bytes (RFC 4253 §6.1).
+pub const MAX_RECV_PAYLOAD_LEN: u64 = MAX_ENCRYPTED_PACKET_LEN - 1 - MIN_PADDING_LEN
 
 /// Maximum total binary packet size on the wire (RFC 4253 §6.1).
 pub const MAX_TOTAL_PACKET_LEN: u64 = 35_000
@@ -32,11 +37,14 @@ pub const MIN_ENCRYPTED_PACKET_LEN: u64 = 16
 pub const MAX_ENCRYPTED_PACKET_LEN: u64 = 34_976
 
 /// SSH transport message numbers relevant to strict KEX enforcement (`draft-ietf-sshm-strict-kex-03` §3).
+pub const MSG_DISCONNECT: u8 = 1
 pub const MSG_IGNORE: u8 = 2
 pub const MSG_UNIMPLEMENTED: u8 = 3
 pub const MSG_DEBUG: u8 = 4
 pub const MSG_KEXINIT: u8 = 20
 pub const MSG_NEWKEYS: u8 = 21
+pub const MSG_KEX_HYBRID_INIT: u8 = 30
+pub const MSG_KEX_HYBRID_REPLY: u8 = 31
 
 /// Errors produced by SSH binary packet framing and decoding (RFC 4253 §6; RFC 5647 §7).
 @derive(Copy, Eq, Show)
@@ -228,6 +236,7 @@ pub fn PacketWriter.write_packet(
             fail .RandomFailed
         }
     }
+    defer { std.mem.volatile_zero(mut padding) }
     if (padding.len() != pad_len) {
         w.closed = true
         fail .RandomFailed
@@ -416,7 +425,7 @@ priv fn extract_payload(body: [u8]) -> Vec<u8> fails { Error } {
         fail .BadPaddingLength
     }
     let payload_len = body.len() - 1 - pad_len
-    if (payload_len > MAX_PAYLOAD_LEN) {
+    if (payload_len > MAX_RECV_PAYLOAD_LEN) {
         fail .PayloadTooLarge
     }
     let out = Vec.with_capacity<u8>(payload_len)
@@ -528,18 +537,23 @@ pub fn PacketReader.step(mut r: PacketReader, chunk: [u8]) -> DecodeStep fails {
     }
 
     if (r.strict_kex && !r.initial_kex_done) {
-        if (r.seq == 0) {
-            if (payload.len() == 0 || payload[0] != MSG_KEXINIT) {
-                r.closed = true
-                fail .StrictKexViolation
-            }
+        if (payload.len() == 0) {
+            r.closed = true
+            fail .StrictKexViolation
         }
-        if (payload.len() > 0) {
-            let mtype = payload[0]
-            if (mtype == MSG_IGNORE || mtype == MSG_UNIMPLEMENTED || mtype == MSG_DEBUG) {
-                r.closed = true
-                fail .StrictKexViolation
-            }
+        let mtype = payload[0]
+        if (r.seq == 0 && mtype != MSG_KEXINIT) {
+            r.closed = true
+            fail .StrictKexViolation
+        }
+        let allowed = mtype == MSG_DISCONNECT
+            || mtype == MSG_KEXINIT
+            || mtype == MSG_NEWKEYS
+            || mtype == MSG_KEX_HYBRID_INIT
+            || mtype == MSG_KEX_HYBRID_REPLY
+        if (!allowed) {
+            r.closed = true
+            fail .StrictKexViolation
         }
     }
 

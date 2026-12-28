@@ -65,6 +65,27 @@ test "banner format, parse, limits, pre-banner lines, and byte-boundary splits" 
         assert b.software == "OpenSSH_10.7p2"
         assert b.comments == "comment here"
     }
+
+    // 16 pre-banner lines accepted; 17th rejected with TooManyPreBannerLines.
+    let pre16 = ""
+    for _ in 0..MAX_PRE_BANNER_LINES {
+        pre16.push("hello\r\n")
+    }
+    let ok16 = "${pre16}SSH-2.0-OpenSSH_10.7\r\n"
+    let r16 = BannerReader.new(true)
+    let s16 = r16.step(std.bytes.of_str(ok16))?
+    assert s16.banner is .Some(_)
+    assert r16.pre_lines_seen() == MAX_PRE_BANNER_LINES
+
+    let pre17 = "${pre16}extra\r\nSSH-2.0-OpenSSH_10.7\r\n"
+    let r17 = BannerReader.new(true)
+    let e17 = try {
+        let _ = r17.step(std.bytes.of_str(pre17))?
+        BannerError.AlreadyComplete
+    } catch {
+        e => e
+    }
+    assert e17 == .TooManyPreBannerLines
 }
 
 test "sanitize_peer_text strips C0, DEL, and C1 control characters" {
@@ -169,6 +190,16 @@ test "rekey tracker soft triggers, hard ceilings, and reset on NEWKEYS" {
     assert t5.record_recv(64, 6000) == .SoftTrigger
     t5.recv_packets = REKEY_HARD_PACKETS - 1
     assert t5.record_recv(64, 6005) == .HardLimitExceeded
+
+    // 5) Regression: half-completed NEWKEYS must not be clobbered when soft limit triggers.
+    let t6 = RekeyTracker.new(7000)
+    t6.on_send_newkeys(7010)
+    // Before recv NEWKEYS arrives, inbound direction hits soft byte limit.
+    assert t6.record_recv(REKEY_SOFT_BYTES, 7015) == .SoftTrigger
+    // Once recv NEWKEYS completes, both directions have rekeyed -> stall timer clears.
+    t6.on_recv_newkeys(7020)
+    assert t6.check(7020) == .Ok
+    assert t6.check(7020 + REKEY_HARD_STALL_SECS + 10) == .Ok
 }
 
 test "transport fuzz banner and message parsers" {

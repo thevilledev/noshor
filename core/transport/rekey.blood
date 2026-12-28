@@ -102,8 +102,6 @@ pub fn RekeyTracker.check(mut t: RekeyTracker, now_secs: u64) -> RekeyStatus {
         || elapsed_secs(now_secs, t.last_newkeys_secs) >= REKEY_SOFT_SECS
     if (soft_hit) {
         t.soft_triggered_at = .Some(now_secs)
-        t.send_rekeyed = false
-        t.recv_rekeyed = false
         return .SoftTrigger
     }
 

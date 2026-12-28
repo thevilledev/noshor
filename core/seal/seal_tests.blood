@@ -149,7 +149,7 @@ test "seal nonce counter wraps mod 2^64 and refuses before repeat" {
     assert se.invocations() == 3
     assert op.invocations() == 3
 
-    // 4th invocation MUST be refused before limit is exceeded.
+    // 4th invocation MUST be refused before limit is exceeded (both SealState and OpenState).
     let extra = std.bytes.Bytes.new()
     let err = try {
         se.seal_packet(plain, mut extra)?
@@ -160,6 +160,19 @@ test "seal nonce counter wraps mod 2^64 and refuses before repeat" {
     assert err == .NonceLimitReached
     assert se.is_poisoned()
     assert extra.len() == 0
+
+    let op_extra = std.bytes.Bytes.new()
+    let dummy_hdr: [u8; 4] = [0, 0, 0, 16]
+    let dummy_ct = Vec.filled<u8>(32, 0x00)
+    let op_err = try {
+        op.open_packet(dummy_hdr, dummy_ct, mut op_extra)?
+        Error.AuthFailed
+    } catch {
+        e => e
+    }
+    assert op_err == .NonceLimitReached
+    assert op.is_poisoned()
+    assert op_extra.len() == 0
 }
 
 test "seal flips every single bit in length, ciphertext, and tag without releasing plaintext" {
