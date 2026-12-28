@@ -544,6 +544,7 @@ pub fn run_connect_cmd(args: [str]) -> u8
     defer session.wipe()
 
     let out = std.bytes.Bytes.new()
+    let _ = try session.tick(std.sys.Clock.now() / 1_000_000_000, mut out)
     session.start(mut out) catch {
         _ => { std.sys.Stdio.eprintln("noshor: failed to start SSH handshake"); return EXIT_SSH_ERROR }
     }
@@ -1056,23 +1057,12 @@ pub fn run_connect_cmd(args: [str]) -> u8
     let loop_err: Option<str> = .None
     let disconnected_by_escape = false
     let killed_by_signal: Option<std.sys.Signal> = .None
-    let rekey_deadline_ns: u64 = 0
 
     while (!remote_closed) {
         let now_ns = std.sys.Clock.now()
         if ((try session.tick(now_ns / 1_000_000_000, mut tx_wire)).is_err()) {
             loop_err = .Some("rekey time limit exceeded")
             break
-        }
-        if (!session.is_established()) {
-            if (rekey_deadline_ns == 0) {
-                rekey_deadline_ns = now_ns + timeout_ns
-            } else if (now_ns >= rekey_deadline_ns) {
-                loop_err = .Some("timed out waiting for SSH rekey to complete")
-                break
-            }
-        } else {
-            rekey_deadline_ns = 0
         }
         // 1. Drain any pending payloads already buffered from handshake/auth.
         while (pending.len() > 0 && !remote_closed) {
