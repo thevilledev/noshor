@@ -378,6 +378,10 @@ pub fn run_login_cmd(args: [str]) -> u8
                                 let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
                             }
                             let msg = core.trust.format_unknown_host_message(chost, alg, fingerprints)
+                            if (!trust_file.is_empty()) {
+                                let qtf = shell_single_quote(trust_file)
+                                msg = msg.replace("noshor trust add ", "noshor trust add --trust-file $qtf ")
+                            }
                             std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                             return 1
                         }
@@ -391,6 +395,11 @@ pub fn run_login_cmd(args: [str]) -> u8
                                 let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
                             }
                             let msg = core.trust.format_changed_host_message(chost, alg, fingerprints, expected.view_of())
+                            if (!trust_file.is_empty()) {
+                                let qtf = shell_single_quote(trust_file)
+                                msg = msg.replace("noshor trust rm ", "noshor trust rm --trust-file $qtf ")
+                                msg = msg.replace("noshor trust add ", "noshor trust add --trust-file $qtf ")
+                            }
                             std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                             return 1
                         }
@@ -501,13 +510,12 @@ pub fn run_login_cmd(args: [str]) -> u8
                     break
                 }
                 .Success => {
-                    // Server accepted without signature (unusual, but RFC 4252 allows it).
-                    let label = core.keyfile.format_key_type_label(pk.alg)
+                    // Reject unsolicited USERAUTH_SUCCESS on an unsigned publickey probe (no signature verified the key).
                     let disc = std.bytes.Bytes.new()
-                    session.disconnect(.ByApplication, "login verified", mut disc)
+                    session.disconnect(.ProtocolError, "unexpected USERAUTH_SUCCESS for unsigned publickey probe", mut disc)
                     if (disc.len() > 0) { let _ = send_all_deadline(raw_fd, mut poller, disc, deadline_ns) }
-                    std.sys.Stdio.write_out(std.bytes.of_str("authenticated: $username@$host:$port\n  identity:      $label (via $via)\n"))?
-                    return 0
+                    std.sys.Stdio.eprintln("noshor login: server returned USERAUTH_SUCCESS for unsigned key probe without signature verification")
+                    return 1
                 }
             }
         }
@@ -529,7 +537,10 @@ pub fn run_login_cmd(args: [str]) -> u8
 
         let sig_blob = match (creds.sign(pk, sig_data.view_of())) {
             .Ok(s) => s
-            .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("noshor login: $e (skipping key)")
+                continue
+            }
         }
 
         let auth_req = core.auth.encode_publickey_auth(username, core.auth.SERVICE_CONNECTION, pk, sig_blob.view_of()) catch {

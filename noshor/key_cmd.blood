@@ -81,11 +81,28 @@ pub fn write_file_atomic_mode(
     .Ok(())
 }
 
+/// Formats a path safely as a POSIX single-quoted shell argument after stripping control characters.
+pub fn shell_single_quote(s: str) -> str {
+    let clean = core.transport.sanitize_peer_text(s)
+    let out = "'"
+    for i in 0..clean.len() {
+        if (clean.byte(i) == 0x27) {
+            out.push("'\\''")
+        } else {
+            out.push(clean[i..(i + 1)])
+        }
+    }
+    out.push("'")
+    out
+}
+
 /// Formats a `core.keyfile.KeyFileError` into an actionable user message.
 pub fn format_keyfile_error(path: str, err: core.keyfile.KeyFileError) -> str {
+    let safe_path = core.transport.sanitize_peer_text(path)
     match (err) {
         .EncryptedKey { cipher, kdf } => {
-            "private key '$path' is encrypted (cipher=$cipher, kdf=$kdf).\n  noshor does not decrypt passphrase-protected key files directly.\n  load the key into ssh-agent instead:\n    eval \"$(ssh-agent -s)\"\n    ssh-add '$path'\n  then run noshor with --agent."
+            let quoted = shell_single_quote(path)
+            "private key '$safe_path' is encrypted (cipher=$cipher, kdf=$kdf).\n  noshor does not decrypt passphrase-protected key files directly.\n  load the key into ssh-agent instead:\n    eval \"$(ssh-agent -s)\"\n    ssh-add $quoted\n  then run noshor with --agent."
         }
         .UnsupportedKeyType { name } => {
             "unsupported key type '$name' in '$path' (noshor accepts only ssh-mldsa87-p384 and ecdsa-sha2-nistp384)"
@@ -255,6 +272,16 @@ priv fn run_key_new(args: [str]) -> u8
         }
     }
     let pub_path = "$out_path.pub"
+    if (!force) {
+        if (std.sys.Fs.exists(out_path)?) {
+            std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$out_path' (pass --force to overwrite)")
+            return 1
+        }
+        if (std.sys.Fs.exists(pub_path)?) {
+            std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$pub_path' (pass --force to overwrite)")
+            return 1
+        }
+    }
 
     match (write_file_atomic_mode(out_path, pem_secret.expose_bytes(), 0o600, force)) {
         .Ok(_) => {}
@@ -267,7 +294,10 @@ priv fn run_key_new(args: [str]) -> u8
     match (write_file_atomic_mode(pub_path, std.bytes.of_str(pub_with_nl), 0o644, force)) {
         .Ok(_) => {}
         .Err(msg) => {
-            std.sys.Stdio.eprintln("noshor key new: private key written to '$out_path', but failed to write '$pub_path': $msg")
+            if (!force) {
+                let _rm = match (try std.sys.Fs.remove(out_path)) { .Ok(_) => true, .Err(_) => false }
+            }
+            std.sys.Stdio.eprintln("noshor key new: failed to write '$pub_path': $msg")
             return 1
         }
     }
@@ -278,10 +308,11 @@ priv fn run_key_new(args: [str]) -> u8
     out.push("type:          $label\n")
     out.push("fingerprint:   ${fps.sha256}\n")
     out.push("fingerprint:   ${fps.sha384}\n")
+    let quoted_out = shell_single_quote(out_path)
     out.push("\nNOTICE: this private key file is NOT encrypted (no passphrase).\n")
     out.push("To protect it with a passphrase and use it via ssh-agent:\n")
-    out.push("  ssh-keygen -p -f '$out_path'\n")
-    out.push("  eval \"$(ssh-agent -s)\" && ssh-add '$out_path'\n")
+    out.push("  ssh-keygen -p -f $quoted_out\n")
+    out.push("  eval \"$(ssh-agent -s)\" && ssh-add $quoted_out\n")
     std.sys.Stdio.write_out(std.bytes.of_str(out))?
     0
 }
