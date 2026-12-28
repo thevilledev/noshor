@@ -133,7 +133,7 @@ pub fn parse_probe_args(args: [str]) -> Option<ProbeOptions> {
                 if (inner.len() == 0) {
                     return .None
                 }
-                (inner, p)
+                (inner.clone(), p)
             } else {
                 (move raw_host, p)
             }
@@ -273,31 +273,39 @@ priv fn format_probe_failure(
     "noshor probe: $err_msg\n"
 }
 
-/// Resolves `host:port` to a `SocketAddr` (literal IPv4, literal IPv6, or DNS lookup).
-priv fn resolve_target(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+/// Resolves `host:port` to one or more `SocketAddr`s (literal IPv4, literal IPv6, or DNS lookup).
+priv fn resolve_targets(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let out: Vec<std.sys.SocketAddr> = []
     match (try std.sys.Ipv4Addr.parse(host)) {
-        .Ok(ip4) => return .Some(.V4 { ip: ip4, port: port })
+        .Ok(ip4) => {
+            out.push(.V4 { ip: ip4, port: port })
+            return out
+        }
         .Err(_) => {}
     }
     match (try std.sys.Ipv6Addr.parse(host)) {
-        .Ok(ip6) => return .Some(.V6 { ip: ip6, port: port })
+        .Ok(ip6) => {
+            out.push(.V6 { ip: ip6, port: port })
+            return out
+        }
         .Err(_) => {}
     }
     let addrs = match (try std.sys.Dns.resolve(host)) {
         .Ok(list) => list
-        .Err(_) => return .None
+        .Err(_) => return out
     }
     for i in 0..addrs.len() {
         match (try std.sys.Ipv4Addr.parse(addrs[i])) {
-            .Ok(ip4) => return .Some(.V4 { ip: ip4, port: port })
-            .Err(_) => {}
-        }
-        match (try std.sys.Ipv6Addr.parse(addrs[i])) {
-            .Ok(ip6) => return .Some(.V6 { ip: ip6, port: port })
-            .Err(_) => {}
+            .Ok(ip4) => out.push(.V4 { ip: ip4, port: port })
+            .Err(_) => {
+                match (try std.sys.Ipv6Addr.parse(addrs[i])) {
+                    .Ok(ip6) => out.push(.V6 { ip: ip6, port: port })
+                    .Err(_) => {}
+                }
+            }
         }
     }
-    .None
+    out
 }
 
 /// Formats a `core.session.Error` into an actionable user message and optional offered lists.
@@ -497,19 +505,34 @@ pub fn run_probe_with_timeout(opts: ProbeOptions, timeout_ns: u64) -> u8
     needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
-    let addr = match (resolve_target(opts.host, opts.port)) {
-        .Some(a) => a
-        .None => return emit_probe_failure(opts, "could not resolve host '${opts.host}'", [], [])?
+    let targets = resolve_targets(opts.host, opts.port)
+    if (targets.len() == 0) {
+        return emit_probe_failure(opts, "could not resolve host '${opts.host}'", [], [])?
     }
 
-    let connect_secs = (timeout_ns / 1_000_000_000).to_i64()
-    let connect_nsecs = (timeout_ns % 1_000_000_000).to_i64()
-    let timeout = std.os.Timespec { sec: connect_secs, nsec: connect_nsecs }
     let deadline_ns = std.sys.Clock.now() + timeout_ns
-    let fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
-        .Ok(f) => f
-        .Err(_) => return emit_probe_failure(opts, "failed to connect to ${opts.host}:${opts.port}", [], [])?
+    let connected_raw: i32 = -1
+    for i in 0..targets.len() {
+        let now = std.sys.Clock.now()
+        if (now >= deadline_ns) {
+            break
+        }
+        let rem = deadline_ns - now
+        let connect_secs = (rem / 1_000_000_000).to_i64()
+        let connect_nsecs = (rem % 1_000_000_000).to_i64()
+        let timeout = std.os.Timespec { sec: connect_secs, nsec: connect_nsecs }
+        match (try std.sys.Net.connect(targets[i], .Some(timeout))) {
+            .Ok(f) => {
+                connected_raw = std.os.into_raw(move f)
+                break
+            }
+            .Err(_) => {}
+        }
     }
+    if (connected_raw < 0) {
+        return emit_probe_failure(opts, "failed to connect to ${opts.host}:${opts.port}", [], [])?
+    }
+    let fd = std.os.from_raw(connected_raw)
     if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
         let _closed = match (try std.sys.Net.close(move fd)) {
             .Ok(_) => true
