@@ -1075,17 +1075,29 @@ pub fn run_connect_cmd(args: [str]) -> u8
                 match (evs[ei]) {
                     .Data { local_id, data } => {
                         if (!stdout_closed && data.len() > 0) {
-                            if ((try std.sys.Stdio.write_out_no_sigpipe(data.view_of())).is_err()) {
-                                stdout_closed = true
-                                let _closed = (try channels.close_channel(ch_id)).is_ok()
+                            match (try std.sys.Stdio.write_out_no_sigpipe(data.view_of())) {
+                                .Ok(_) => {}
+                                .Err(ioe) => {
+                                    stdout_closed = true
+                                    let _closed = (try channels.close_channel(ch_id)).is_ok()
+                                    if (ioe.kind != .BrokenPipe) {
+                                        loop_err = .Some("failed writing to local stdout")
+                                    }
+                                }
                             }
                         }
                         let _acked = (try channels.consume_rx(local_id, data.len().to_u32())).is_ok()
                     }
                     .ExtendedData { local_id, data_type, data } => {
                         if (data_type == core.channel.EXTENDED_DATA_STDERR && !stderr_closed && data.len() > 0) {
-                            if ((try std.sys.Stdio.write_err_bytes_no_sigpipe(data.view_of())).is_err()) {
-                                stderr_closed = true
+                            match (try std.sys.Stdio.write_err_bytes_no_sigpipe(data.view_of())) {
+                                .Ok(_) => {}
+                                .Err(ioe) => {
+                                    stderr_closed = true
+                                    if (ioe.kind != .BrokenPipe) {
+                                        loop_err = .Some("failed writing to local stderr")
+                                    }
+                                }
                             }
                         }
                         let _acked = (try channels.consume_rx(local_id, data.len().to_u32())).is_ok()
