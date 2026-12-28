@@ -856,9 +856,51 @@ pub fn run_connect_cmd(args: [str]) -> u8
     }
 
     // Wait for CHANNEL_OPEN_CONFIRMATION (or OPEN_FAILURE).
+    // If a rekey started right after auth success, drive it to completion so CHANNEL_OPEN flushes.
     let ch_opened = false
     let rekey_count: u64 = 0
     let start_deadline = std.sys.Clock.now() + timeout_ns
+    while (channels.has_pending_outbound() && !session.is_established()) {
+        if (rx_pos >= rx.len()) {
+            rx.clear()
+            rx_pos = 0
+            match (recv_some_deadline(raw_fd, mut poller, mut rx, 16_384, start_deadline)) {
+                .Data { n: _ } => {}
+                .Closed => { std.sys.Stdio.eprintln("noshor: server closed connection during rekey"); return EXIT_SSH_ERROR }
+                .TimedOut => { std.sys.Stdio.eprintln("noshor: timed out waiting for rekey before channel open"); return EXIT_SSH_ERROR }
+                .Failed => { std.sys.Stdio.eprintln("noshor: network read failed during rekey"); return EXIT_SSH_ERROR }
+            }
+        }
+        let rtx = std.bytes.Bytes.new()
+        let f_res = session.feed(rx.view_of()[rx_pos..rx.len()], mut rtx) catch {
+            e => {
+                let (emsg, _, _) = describe_session_error(e)
+                std.sys.Stdio.eprintln("noshor: $emsg")
+                return EXIT_SSH_ERROR
+            }
+        }
+        rx_pos += f_res.consumed
+        if (rtx.len() > 0) {
+            if (send_all_deadline(raw_fd, mut poller, rtx, start_deadline) != .Sent) {
+                std.sys.Stdio.eprintln("noshor: failed sending rekey packet")
+                return EXIT_SSH_ERROR
+            }
+        }
+        for fi in 0..f_res.events.len() {
+            match (f_res.events[fi]) {
+                .Payload { data } => pending.push(data.clone())
+                .RekeyComplete => { rekey_count += 1 }
+                .PeerDisconnected { reason: _, description } => {
+                    std.sys.Stdio.eprintln("noshor: server disconnected: $description")
+                    return EXIT_SSH_ERROR
+                }
+                _ => {}
+            }
+        }
+        let _ = channels.flush_to_session(mut session, mut tx_wire, 64) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed flushing channel open"); return EXIT_SSH_ERROR }
+        }
+    }
     if (tx_wire.len() > 0) {
         if (send_all_deadline(raw_fd, mut poller, tx_wire, start_deadline) != .Sent) {
             std.sys.Stdio.eprintln("noshor: failed sending CHANNEL_OPEN")
