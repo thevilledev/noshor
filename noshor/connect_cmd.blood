@@ -486,27 +486,39 @@ pub fn run_connect_cmd(args: [str]) -> u8
     }
     defer creds.wipe()
 
-    // Connect TCP socket.
+    // Connect TCP socket, trying all resolved addresses within the handshake deadline.
     vlog(cli.verbose, "connecting to $connect_host:$port (alias '$alias')")
-    let addr = match (resolve_target(connect_host, port)) {
-        .Some(a) => a
-        .None => {
-            std.sys.Stdio.eprintln("noshor: could not resolve host '$connect_host'")
-            return EXIT_SSH_ERROR
-        }
+    let targets = resolve_targets(connect_host, port)
+    if (targets.len() == 0) {
+        std.sys.Stdio.eprintln("noshor: could not resolve host '$connect_host'")
+        return EXIT_SSH_ERROR
     }
     let timeout_ns = PROBE_TIMEOUT_NS
-    let timeout = std.os.Timespec {
-        sec: (timeout_ns / 1_000_000_000).to_i64()
-        nsec: (timeout_ns % 1_000_000_000).to_i64()
-    }
     let deadline_ns = std.sys.Clock.now() + timeout_ns
-    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
-        _ => {
-            std.sys.Stdio.eprintln("noshor: failed to connect to $connect_host:$port")
-            return EXIT_SSH_ERROR
+    let connected_raw: i32 = -1
+    for ti in 0..targets.len() {
+        let now = std.sys.Clock.now()
+        if (now >= deadline_ns) {
+            break
+        }
+        let rem = deadline_ns - now
+        let timeout = std.os.Timespec {
+            sec: (rem / 1_000_000_000).to_i64()
+            nsec: (rem % 1_000_000_000).to_i64()
+        }
+        match (try std.sys.Net.connect(targets[ti], .Some(timeout))) {
+            .Ok(f) => {
+                connected_raw = std.os.into_raw(move f)
+                break
+            }
+            .Err(_) => {}
         }
     }
+    if (connected_raw < 0) {
+        std.sys.Stdio.eprintln("noshor: failed to connect to $connect_host:$port")
+        return EXIT_SSH_ERROR
+    }
+    let fd = std.os.from_raw(connected_raw)
     if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
         let _closed = (try std.sys.Net.close(move fd)).is_ok()
         std.sys.Stdio.eprintln("noshor: failed to configure non-blocking socket")
