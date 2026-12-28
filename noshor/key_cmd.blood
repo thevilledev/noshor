@@ -272,6 +272,16 @@ priv fn run_key_new(args: [str]) -> u8
         }
     }
     let pub_path = "$out_path.pub"
+    if (!force) {
+        if (std.sys.Fs.exists(out_path)) {
+            std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$out_path' (pass --force to overwrite)")
+            return 1
+        }
+        if (std.sys.Fs.exists(pub_path)) {
+            std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$pub_path' (pass --force to overwrite)")
+            return 1
+        }
+    }
 
     match (write_file_atomic_mode(out_path, pem_secret.expose_bytes(), 0o600, force)) {
         .Ok(_) => {}
@@ -284,7 +294,10 @@ priv fn run_key_new(args: [str]) -> u8
     match (write_file_atomic_mode(pub_path, std.bytes.of_str(pub_with_nl), 0o644, force)) {
         .Ok(_) => {}
         .Err(msg) => {
-            std.sys.Stdio.eprintln("noshor key new: private key written to '$out_path', but failed to write '$pub_path': $msg")
+            if (!force) {
+                let _rm = match (try std.sys.Fs.remove(out_path)) { .Ok(_) => true, .Err(_) => false }
+            }
+            std.sys.Stdio.eprintln("noshor key new: failed to write '$pub_path': $msg")
             return 1
         }
     }
