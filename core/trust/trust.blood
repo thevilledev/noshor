@@ -340,7 +340,47 @@ pub fn TrustStore.encode(store: TrustStore) -> str {
     out
 }
 
+/// Removes a specific `(alg, blob)` key from `canon_host` in `store` if present.
+priv fn TrustStore.remove_key_canonical(
+    mut store: TrustStore,
+    canon: str,
+    alg: core.kex.HostKeyAlg,
+    blob: [u8],
+) {
+    match (store.by_host.remove(canon)) {
+        .Some(existing) => {
+            let kept: Vec<core.kex.HostPublicKey> = []
+            for i in 0..existing.len() {
+                if (existing[i].alg == alg && existing[i].blob.view_of() == blob) {
+                    store.total_entries -= 1
+                } else {
+                    kept.push(existing[i].clone())
+                }
+            }
+            if (kept.len() > 0) {
+                let _ = store.by_host.insert(canon.clone(), move kept)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn is_revoked_entry(
+    revoked: [TrustEntry],
+    canon: str,
+    key: core.kex.HostPublicKey,
+) -> bool {
+    for i in 0..revoked.len() {
+        if (revoked[i].host == canon && revoked[i].key.alg == key.alg && revoked[i].key.blob == key.blob) {
+            return true
+        }
+    }
+    false
+}
+
 /// Imports OpenSSH `known_hosts` lines into `store`, reporting every skipped line and its reason.
+/// Honors `@revoked` markers by excluding matching `(host, key)` pairs from import and removing
+/// any matching pins already in `store`.
 pub fn TrustStore.import_known_hosts(mut store: TrustStore, text: str) -> ImportReport fails { TrustError } {
     if (text.len() > MAX_TRUST_FILE_BYTES) {
         fail .FileTooLarge
@@ -350,6 +390,46 @@ pub fn TrustStore.import_known_hosts(mut store: TrustStore, text: str) -> Import
     let duplicates: u64 = 0
     let imported_classical: u64 = 0
     let skipped: Vec<SkippedLine> = []
+    let revoked: Vec<TrustEntry> = []
+
+    // Pass 1: collect @revoked entries so revoked keys are never trusted (even if also listed positively).
+    for idx in 0..lines.len() {
+        let trimmed = lines[idx].trim()
+        if (!trimmed.starts_with("@revoked")) {
+            continue
+        }
+        let sp: u64 = 0
+        while (sp < trimmed.len() && trimmed.byte(sp) != 0x20 && trimmed.byte(sp) != 0x09) {
+            sp += 1
+        }
+        if (sp >= trimmed.len() || trimmed[0..sp] != "@revoked") {
+            continue
+        }
+        let after_marker = trimmed[sp..trimmed.len()].trim()
+        let sp2: u64 = 0
+        while (sp2 < after_marker.len() && after_marker.byte(sp2) != 0x20 && after_marker.byte(sp2) != 0x09) {
+            sp2 += 1
+        }
+        if (sp2 == 0 || sp2 >= after_marker.len()) {
+            continue
+        }
+        let hosts_tok = after_marker[0..sp2]
+        let key_part = after_marker[sp2..after_marker.len()].trim()
+        let parsed = match (try core.keyfile.decode_public_key_line(key_part)) {
+            .Ok(pk) => pk
+            .Err(_) => continue
+        }
+        let host_parts = hosts_tok.split(",")
+        for hi in 0..host_parts.len() {
+            match (normalize_known_hosts_entry(host_parts[hi])) {
+                .Some(ch) => {
+                    store.remove_key_canonical(ch, parsed.key.alg, parsed.key.blob.view_of())
+                    revoked.push(TrustEntry { host: move ch, key: parsed.key.clone() })
+                }
+                .None => {}
+            }
+        }
+    }
 
     for idx in 0..lines.len() {
         let line_no = idx + 1
@@ -425,6 +505,10 @@ pub fn TrustStore.import_known_hosts(mut store: TrustStore, text: str) -> Import
         }
 
         for hi in 0..canon_hosts.len() {
+            if (is_revoked_entry(revoked.view_of(), canon_hosts[hi], parsed.key)) {
+                skipped.push(SkippedLine { line_number: line_no, reason: "key is revoked by @revoked entry" })
+                continue
+            }
             let added = store.add_canonical(canon_hosts[hi], parsed.key)?
             if (added) {
                 imported += 1
