@@ -1,0 +1,12 @@
+namespace core.fuzz
+
+test "mutation fuzzing smoke pass across all SSH and SFTP state machines" {
+    provide { std.sys.Random.Live } {
+        let corpus = FuzzCorpus.generate()
+        let rng = FuzzRng.new(0x5eed_cafe_1234_5678u64)
+        let stats = FuzzStats.new()
+        run_fuzz_batch(mut rng, corpus, 100, mut stats)
+        assert stats.invariant_failures == 0
+        assert stats.total_execs() >= 1_300
+    }
+}

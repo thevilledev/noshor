@@ -1,0 +1,8 @@
+Package {
+    name: "fuzz"
+    version: "0.1.0"
+    caps: [.Stdio, .Env, .Random, .Clock, .Fs]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../../core" }, caps: [.Random, .Fs] }
+    ]
+}
