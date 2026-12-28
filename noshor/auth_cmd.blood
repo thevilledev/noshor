@@ -378,6 +378,10 @@ pub fn run_login_cmd(args: [str]) -> u8
                                 let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
                             }
                             let msg = core.trust.format_unknown_host_message(chost, alg, fingerprints)
+                            if (!trust_file.is_empty()) {
+                                let qtf = shell_single_quote(trust_file)
+                                msg = msg.replace("noshor trust add ", "noshor trust add --trust-file $qtf ")
+                            }
                             std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                             return 1
                         }
@@ -391,6 +395,11 @@ pub fn run_login_cmd(args: [str]) -> u8
                                 let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
                             }
                             let msg = core.trust.format_changed_host_message(chost, alg, fingerprints, expected.view_of())
+                            if (!trust_file.is_empty()) {
+                                let qtf = shell_single_quote(trust_file)
+                                msg = msg.replace("noshor trust rm ", "noshor trust rm --trust-file $qtf ")
+                                msg = msg.replace("noshor trust add ", "noshor trust add --trust-file $qtf ")
+                            }
                             std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                             return 1
                         }
