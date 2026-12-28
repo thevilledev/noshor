@@ -191,3 +191,64 @@ test "auth wire and authorized_keys parser fuzzing never traps" {
         }
     }
 }
+
+test "ServerAuth rejects classical P-384 under strict policy and rejects invalid signatures" {
+    provide { std.sys.Random.Live } {
+        let sid = std.bytes.of_str("strict-and-badsig-session-id-32!")
+
+        // 1. Strict policy rejects ecdsa-sha2-nistp384 even when authorized and validly signed.
+        let kp_ec = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp_ec.wipe()
+        let b_ec = kp_ec.public_key_blob()?
+        let pk_ec = core.kex.decode_host_public_key(.EcdsaSha2Nistp384, b_ec.view_of())?
+        let ec_line = core.keyfile.encode_public_key_line(pk_ec, "ec")?
+        let ec_ak = parse_authorized_keys(ec_line)?
+
+        let strict_cfg = ServerAuthConfig {
+            policy: core.kex.Policy.strict()
+            max_attempts: 6
+            timeout_secs: 60
+        }
+        let sa_strict = ServerAuth.new(sid, strict_cfg, 1000)?
+        sa_strict.set_user_keys("alice", ec_ak.keys)
+
+        let sreq = encode_service_request(SERVICE_USERAUTH)?
+        assert sa_strict.handle_payload(sreq.view_of(), 1001) is .Send { .. }
+
+        let ec_sig_data = build_publickey_sig_data(sid, "alice", SERVICE_CONNECTION, pk_ec.alg, pk_ec.blob.view_of())?
+        let ec_sig = kp_ec.sign(ec_sig_data.view_of())?
+        let ec_req = encode_publickey_auth("alice", SERVICE_CONNECTION, pk_ec, ec_sig.view_of())?
+        match (sa_strict.handle_payload(ec_req.view_of(), 1002)) {
+            .Send { payload } => {
+                assert decode_server_auth_reply(payload.view_of())? is .Failure { .. }
+            }
+            _ => assert false
+        }
+        assert !sa_strict.is_authenticated()
+
+        // 2. Invalid signature on an authorized ssh-mldsa87-p384 key returns Failure (not Authenticated).
+        let kp_pq = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_pq.wipe()
+        let b_pq = kp_pq.public_key_blob()?
+        let pk_pq = core.kex.decode_host_public_key(.SshMldsa87P384, b_pq.view_of())?
+        let pq_line = core.keyfile.encode_public_key_line(pk_pq, "pq")?
+        let pq_ak = parse_authorized_keys(pq_line)?
+
+        let sa_def = ServerAuth.new(sid, ServerAuthConfig.default(), 2000)?
+        sa_def.set_user_keys("alice", pq_ak.keys)
+        assert sa_def.handle_payload(sreq.view_of(), 2001) is .Send { .. }
+
+        let pq_sig_data = build_publickey_sig_data(sid, "alice", SERVICE_CONNECTION, pk_pq.alg, pk_pq.blob.view_of())?
+        let pq_sig = kp_pq.sign(pq_sig_data.view_of())?
+        let last_idx = pq_sig.len() - 1
+        pq_sig[last_idx] = pq_sig[last_idx] ^ 0x01u8
+        let bad_req = encode_publickey_auth("alice", SERVICE_CONNECTION, pk_pq, pq_sig.view_of())?
+        match (sa_def.handle_payload(bad_req.view_of(), 2002)) {
+            .Send { payload } => {
+                assert decode_server_auth_reply(payload.view_of())? is .Failure { .. }
+            }
+            _ => assert false
+        }
+        assert !sa_def.is_authenticated()
+    }
+}

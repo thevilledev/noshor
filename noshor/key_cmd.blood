@@ -1,12 +1,8 @@
 /// CLI commands for `noshor key new|show|check` (`docs/spec.md` §3.2, §9 KEY-1..7).
 namespace noshor
 
-/// Checks that a private key file is a regular file and is NOT accessible by group or others (`mode & 0o077 == 0`).
-pub fn check_private_key_permissions(path: str) -> Result<(), str> needs { std.sys.Fs } {
-    let os_path = std.path.OsPath.from_str(path)
-    let st = std.sys.Fs.stat_os(os_path) catch {
-        _ => return .Err("cannot stat private key file '$path'")
-    }
+/// Validates `stat` metadata for a private key file descriptor (regular file, `mode & 0o077 == 0`, bounded size).
+priv fn validate_private_key_stat(path: str, st: std.sys.Stat) -> Result<(), str> {
     if (st.kind != .File) {
         return .Err("private key path '$path' is not a regular file")
     }
@@ -18,6 +14,18 @@ pub fn check_private_key_permissions(path: str) -> Result<(), str> needs { std.s
         return .Err("private key file '$path' exceeds maximum size (${core.keyfile.MAX_KEY_FILE_BYTES} bytes)")
     }
     .Ok(())
+}
+
+/// Checks that a private key file is a regular file and is NOT accessible by group or others (`mode & 0o077 == 0`).
+pub fn check_private_key_permissions(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open private key file '$path'")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => return .Err("cannot stat private key file '$path'")
+    }
+    validate_private_key_stat(path, st)
 }
 
 /// Atomically writes `data` to `path` with explicit POSIX `mode` (e.g. `0o600` or `0o644`).
@@ -97,15 +105,43 @@ pub fn format_keyfile_error(path: str, err: core.keyfile.KeyFileError) -> str {
     }
 }
 
-/// Loads and validates an OpenSSH private key file after checking `0600` permissions.
+/// Loads and validates an OpenSSH private key file by opening with `O_NOFOLLOW`,
+/// checking `0600` permissions via `fstat` (`stat_fd`) on that same descriptor (eliminating TOCTOU),
+/// and reading bounded bytes from that descriptor.
 pub fn load_private_key_file(path: str) -> Result<core.keyfile.LoadedPrivateKey, str> needs { std.sys.Fs } {
-    check_private_key_permissions(path)?
-    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, core.keyfile.MAX_KEY_FILE_BYTES) catch {
-        _ => return .Err("failed to read private key file '$path'")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open private key file '$path'")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => return .Err("cannot stat private key file '$path'")
+    }
+    validate_private_key_stat(path, st)?
+
+    let cap = if (st.len > 0 && st.len <= core.keyfile.MAX_KEY_FILE_BYTES) { st.len } else { 4096 }
+    let raw_bytes = std.bytes.Bytes.with_capacity(cap)
+    let limit = core.keyfile.MAX_KEY_FILE_BYTES + 1
+    while (raw_bytes.len() < limit) {
+        let rem = limit - raw_bytes.len()
+        let n = match (try std.sys.Fs.read_some_max(fd, mut raw_bytes, rem)) {
+            .Ok(got) => got
+            .Err(_) => {
+                let z = raw_bytes.into_vec()
+                std.mem.volatile_zero(mut z)
+                return .Err("failed to read private key file '$path'")
+            }
+        }
+        if (n == 0) {
+            break
+        }
     }
     let raw_vec = raw_bytes.into_vec()
     let secret_buf = std.crypto.Secret.new(move raw_vec)
     defer secret_buf.wipe()
+    if (secret_buf.expose_bytes().len() > core.keyfile.MAX_KEY_FILE_BYTES) {
+        return .Err("private key file '$path' exceeds maximum size (${core.keyfile.MAX_KEY_FILE_BYTES} bytes)")
+    }
     let loaded = core.keyfile.decode_openssh_private_key(secret_buf.expose_bytes()) catch {
         e => return .Err(format_keyfile_error(path, e))
     }
@@ -282,11 +318,12 @@ priv fn run_key_show(args: [str]) -> u8
         }
         let fps = loaded.key.fingerprints()
         let label = core.keyfile.format_key_type_label(loaded.key.alg)
-        let pub_line = match (try core.keyfile.encode_public_key_line(loaded.key, loaded.comment)) {
+        let safe_comment = loaded.safe_comment()
+        let pub_line = match (try core.keyfile.encode_public_key_line(loaded.key, safe_comment)) {
             .Ok(line) => line
             .Err(_) => ""
         }
-        let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       ${loaded.comment}\npublic key:    $pub_line\n"
+        let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       $safe_comment\npublic key:    $pub_line\n"
         std.sys.Stdio.write_out(std.bytes.of_str(out))?
         return 0
     }
@@ -315,11 +352,12 @@ priv fn run_key_show(args: [str]) -> u8
     }
     let fps = pk.fingerprints()
     let label = core.keyfile.format_key_type_label(alg)
-    let pub_line = match (try core.keyfile.encode_public_key_line(pk, loaded.comment)) {
+    let safe_comment = loaded.safe_comment()
+    let pub_line = match (try core.keyfile.encode_public_key_line(pk, safe_comment)) {
         .Ok(line) => line
         .Err(_) => ""
     }
-    let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       ${loaded.comment}\npublic key:    $pub_line\n"
+    let out = "type:          $label\nfingerprint:   ${fps.sha256}\nfingerprint:   ${fps.sha384}\ncomment:       $safe_comment\npublic key:    $pub_line\n"
     std.sys.Stdio.write_out(std.bytes.of_str(out))?
     0
 }

@@ -52,7 +52,7 @@ priv fn LoginCreds.public_key(c: LoginCreds, idx: u64) -> Result<core.kex.HostPu
 }
 
 priv fn LoginCreds.sign(c: LoginCreds, pk: core.kex.HostPublicKey, data: [u8]) -> Result<Vec<u8>, str>
-    needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Random }
+    needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     match (c) {
         .Agent { keys: _ } => agent_sign(pk, data)
@@ -81,13 +81,24 @@ priv fn split_user_host(spec: str) -> Option<(str, str)> {
     .Some((spec[0..idx].clone(), spec[(idx + 1)..spec.len()].clone()))
 }
 
+/// Returns true if `alg` is present in `list`.
+priv fn alg_in_list(alg: core.kex.HostKeyAlg, list: [core.kex.HostKeyAlg]) -> bool {
+    for i in 0..list.len() {
+        if (list[i] == alg) {
+            return true
+        }
+    }
+    false
+}
+
 /// Receives and returns the next application payload from `session` (after `Established`),
-/// silently recording `ExtInfo` and failing on disconnect/EOF/timeout.
+/// recording any `ExtInfo` `server-sig-algs` and failing on disconnect/EOF/timeout.
 priv fn recv_next_payload(
     mut session: core.session.Session,
     raw_fd: i32,
     mut poller: std.sys.Poller,
     mut pending: Vec<Vec<u8>>,
+    mut server_sig_algs: Option<Vec<core.kex.HostKeyAlg>>,
     mut rx_buf: std.bytes.Bytes,
     mut rx_pos: u64,
     deadline_ns: u64,
@@ -131,6 +142,12 @@ priv fn recv_next_payload(
             match (feed_res.events[i]) {
                 .Payload { data } => {
                     pending.push(data.clone())
+                }
+                .ExtInfo { payload } => {
+                    match (try core.auth.parse_ext_info_server_sig_algs(payload.view_of())) {
+                        .Ok(.Some(algs)) => { server_sig_algs = .Some(move algs) }
+                        _ => {}
+                    }
                 }
                 .PeerDisconnected { reason: _, description } => {
                     return .Err("server disconnected: $description")
@@ -209,7 +226,9 @@ pub fn run_login_cmd(args: [str]) -> u8
         .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
     }
 
-    // Load identity before opening the network socket.
+    let policy = if (strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
+
+    // Load identity before opening the network socket and enforce policy (including --strict).
     let creds: LoginCreds = if (use_agent) {
         let listed = match (agent_list_identities()) {
             .Ok(r) => r
@@ -217,10 +236,16 @@ pub fn run_login_cmd(args: [str]) -> u8
         }
         let akeys: Vec<core.kex.HostPublicKey> = []
         for k in 0..listed.keys.len() {
-            akeys.push(listed.keys[k].key.clone())
+            if (policy.allows_host_key(listed.keys[k].key.alg)) {
+                akeys.push(listed.keys[k].key.clone())
+            }
         }
         if (akeys.len() == 0) {
-            std.sys.Stdio.eprintln("noshor login: ssh-agent has no approved keys (ssh-mldsa87-p384 or ecdsa-sha2-nistp384)")
+            if (strict) {
+                std.sys.Stdio.eprintln("noshor login: ssh-agent has no keys allowed under --strict policy (requires ssh-mldsa87-p384)")
+            } else {
+                std.sys.Stdio.eprintln("noshor login: ssh-agent has no approved keys (ssh-mldsa87-p384 or ecdsa-sha2-nistp384)")
+            }
             return 1
         }
         .Agent { keys: move akeys }
@@ -228,6 +253,12 @@ pub fn run_login_cmd(args: [str]) -> u8
         let loaded = match (load_private_key_file(key_file)) {
             .Ok(lk) => lk
             .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
+        }
+        if (!policy.allows_host_key(loaded.alg())) {
+            let label = core.keyfile.format_key_type_label(loaded.alg())
+            loaded.wipe()
+            std.sys.Stdio.eprintln("noshor login: key '$key_file' ($label) is not allowed under --strict policy (requires ssh-mldsa87-p384)")
+            return 1
         }
         .File { key: move loaded }
     }
@@ -265,7 +296,6 @@ pub fn run_login_cmd(args: [str]) -> u8
         let _ = try std.sys.Poll.close(mut poller)
     }
 
-    let policy = if (strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
     let session = core.session.Session.new_client(VERSION, policy) catch {
         _ => { std.sys.Stdio.eprintln("noshor login: failed to initialize SSH client session"); return 1 }
     }
@@ -283,6 +313,7 @@ pub fn run_login_cmd(args: [str]) -> u8
     let rx = std.bytes.Bytes.with_capacity(16_384)
     let rx_pos: u64 = 0
     let pending: Vec<Vec<u8>> = []
+    let server_sig_algs: Option<Vec<core.kex.HostKeyAlg>> = .None
 
     // Handshake loop until Established.
     while (!session.is_established()) {
@@ -368,6 +399,12 @@ pub fn run_login_cmd(args: [str]) -> u8
                 .Payload { data } => {
                     pending.push(data.clone())
                 }
+                .ExtInfo { payload } => {
+                    match (try core.auth.parse_ext_info_server_sig_algs(payload.view_of())) {
+                        .Ok(.Some(algs)) => { server_sig_algs = .Some(move algs) }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -393,7 +430,7 @@ pub fn run_login_cmd(args: [str]) -> u8
         return 1
     }
 
-    let saccept_payload = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut rx, mut rx_pos, deadline_ns)) {
+    let saccept_payload = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
         .Ok(p) => p
         .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
     }
@@ -401,7 +438,8 @@ pub fn run_login_cmd(args: [str]) -> u8
         _ => { std.sys.Stdio.eprintln("noshor login: server did not accept ssh-userauth service"); return 1 }
     }
     if (accepted_svc != core.auth.SERVICE_USERAUTH) {
-        std.sys.Stdio.eprintln("noshor login: unexpected service accepted: $accepted_svc")
+        let safe_svc = core.transport.sanitize_peer_text(accepted_svc)
+        std.sys.Stdio.eprintln("noshor login: unexpected service accepted: $safe_svc")
         return 1
     }
 
@@ -412,6 +450,14 @@ pub fn run_login_cmd(args: [str]) -> u8
         let pk = match (creds.public_key(ci)) {
             .Ok(p) => p
             .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
+        }
+        if (!policy.allows_host_key(pk.alg)) {
+            continue
+        }
+        if (server_sig_algs is .Some(algs)) {
+            if (!alg_in_list(pk.alg, algs.view_of())) {
+                continue
+            }
         }
 
         // Send publickey probe (has_sig = false).
@@ -429,7 +475,7 @@ pub fn run_login_cmd(args: [str]) -> u8
 
         let probe_ok = false
         while (true) {
-            let reply_bytes = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut rx, mut rx_pos, deadline_ns)) {
+            let reply_bytes = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
                 .Ok(p) => p
                 .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
             }
@@ -442,7 +488,11 @@ pub fn run_login_cmd(args: [str]) -> u8
                         std.sys.Stdio.eprintln("banner: $message")
                     }
                 }
-                .PkOk { .. } => {
+                .PkOk { alg, key_blob } => {
+                    if (alg != pk.alg || key_blob != pk.blob) {
+                        std.sys.Stdio.eprintln("noshor login: server PK_OK did not match probed public key")
+                        return 1
+                    }
                     probe_ok = true
                     break
                 }
@@ -495,7 +545,7 @@ pub fn run_login_cmd(args: [str]) -> u8
         }
 
         while (true) {
-            let reply_bytes = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut rx, mut rx_pos, deadline_ns)) {
+            let reply_bytes = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
                 .Ok(p) => p
                 .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
             }

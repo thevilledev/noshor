@@ -452,6 +452,37 @@ pub fn TrustStore.parse(text: str) -> TrustStore needs { std.sys.Random } fails 
     store
 }
 
+/// Parses a CLI host argument accepting either plain `HOST` (using `default_port`)
+/// or OpenSSH bracketed `[HOST]:PORT` (matching `canonical_host` and refusal hints).
+pub fn parse_host_arg(spec: str, default_port: u16) -> (str, u16) fails { TrustError } {
+    if (spec.is_empty()) {
+        fail .InvalidHost
+    }
+    if (spec.starts_with("[")) {
+        let close_idx: Option<u64> = .None
+        for i in 1..spec.len() {
+            if (spec.byte(i) == 0x5d) { // ']'
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(rb) = close_idx else { fail .InvalidHost }
+        if (rb <= 1 || rb + 2 >= spec.len() || spec.byte(rb + 1) != 0x3a) { // ']:'
+            fail .InvalidHost
+        }
+        let inner_host = spec[1..rb].clone()
+        let port_str = spec[(rb + 2)..spec.len()]
+        let p = std.num.parse_u64(port_str) catch { _ => fail .InvalidHost }
+        if (p == 0 || p > 65535) {
+            fail .InvalidHost
+        }
+        let _ = canonical_host(inner_host, p.to_u16())?
+        return (move inner_host, p.to_u16())
+    }
+    let _ = canonical_host(spec, default_port)?
+    (spec.clone(), default_port)
+}
+
 /// Formats the refusal message for an unknown host key (`KEY-8`). Never offers a prompt.
 pub fn format_unknown_host_message(
     host: str,

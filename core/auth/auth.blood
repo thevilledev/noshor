@@ -415,6 +415,7 @@ priv fn parse_authorized_key_options(line: str) -> Result<(AuthorizedKeyOptions,
         if (opt_name.is_empty()) {
             return .Err("empty option in authorized_keys")
         }
+        let safe_opt = core.transport.sanitize_peer_text(opt_name)
 
         // Check if option has `="value"`.
         let has_val = pos < n && line.byte(pos) == 0x3d
@@ -422,7 +423,7 @@ priv fn parse_authorized_key_options(line: str) -> Result<(AuthorizedKeyOptions,
         if (has_val) {
             pos += 1 // skip '='
             if (pos >= n || line.byte(pos) != 0x22) {
-                return .Err("option '$opt_name' requires a quoted value")
+                return .Err("option '$safe_opt' requires a quoted value")
             }
             pos += 1 // skip opening '"'
             let val_buf = std.bytes.Bytes.new()
@@ -443,13 +444,13 @@ priv fn parse_authorized_key_options(line: str) -> Result<(AuthorizedKeyOptions,
                     pos += 1
                 }
                 if (val_buf.len() > MAX_COMMAND_OPTION_LEN) {
-                    return .Err("option '$opt_name' value exceeds limit")
+                    return .Err("option '$safe_opt' value exceeds limit")
                 }
             }
             if (!closed) {
-                return .Err("unterminated quote in option '$opt_name'")
+                return .Err("unterminated quote in option '$safe_opt'")
             }
-            opt_val = val_buf.to_str() catch { _ => return .Err("invalid UTF-8 in option '$opt_name'") }
+            opt_val = val_buf.to_str() catch { _ => return .Err("invalid UTF-8 in option '$safe_opt'") }
         }
 
         // Match strictly against the allowed option set; reject EVERYTHING else!
@@ -468,7 +469,6 @@ priv fn parse_authorized_key_options(line: str) -> Result<(AuthorizedKeyOptions,
         } else if (opt_name == "command" && has_val) {
             opts.command = .Some(move opt_val)
         } else {
-            let safe_opt = core.transport.sanitize_peer_text(opt_name)
             return .Err("unknown or unsupported authorized_keys option '$safe_opt'")
         }
 

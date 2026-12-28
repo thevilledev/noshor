@@ -206,6 +206,7 @@ priv fn run_trust_add(args: [str]) -> u8
     let trust_file = ""
     let host = ""
     let port: u16 = 22
+    let explicit_port = false
     let fingerprint = ""
     let strict = false
     let i: u64 = 0
@@ -224,6 +225,7 @@ priv fn run_trust_add(args: [str]) -> u8
             let p = std.num.parse_u64(args[i + 1]) catch { _ => { std.sys.Stdio.eprintln("noshor trust add: invalid port"); return 2 } }
             if (p == 0 || p > 65535) { std.sys.Stdio.eprintln("noshor trust add: port out of range"); return 2 }
             port = p.to_u16()
+            explicit_port = true
             i += 2
         } else if (a == "--strict") {
             strict = true
@@ -240,6 +242,15 @@ priv fn run_trust_add(args: [str]) -> u8
         std.sys.Stdio.eprintln("usage: noshor trust add [--trust-file PATH] [-p PORT] HOST --fingerprint SHA256:...|SHA384:...")
         return 2
     }
+    let (parsed_host, parsed_port) = core.trust.parse_host_arg(host, port) catch {
+        _ => { std.sys.Stdio.eprintln("noshor trust add: invalid host '$host'"); return 2 }
+    }
+    if (explicit_port && parsed_port != port) {
+        std.sys.Stdio.eprintln("noshor trust add: conflicting port in -p $port and '$host'")
+        return 2
+    }
+    host = move parsed_host
+    port = parsed_port
 
     let tf_path = match (resolve_trust_file_path(trust_file)) {
         .Ok(p) => p
@@ -397,6 +408,7 @@ priv fn run_trust_rm(args: [str]) -> u8
     let trust_file = ""
     let host = ""
     let port: u16 = 22
+    let explicit_port = false
     let i: u64 = 0
     while (i < args.len()) {
         let a = args[i]
@@ -409,6 +421,7 @@ priv fn run_trust_rm(args: [str]) -> u8
             let p = std.num.parse_u64(args[i + 1]) catch { _ => { std.sys.Stdio.eprintln("noshor trust rm: invalid port"); return 2 } }
             if (p == 0 || p > 65535) { std.sys.Stdio.eprintln("noshor trust rm: port out of range"); return 2 }
             port = p.to_u16()
+            explicit_port = true
             i += 2
         } else if (!a.starts_with("-") && host.is_empty()) {
             host = a.clone()
@@ -422,6 +435,15 @@ priv fn run_trust_rm(args: [str]) -> u8
         std.sys.Stdio.eprintln("usage: noshor trust rm [--trust-file PATH] [-p PORT] HOST")
         return 2
     }
+    let (parsed_host, parsed_port) = core.trust.parse_host_arg(host, port) catch {
+        _ => { std.sys.Stdio.eprintln("noshor trust rm: invalid host '$host'"); return 2 }
+    }
+    if (explicit_port && parsed_port != port) {
+        std.sys.Stdio.eprintln("noshor trust rm: conflicting port in -p $port and '$host'")
+        return 2
+    }
+    host = move parsed_host
+    port = parsed_port
     let tf_path = match (resolve_trust_file_path(trust_file)) {
         .Ok(p) => p
         .Err(e) => { std.sys.Stdio.eprintln("noshor trust rm: $e"); return 1 }

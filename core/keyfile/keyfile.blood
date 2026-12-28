@@ -181,9 +181,6 @@ pub fn encode_openssh_private_key_with_checkint(
 
     // Build inner private_section (`PROTOCOL.key` §3).
     let priv_sec = std.bytes.Bytes.with_capacity(3072)
-    let priv_vec: Vec<u8> = []
-    defer std.mem.volatile_zero(mut priv_vec)
-
     core.wire.write_u32(mut priv_sec, checkint)
     core.wire.write_u32(mut priv_sec, checkint)
     let inner_secret = kp.encode_openssh_inner() catch {
@@ -191,21 +188,24 @@ pub fn encode_openssh_private_key_with_checkint(
     }
     defer inner_secret.wipe()
     priv_sec.push_bytes(inner_secret.expose_bytes())
-    core.wire.write_string_str(mut priv_sec, comment) catch {
-        e => fail .WireError { err: e }
+    match (try core.wire.write_string_str(mut priv_sec, comment)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let z = priv_sec.into_vec()
+            std.mem.volatile_zero(mut z)
+            fail .WireError { err: e }
+        }
     }
     let rem = priv_sec.len() % UNENCRYPTED_BLOCK_SIZE
     let pad_len: u64 = if (rem == 0) { 0 } else { UNENCRYPTED_BLOCK_SIZE - rem }
     for i in 0..pad_len {
         priv_sec.push_byte((i + 1).to_u8())
     }
-    priv_vec = priv_sec.into_vec()
+    let priv_vec = priv_sec.into_vec()
+    defer std.mem.volatile_zero(mut priv_vec)
 
     // Build outer `openssh-key-v1` envelope (`PROTOCOL.key` §1).
     let raw = std.bytes.Bytes.with_capacity(64 + pub_blob.len() + priv_vec.len())
-    let raw_vec: Vec<u8> = []
-    defer std.mem.volatile_zero(mut raw_vec)
-
     push_auth_magic(mut raw)
     core.wire.write_string_str(mut raw, "none") catch {
         e => fail .WireError { err: e }
@@ -220,20 +220,33 @@ pub fn encode_openssh_private_key_with_checkint(
     core.wire.write_string_bytes(mut raw, pub_blob.view_of()) catch {
         e => fail .WireError { err: e }
     }
-    core.wire.write_string_bytes(mut raw, priv_vec.view_of()) catch {
-        e => fail .WireError { err: e }
+    match (try core.wire.write_string_bytes(mut raw, priv_vec.view_of())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let z = raw.into_vec()
+            std.mem.volatile_zero(mut z)
+            fail .WireError { err: e }
+        }
     }
-    raw_vec = raw.into_vec()
+    let raw_vec = raw.into_vec()
+    defer std.mem.volatile_zero(mut raw_vec)
 
-    // Base64-encode and wrap at 70 characters with OpenSSH PEM armor.
-    let b64 = std.enc.base64_str(raw_vec.view_of(), .Standard)
-    let pem = std.bytes.Bytes.with_capacity(b64.len() + 128)
+    // Base64-encode into a zeroable Vec<u8> (never an unwiped str) and wrap at 70 characters.
+    let b64_len = std.enc.base64_encoded_len(raw_vec.len(), .Standard)
+    let b64_buf = Vec.with_capacity<u8>(b64_len)
+    for _bi in 0..b64_len {
+        b64_buf.push(0u8)
+    }
+    defer std.mem.volatile_zero(mut b64_buf)
+    let b64_written = std.enc.base64_encode_into(raw_vec.view_of(), .Standard, mut b64_buf)
+
+    let pem = std.bytes.Bytes.with_capacity(b64_written + 128)
     pem.push_str(PEM_BEGIN)
     pem.push_byte(0x0a)
     let pos: u64 = 0
-    while (pos < b64.len()) {
-        let end = if (pos + PEM_LINE_WIDTH < b64.len()) { pos + PEM_LINE_WIDTH } else { b64.len() }
-        pem.push_str(b64[pos..end])
+    while (pos < b64_written) {
+        let end = if (pos + PEM_LINE_WIDTH < b64_written) { pos + PEM_LINE_WIDTH } else { b64_written }
+        pem.push_bytes(b64_buf[pos..end])
         pem.push_byte(0x0a)
         pos = end
     }
@@ -243,32 +256,62 @@ pub fn encode_openssh_private_key_with_checkint(
     std.crypto.Secret.new(move pem_vec)
 }
 
-/// Strips OpenSSH PEM armor and returns the concatenated base64 body bytes.
-priv fn strip_openssh_pem_armor(pem_bytes: [u8]) -> Vec<u8> fails { KeyFileError } {
+/// Byte-slice equality helper for PEM armor markers (non-secret header comparison).
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) {
+        return false
+    }
+    for i in 0..a.len() {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `line` contains only ASCII whitespace (`' '`, `'\t'`, `'\r'`).
+priv fn is_ascii_blank_line(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        let b = line[i]
+        if (b != 0x20 && b != 0x09 && b != 0x0d) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses OpenSSH PEM armor directly from `[u8]` slices into `b64` without allocating unwiped `str` copies.
+priv fn strip_openssh_pem_armor_into(pem_bytes: [u8], mut b64: Vec<u8>) -> () fails { KeyFileError } {
     if (pem_bytes.len() > MAX_KEY_FILE_BYTES) {
         fail .FileTooLarge
     }
-    let pem = std.text.from_utf8_slice(pem_bytes) catch {
-        _ => fail .BadArmor
-    }
-    let lines = pem.lines()
+    let begin_bytes = std.bytes.of_str(PEM_BEGIN)
+    let end_bytes = std.bytes.of_str(PEM_END)
     let in_body = false
     let found_begin = false
     let found_end = false
-    let b64 = Vec.with_capacity<u8>(pem.len())
 
-    for i in 0..lines.len() {
-        let raw_line = lines[i]
-        let line = if (raw_line.ends_with("\r")) {
-            raw_line[0..(raw_line.len() - 1)].clone()
-        } else {
-            raw_line.clone()
+    let pos: u64 = 0
+    let total = pem_bytes.len()
+    while (pos < total) {
+        let line_start = pos
+        while (pos < total && pem_bytes[pos] != 0x0a) {
+            pos += 1
         }
+        let line_end = pos
+        if (pos < total && pem_bytes[pos] == 0x0a) {
+            pos += 1
+        }
+        if (line_end > line_start && pem_bytes[line_end - 1] == 0x0d) {
+            line_end -= 1
+        }
+        let line = pem_bytes[line_start..line_end]
+
         if (!found_begin) {
-            if (line.trim().is_empty()) {
+            if (is_ascii_blank_line(line)) {
                 continue
             }
-            if (line == PEM_BEGIN) {
+            if (bytes_eq(line, begin_bytes)) {
                 found_begin = true
                 in_body = true
                 continue
@@ -276,24 +319,24 @@ priv fn strip_openssh_pem_armor(pem_bytes: [u8]) -> Vec<u8> fails { KeyFileError
             fail .BadArmor
         }
         if (in_body) {
-            if (line == PEM_END) {
+            if (bytes_eq(line, end_bytes)) {
                 in_body = false
                 found_end = true
                 continue
             }
-            if (line.is_empty()) {
+            if (line.len() == 0) {
                 fail .BadArmor
             }
             for j in 0..line.len() {
-                let b = line.byte(j)
-                if (b == 0x20 || b == 0x09) {
+                let b = line[j]
+                if (b == 0x20 || b == 0x09 || b > 0x7f) {
                     fail .BadArmor
                 }
                 b64.push(b)
             }
         } else {
             // Only blank lines allowed after END marker.
-            if (!line.trim().is_empty()) {
+            if (!is_ascii_blank_line(line)) {
                 fail .BadArmor
             }
         }
@@ -301,7 +344,22 @@ priv fn strip_openssh_pem_armor(pem_bytes: [u8]) -> Vec<u8> fails { KeyFileError
     if (!found_begin || !found_end || b64.len() == 0) {
         fail .BadArmor
     }
-    b64
+}
+
+/// Strips OpenSSH PEM armor directly from `[u8]` and returns the base64 body wrapped in `Secret`,
+/// wiping any partial buffer on error.
+priv fn strip_openssh_pem_armor(pem_bytes: [u8]) -> std.crypto.Secret<Vec<u8>> fails { KeyFileError } {
+    if (pem_bytes.len() > MAX_KEY_FILE_BYTES) {
+        fail .FileTooLarge
+    }
+    let b64 = Vec.with_capacity<u8>(pem_bytes.len())
+    match (try strip_openssh_pem_armor_into(pem_bytes, mut b64)) {
+        .Ok(_) => std.crypto.Secret.new(move b64)
+        .Err(e) => {
+            std.mem.volatile_zero(mut b64)
+            fail e
+        }
+    }
 }
 
 /// Peeks the SSH key type string at the start of a wire public key blob.
@@ -329,9 +387,9 @@ priv fn require_approved_key_type(name: str) -> core.kex.HostKeyAlg fails { KeyF
 /// and wipes all intermediate secret buffers on every exit path.
 pub fn decode_openssh_private_key(pem: [u8]) -> LoadedPrivateKey fails { KeyFileError } {
     let b64 = strip_openssh_pem_armor(pem)?
-    defer std.mem.volatile_zero(mut b64)
+    defer b64.wipe()
 
-    let raw = std.enc.base64_decode_vec(b64.view_of(), .Standard) catch {
+    let raw = std.enc.base64_decode_vec(b64.expose_bytes(), .Standard) catch {
         _ => fail .BadBase64
     }
     defer std.mem.volatile_zero(mut raw)

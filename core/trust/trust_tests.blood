@@ -128,3 +128,30 @@ test "trust store parser fuzzing never traps" {
         }
     }
 }
+
+test "same-algorithm rotated host key returns Changed and parse_host_arg supports [host]:port" {
+    provide { std.sys.Random.Live } {
+        let kp1 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp1.wipe()
+        let kp2 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp2.wipe()
+        let b1 = kp1.public_key_blob()?
+        let b2 = kp2.public_key_blob()?
+        let pk1 = core.kex.decode_host_public_key(.SshMldsa87P384, b1.view_of())?
+        let pk2 = core.kex.decode_host_public_key(.SshMldsa87P384, b2.view_of())?
+
+        let store = TrustStore.new()?
+        let added = store.add("127.0.0.1", 22443, pk1)?
+        assert added
+        assert store.lookup("127.0.0.1", 22443, pk1)? is .Trusted
+        assert store.lookup("127.0.0.1", 22443, pk2)? is .Changed { .. }
+
+        let (h1, p1) = parse_host_arg("[127.0.0.1]:22443", 22)?
+        assert h1 == "127.0.0.1"
+        assert p1 == 22443
+        let (h2, p2) = parse_host_arg("example.com", 22)?
+        assert h2 == "example.com"
+        assert p2 == 22
+        assert (try parse_host_arg("[127.0.0.1]:0", 22)).is_err()
+    }
+}

@@ -4,6 +4,9 @@
 /// Agent forwarding is never implemented or offered.
 namespace noshor
 
+/// Default overall I/O deadline for a single ssh-agent request/response exchange: 10 seconds.
+pub const AGENT_TIMEOUT_NS: u64 = 10_000_000_000
+
 /// Reads `SSH_AUTH_SOCK` from the environment.
 pub fn get_agent_socket_path() -> Result<str, str> needs { std.sys.Env } {
     match (std.sys.Env.var("SSH_AUTH_SOCK")) {
@@ -17,47 +20,73 @@ pub fn get_agent_socket_path() -> Result<str, str> needs { std.sys.Env } {
     }
 }
 
-/// Reads exactly `want` bytes from `fd` into `buf` using bounded `read_some_max`.
-priv fn read_exact_bounded(fd: std.os.Fd, want: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+/// Reads exactly `want` bytes from non-blocking socket `raw_fd` before `deadline_ns`.
+priv fn read_exact_deadline(
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    want: u64,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let buf = std.bytes.Bytes.with_capacity(want)
     while (buf.len() < want) {
         let rem = want - buf.len()
-        let n = std.sys.Fs.read_some_max(fd, mut buf, rem) catch {
-            _ => return .Err("failed reading from ssh-agent socket")
-        }
-        if (n == 0) {
-            return .Err("unexpected EOF from ssh-agent")
+        match (recv_some_deadline(raw_fd, mut poller, mut buf, rem, deadline_ns)) {
+            .Data { n: _ } => {}
+            .Closed => return .Err("unexpected EOF from ssh-agent")
+            .TimedOut => return .Err("timed out waiting for response from ssh-agent")
+            .Failed => return .Err("failed reading from ssh-agent socket")
         }
     }
     .Ok(buf.into_vec())
 }
 
-/// Sends one framed RFC 9987 request to `sock_path` and reads one bounded response payload.
+/// Sends one framed RFC 9987 request to `sock_path` and reads one bounded response payload
+/// using non-blocking socket I/O and a bounded `std.sys.Poll` deadline.
 priv fn agent_exchange(sock_path: str, req_frame: [u8]) -> Result<Vec<u8>, str>
-    needs { std.sys.Unix, std.sys.Fs }
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
+    let deadline_ns = std.sys.Clock.now() + AGENT_TIMEOUT_NS
     let fd = std.sys.Unix.connect(sock_path) catch {
         _ => return .Err("failed to connect to ssh-agent at '$sock_path'")
     }
-    defer std.sys.Fs.close_quiet(move fd)
-
-    std.sys.Fs.write_all(fd, req_frame) catch {
-        _ => return .Err("failed writing request to ssh-agent")
+    if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("failed to configure non-blocking ssh-agent socket")
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let closing = std.os.from_raw(raw_fd)
+        std.sys.Fs.close_quiet(move closing)
     }
 
-    let hdr = read_exact_bounded(fd, 4)?
+    let poller = std.sys.Poll.open() catch {
+        _ => return .Err("failed to open poller for ssh-agent socket")
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let tx = std.bytes.Bytes.with_capacity(req_frame.len())
+    tx.push_bytes(req_frame)
+    match (send_all_deadline(raw_fd, mut poller, tx, deadline_ns)) {
+        .Sent => {}
+        .TimedOut => return .Err("timed out writing request to ssh-agent")
+        .Failed => return .Err("failed writing request to ssh-agent")
+    }
+
+    let hdr = read_exact_deadline(raw_fd, mut poller, 4, deadline_ns)?
     let msg_len = core.agent.decode_frame_header(hdr.view_of()) catch {
         core.agent.AgentError.EmptyMessage => return .Err("ssh-agent returned an empty message")
         core.agent.AgentError.MessageTooLarge => return .Err("ssh-agent response exceeds maximum allowed size (${core.agent.MAX_AGENT_MSG_LEN} bytes)")
         _ => return .Err("invalid frame header from ssh-agent")
     }
 
-    read_exact_bounded(fd, msg_len)
+    read_exact_deadline(raw_fd, mut poller, msg_len, deadline_ns)
 }
 
 /// Lists approved identities (`ssh-mldsa87-p384` and `ecdsa-sha2-nistp384`) from `SSH_AUTH_SOCK`.
 pub fn agent_list_identities() -> Result<core.agent.IdentitiesResult, str>
-    needs { std.sys.Env, std.sys.Unix, std.sys.Fs }
+    needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let sock = get_agent_socket_path()?
     let req = core.agent.encode_request_identities()
@@ -74,7 +103,7 @@ pub fn agent_list_identities() -> Result<core.agent.IdentitiesResult, str>
 /// Requests a signature from `SSH_AUTH_SOCK` (`flags = 0`) and locally verifies the returned signature
 /// against `pk` and `data` before returning it (`AGENT-1`, `AGENT-2`, `AGENT-3`).
 pub fn agent_sign(pk: core.kex.HostPublicKey, data: [u8]) -> Result<Vec<u8>, str>
-    needs { std.sys.Env, std.sys.Unix, std.sys.Fs }
+    needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let sock = get_agent_socket_path()?
     let req = core.agent.encode_sign_request(pk, data) catch {

@@ -136,7 +136,8 @@ test "tampered checkint, padding, or private key material fails KEY-6" {
 
     // Decode raw bytes to tamper specific fields.
     let b64 = strip_openssh_pem_armor(pem_secret.expose_bytes())?
-    let orig_raw = std.enc.base64_decode_vec(b64.view_of(), .Standard)?
+    defer b64.wipe()
+    let orig_raw = std.enc.base64_decode_vec(b64.expose_bytes(), .Standard)?
 
     // 1. Corrupt last byte (padding byte).
     let bad_pad = orig_raw.clone()
@@ -240,5 +241,96 @@ test "keyfile property round trip and untrusted parser fuzzing" {
         let _ = (try decode_public_key_line(s)).is_ok()
         true
     }
+    }
+}
+
+test "keyfile rejects outer/inner ssh-mldsa87-p384 pubkey mismatch and tampered P-384 d/Q" {
+    provide { std.sys.Random.Live } {
+        // 1. Mismatched outer publickey1 vs inner ssh-mldsa87-p384 keypair -> PublicKeyMismatch.
+        let kp1 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp1.wipe()
+        let kp2 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp2.wipe()
+
+        let pub1_blob = kp1.public_key_blob()?
+        let inner2 = kp2.encode_openssh_inner()?
+        defer inner2.wipe()
+
+        let priv_sec = std.bytes.Bytes.new()
+        core.wire.write_u32(mut priv_sec, 0x11223344)
+        core.wire.write_u32(mut priv_sec, 0x11223344)
+        priv_sec.push_bytes(inner2.expose_bytes())
+        core.wire.write_string_str(mut priv_sec, "mismatch")?
+        let rem = priv_sec.len() % UNENCRYPTED_BLOCK_SIZE
+        let pad = if (rem == 0) { 0 } else { UNENCRYPTED_BLOCK_SIZE - rem }
+        for i in 0..pad { priv_sec.push_byte((i + 1).to_u8()) }
+
+        let env = std.bytes.Bytes.new()
+        push_auth_magic(mut env)
+        core.wire.write_string_str(mut env, "none")?
+        core.wire.write_string_str(mut env, "none")?
+        core.wire.write_string_str(mut env, "")?
+        core.wire.write_u32(mut env, 1)
+        core.wire.write_string_bytes(mut env, pub1_blob.view_of())?
+        core.wire.write_string_bytes(mut env, priv_sec.view_of())?
+        let b64 = std.enc.base64_str(env.view_of(), .Standard)
+        let pem = "$PEM_BEGIN\n$b64\n$PEM_END\n"
+
+        match (try decode_openssh_private_key(std.bytes.of_str(pem))) {
+            .Ok(k) => { k.wipe(); assert false }
+            .Err(e) => assert e == .PublicKeyMismatch
+        }
+
+        // 2. Tampered P-384 keypair: kp_ec1's Q paired with kp_ec2's private scalar d -> BadPrivateKey.
+        let ec1 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer ec1.wipe()
+        let ec2 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer ec2.wipe()
+
+        let ec1_pub = ec1.public_key_blob()?
+        let ec1_inner = ec1.encode_openssh_inner()?
+        defer ec1_inner.wipe()
+        let ec2_inner = ec2.encode_openssh_inner()?
+        defer ec2_inner.wipe()
+
+        // Extract Q from ec1_inner and d_mpint from ec2_inner.
+        let c1 = core.wire.Cursor.new()
+        let _alg1 = c1.read_string_utf8(ec1_inner.expose_bytes(), 64)?
+        let _curve1 = c1.read_string_utf8(ec1_inner.expose_bytes(), 64)?
+        let q1 = c1.read_string_slice(ec1_inner.expose_bytes(), 128)?
+
+        let c2 = core.wire.Cursor.new()
+        let _alg2 = c2.read_string_utf8(ec2_inner.expose_bytes(), 64)?
+        let _curve2 = c2.read_string_utf8(ec2_inner.expose_bytes(), 64)?
+        let _q2 = c2.read_string_slice(ec2_inner.expose_bytes(), 128)?
+        let d2 = c2.read_string_slice(ec2_inner.expose_bytes(), 128)?
+
+        let ec_priv = std.bytes.Bytes.new()
+        core.wire.write_u32(mut ec_priv, 0x55667788)
+        core.wire.write_u32(mut ec_priv, 0x55667788)
+        core.wire.write_string_str(mut ec_priv, "ecdsa-sha2-nistp384")?
+        core.wire.write_string_str(mut ec_priv, "nistp384")?
+        core.wire.write_string_bytes(mut ec_priv, q1)?
+        core.wire.write_string_bytes(mut ec_priv, d2)?
+        core.wire.write_string_str(mut ec_priv, "tampered-ec")?
+        let erem = ec_priv.len() % UNENCRYPTED_BLOCK_SIZE
+        let epad = if (erem == 0) { 0 } else { UNENCRYPTED_BLOCK_SIZE - erem }
+        for i in 0..epad { ec_priv.push_byte((i + 1).to_u8()) }
+
+        let ec_env = std.bytes.Bytes.new()
+        push_auth_magic(mut ec_env)
+        core.wire.write_string_str(mut ec_env, "none")?
+        core.wire.write_string_str(mut ec_env, "none")?
+        core.wire.write_string_str(mut ec_env, "")?
+        core.wire.write_u32(mut ec_env, 1)
+        core.wire.write_string_bytes(mut ec_env, ec1_pub.view_of())?
+        core.wire.write_string_bytes(mut ec_env, ec_priv.view_of())?
+        let ec_b64 = std.enc.base64_str(ec_env.view_of(), .Standard)
+        let ec_pem = "$PEM_BEGIN\n$ec_b64\n$PEM_END\n"
+
+        match (try decode_openssh_private_key(std.bytes.of_str(ec_pem))) {
+            .Ok(k) => { k.wipe(); assert false }
+            .Err(e) => assert e == .BadPrivateKey
+        }
     }
 }
