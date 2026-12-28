@@ -71,6 +71,9 @@ pub fn save_trust_store_file(path: str, store: core.trust.TrustStore) -> Result<
         }
     }
     let encoded = store.encode()
+    if (encoded.len() > core.trust.MAX_TRUST_FILE_BYTES) {
+        return .Err("trust store exceeds maximum allowed size (${core.trust.MAX_TRUST_FILE_BYTES} bytes)")
+    }
     std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
         _ => return .Err("failed to write trust store '$path'")
     }
