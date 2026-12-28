@@ -273,11 +273,11 @@ priv fn run_key_new(args: [str]) -> u8
     }
     let pub_path = "$out_path.pub"
     if (!force) {
-        if (std.sys.Fs.exists(out_path)) {
+        if (std.sys.Fs.exists(out_path)?) {
             std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$out_path' (pass --force to overwrite)")
             return 1
         }
-        if (std.sys.Fs.exists(pub_path)) {
+        if (std.sys.Fs.exists(pub_path)?) {
             std.sys.Stdio.eprintln("noshor key new: refusing to overwrite existing file '$pub_path' (pass --force to overwrite)")
             return 1
         }

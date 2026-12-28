@@ -413,7 +413,7 @@ pub fn TrustStore.import_known_hosts(mut store: TrustStore, text: str) -> Import
         if (sp2 == 0 || sp2 >= after_marker.len()) {
             continue
         }
-        let hosts_tok = after_marker[0..sp2]
+        let hosts_tok = after_marker[0..sp2].clone()
         let key_part = after_marker[sp2..after_marker.len()].trim()
         let parsed = match (try core.keyfile.decode_public_key_line(key_part)) {
             .Ok(pk) => pk

@@ -537,7 +537,10 @@ pub fn run_login_cmd(args: [str]) -> u8
 
         let sig_blob = match (creds.sign(pk, sig_data.view_of())) {
             .Ok(s) => s
-            .Err(e) => { std.sys.Stdio.eprintln("noshor login: $e"); return 1 }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("noshor login: $e (skipping key)")
+                continue
+            }
         }
 
         let auth_req = core.auth.encode_publickey_auth(username, core.auth.SERVICE_CONNECTION, pk, sig_blob.view_of()) catch {
