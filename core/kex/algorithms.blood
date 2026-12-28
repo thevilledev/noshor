@@ -1,0 +1,714 @@
+/// SSH algorithm suite, `SSH_MSG_KEXINIT` framing, and algorithm negotiation
+/// (RFC 4253 §7.1, RFC 8308 §2, RFC 10042 §2.3, `draft-ietf-sshm-strict-kex-03` §3,
+/// `draft-miller-sshm-aes-gcm-01` §2).
+namespace core.kex
+
+/// SSH message numbers for key exchange and extension negotiation.
+pub const MSG_EXT_INFO: u8 = 7
+pub const MSG_KEXINIT: u8 = 20
+pub const MSG_NEWKEYS: u8 = 21
+pub const MSG_KEX_HYBRID_INIT: u8 = 30
+pub const MSG_KEX_HYBRID_REPLY: u8 = 31
+
+/// Approved hybrid key exchange algorithms, in preference order (RFC 10042 §2.3.2–2.3.3).
+pub const KEX_MLKEM1024_NISTP384: str = "mlkem1024nistp384-sha384"
+pub const KEX_MLKEM768_X25519: str = "mlkem768x25519-sha256"
+
+/// Approved host and user key algorithms, in preference order
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1; RFC 5656 §6.2.1).
+pub const KEY_MLDSA87_P384: str = "ssh-mldsa87-p384"
+pub const KEY_ECDSA_NISTP384: str = "ecdsa-sha2-nistp384"
+
+/// Sole approved cipher (`draft-miller-sshm-aes-gcm-01` §2).
+pub const CIPHER_AES256_GCM: str = "aes256-gcm@openssh.com"
+
+/// Sole approved compression algorithm (RFC 4253 §6.2).
+pub const COMPRESSION_NONE: str = "none"
+
+/// Pseudo-algorithm markers appended to initial `SSH_MSG_KEXINIT` only
+/// (RFC 8308 §2; `draft-ietf-sshm-strict-kex-03` §3.1; OpenSSH `kex.c`).
+pub const EXT_INFO_C: str = "ext-info-c"
+pub const EXT_INFO_S: str = "ext-info-s"
+pub const KEX_STRICT_C: str = "kex-strict-c"
+pub const KEX_STRICT_S: str = "kex-strict-s"
+pub const KEX_STRICT_C_OPENSSH: str = "kex-strict-c-v00@openssh.com"
+pub const KEX_STRICT_S_OPENSSH: str = "kex-strict-s-v00@openssh.com"
+
+/// Endpoint role in an SSH transport connection.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Client
+    Server
+}
+
+/// Approved hybrid key exchange algorithm (RFC 10042 §2.3).
+/// Every variant includes ML-KEM; no classical-only KEX exists in this type.
+@derive(Copy, Eq, Show)
+pub enum KexAlg {
+    Mlkem1024Nistp384Sha384
+    Mlkem768X25519Sha256
+}
+
+/// Wire name of `KexAlg`.
+pub fn KexAlg.wire_name(a: KexAlg) -> str {
+    match (a) {
+        .Mlkem1024Nistp384Sha384 => KEX_MLKEM1024_NISTP384
+        .Mlkem768X25519Sha256 => KEX_MLKEM768_X25519
+    }
+}
+
+/// Parses a wire KEX name into an approved `KexAlg`, returning `.None` for anything else.
+pub fn KexAlg.from_wire_name(name: str) -> Option<KexAlg> {
+    if (name == KEX_MLKEM1024_NISTP384) {
+        return .Some(.Mlkem1024Nistp384Sha384)
+    }
+    if (name == KEX_MLKEM768_X25519) {
+        return .Some(.Mlkem768X25519Sha256)
+    }
+    .None
+}
+
+/// Digest output length in bytes for `KexAlg` (48 for SHA-384, 32 for SHA-256).
+pub fn KexAlg.hash_len(a: KexAlg) -> u64 {
+    match (a) {
+        .Mlkem1024Nistp384Sha384 => 48
+        .Mlkem768X25519Sha256 => 32
+    }
+}
+
+/// Exact `C_INIT` byte length (RFC 10042 §2.1, §2.3).
+pub fn KexAlg.c_init_len(a: KexAlg) -> u64 {
+    match (a) {
+        .Mlkem1024Nistp384Sha384 => 1665
+        .Mlkem768X25519Sha256 => 1216
+    }
+}
+
+/// Exact `S_REPLY` byte length (RFC 10042 §2.1, §2.3).
+pub fn KexAlg.s_reply_len(a: KexAlg) -> u64 {
+    match (a) {
+        .Mlkem1024Nistp384Sha384 => 1665
+        .Mlkem768X25519Sha256 => 1120
+    }
+}
+
+/// Approved host/user signature algorithm.
+@derive(Copy, Eq, Show)
+pub enum HostKeyAlg {
+    SshMldsa87P384
+    EcdsaSha2Nistp384
+}
+
+/// Wire name of `HostKeyAlg`.
+pub fn HostKeyAlg.wire_name(a: HostKeyAlg) -> str {
+    match (a) {
+        .SshMldsa87P384 => KEY_MLDSA87_P384
+        .EcdsaSha2Nistp384 => KEY_ECDSA_NISTP384
+    }
+}
+
+/// Parses a wire host key name into an approved `HostKeyAlg`.
+pub fn HostKeyAlg.from_wire_name(name: str) -> Option<HostKeyAlg> {
+    if (name == KEY_MLDSA87_P384) {
+        return .Some(.SshMldsa87P384)
+    }
+    if (name == KEY_ECDSA_NISTP384) {
+        return .Some(.EcdsaSha2Nistp384)
+    }
+    .None
+}
+
+/// Returns true iff `HostKeyAlg` provides post-quantum authentication.
+pub fn HostKeyAlg.is_post_quantum(a: HostKeyAlg) -> bool {
+    match (a) {
+        .SshMldsa87P384 => true
+        .EcdsaSha2Nistp384 => false
+    }
+}
+
+/// Returns true iff `name` is an RFC 8308 or strict-KEX pseudo-algorithm marker.
+pub fn is_pseudo_kex_alg(name: str) -> bool {
+    name == EXT_INFO_C
+        || name == EXT_INFO_S
+        || name == KEX_STRICT_C
+        || name == KEX_STRICT_S
+        || name == KEX_STRICT_C_OPENSSH
+        || name == KEX_STRICT_S_OPENSSH
+}
+
+/// Algorithm policy for KEXINIT construction and negotiation.
+/// An option may only make the allowed list shorter, never wider.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    /// When true (`--strict`), only `mlkem1024nistp384-sha384` and `ssh-mldsa87-p384` are offered/accepted.
+    pub strict: bool
+    /// When true (default per supervisor P0 decision), disconnect if peer does not negotiate strict KEX.
+    pub require_strict_kex: bool
+    /// Optional further restriction to a single approved KEX algorithm (narrows list only).
+    pub only_kex: Option<KexAlg>
+}
+
+/// Default noshor policy: both approved KEXes, both approved host key types, strict KEX required.
+pub fn Policy.default() -> Policy {
+    Policy {
+        strict: false
+        require_strict_kex: true
+        only_kex: .None
+    }
+}
+
+/// Strict noshor policy (`--strict`): `mlkem1024nistp384-sha384` and `ssh-mldsa87-p384` only.
+pub fn Policy.strict() -> Policy {
+    Policy {
+        strict: true
+        require_strict_kex: true
+        only_kex: .None
+    }
+}
+
+/// Returns true iff `alg` is permitted under `policy`.
+pub fn Policy.allows_kex(p: Policy, alg: KexAlg) -> bool {
+    if (p.strict && alg != .Mlkem1024Nistp384Sha384) {
+        return false
+    }
+    match (p.only_kex) {
+        .Some(only) => alg == only
+        .None => true
+    }
+}
+
+/// Returns true iff `alg` is permitted under `policy`.
+pub fn Policy.allows_host_key(p: Policy, alg: HostKeyAlg) -> bool {
+    if (p.strict) {
+        alg == .SshMldsa87P384
+    } else {
+        true
+    }
+}
+
+/// Decoded `SSH_MSG_KEXINIT` payload (RFC 4253 §7.1, message 20).
+@derive(Eq, Show)
+pub struct KexInit {
+    pub cookie: [u8; 16]
+    pub kex_algorithms: Vec<str>
+    pub server_host_key_algorithms: Vec<str>
+    pub encryption_c2s: Vec<str>
+    pub encryption_s2c: Vec<str>
+    pub mac_c2s: Vec<str>
+    pub mac_s2c: Vec<str>
+    pub compression_c2s: Vec<str>
+    pub compression_s2c: Vec<str>
+    pub languages_c2s: Vec<str>
+    pub languages_s2c: Vec<str>
+    pub first_kex_packet_follows: bool
+    pub reserved: u32
+}
+
+/// Errors produced when encoding or decoding `SSH_MSG_KEXINIT`.
+@derive(Copy, Eq, Show)
+pub enum KexInitError {
+    WrongMessageType
+    WireError { err: core.wire.Error }
+    RandomFailed
+}
+
+/// Constructs our `SSH_MSG_KEXINIT` with exact algorithm lists in preference order
+/// (RFC 4253 §7.1; RFC 8308 §2; `draft-ietf-sshm-strict-kex-03` §3.1;
+/// `draft-miller-sshm-aes-gcm-01` §2.2).
+///
+/// For a server with specific configured host key algorithms, pass `server_host_keys`
+/// (each must be permitted by `policy`); pass an empty slice to use all policy-allowed
+/// host key algorithms.
+pub fn KexInit.build(
+    role: Role,
+    policy: Policy,
+    is_initial: bool,
+    server_host_keys: [HostKeyAlg],
+) -> KexInit needs { std.sys.Random } fails { KexInitError } {
+    let raw_cookie = std.sys.Random.bytes(16) catch {
+        _ => fail .RandomFailed
+    }
+    if (raw_cookie.len() != 16) {
+        fail .RandomFailed
+    }
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        cookie[i] = raw_cookie[i]
+    }
+    KexInit.build_with_cookie(role, policy, is_initial, server_host_keys, cookie)
+}
+
+/// Deterministic `SSH_MSG_KEXINIT` builder with caller-supplied 16-byte cookie (for fixed transcripts).
+pub fn KexInit.build_with_cookie(
+    role: Role,
+    policy: Policy,
+    is_initial: bool,
+    server_host_keys: [HostKeyAlg],
+    cookie: [u8; 16],
+) -> KexInit {
+    let kex: Vec<str> = []
+    if (policy.allows_kex(.Mlkem1024Nistp384Sha384)) {
+        kex.push(KEX_MLKEM1024_NISTP384.clone())
+    }
+    if (policy.allows_kex(.Mlkem768X25519Sha256)) {
+        kex.push(KEX_MLKEM768_X25519.clone())
+    }
+    if (is_initial) {
+        match (role) {
+            .Client => {
+                kex.push(EXT_INFO_C.clone())
+                kex.push(KEX_STRICT_C.clone())
+                kex.push(KEX_STRICT_C_OPENSSH.clone())
+            }
+            .Server => {
+                kex.push(EXT_INFO_S.clone())
+                kex.push(KEX_STRICT_S.clone())
+                kex.push(KEX_STRICT_S_OPENSSH.clone())
+            }
+        }
+    }
+
+    let host_keys: Vec<str> = []
+    if (server_host_keys.len() > 0) {
+        for i in 0..server_host_keys.len() {
+            let alg = server_host_keys[i]
+            if (policy.allows_host_key(alg)) {
+                let name = alg.wire_name().clone()
+                if (!vec_contains_str(host_keys.view_of(), name)) {
+                    host_keys.push(move name)
+                }
+            }
+        }
+    } else {
+        host_keys.push(KEY_MLDSA87_P384.clone())
+        if (!policy.strict) {
+            host_keys.push(KEY_ECDSA_NISTP384.clone())
+        }
+    }
+
+    let enc_c2s: Vec<str> = [CIPHER_AES256_GCM.clone()]
+    let enc_s2c: Vec<str> = [CIPHER_AES256_GCM.clone()]
+    // Empty MAC list per `draft-miller-sshm-aes-gcm-01` §2.2 & supervisor P0 decision.
+    let mac_c2s: Vec<str> = []
+    let mac_s2c: Vec<str> = []
+    let comp_c2s: Vec<str> = [COMPRESSION_NONE.clone()]
+    let comp_s2c: Vec<str> = [COMPRESSION_NONE.clone()]
+    let lang_c2s: Vec<str> = []
+    let lang_s2c: Vec<str> = []
+
+    KexInit {
+        cookie: cookie
+        kex_algorithms: move kex
+        server_host_key_algorithms: move host_keys
+        encryption_c2s: move enc_c2s
+        encryption_s2c: move enc_s2c
+        mac_c2s: move mac_c2s
+        mac_s2c: move mac_s2c
+        compression_c2s: move comp_c2s
+        compression_s2c: move comp_s2c
+        languages_c2s: move lang_c2s
+        languages_s2c: move lang_s2c
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+}
+
+/// Encodes `SSH_MSG_KEXINIT` into `out` (RFC 4253 §7.1).
+pub fn encode_kexinit(ki: KexInit, mut out: std.bytes.Bytes) fails { KexInitError } {
+    core.wire.write_byte(mut out, MSG_KEXINIT)
+    out.push_bytes(ki.cookie)
+    write_list(mut out, ki.kex_algorithms.view_of())?
+    write_list(mut out, ki.server_host_key_algorithms.view_of())?
+    write_list(mut out, ki.encryption_c2s.view_of())?
+    write_list(mut out, ki.encryption_s2c.view_of())?
+    write_list(mut out, ki.mac_c2s.view_of())?
+    write_list(mut out, ki.mac_s2c.view_of())?
+    write_list(mut out, ki.compression_c2s.view_of())?
+    write_list(mut out, ki.compression_s2c.view_of())?
+    write_list(mut out, ki.languages_c2s.view_of())?
+    write_list(mut out, ki.languages_s2c.view_of())?
+    core.wire.write_bool(mut out, ki.first_kex_packet_follows)
+    core.wire.write_u32(mut out, ki.reserved)
+}
+
+/// Encodes `SSH_MSG_KEXINIT` and returns the raw payload `Vec<u8>` (used as `I_C` / `I_S`).
+pub fn KexInit.to_bytes(ki: KexInit) -> Vec<u8> fails { KexInitError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    encode_kexinit(ki, mut buf)?
+    buf.into_vec()
+}
+
+/// Decodes `SSH_MSG_KEXINIT` from a complete SSH packet payload (RFC 4253 §7.1).
+/// Enforces length/count caps on every name-list and rejects trailing bytes.
+pub fn decode_kexinit(payload: [u8]) -> KexInit fails { KexInitError } {
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype != MSG_KEXINIT) {
+        fail .WrongMessageType
+    }
+    let cookie_slice = c.read_slice(payload, 16) catch {
+        e => fail .WireError { err: e }
+    }
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        cookie[i] = cookie_slice[i]
+    }
+    let kex = read_list(mut c, payload)?
+    let host_keys = read_list(mut c, payload)?
+    let enc_c2s = read_list(mut c, payload)?
+    let enc_s2c = read_list(mut c, payload)?
+    let mac_c2s = read_list(mut c, payload)?
+    let mac_s2c = read_list(mut c, payload)?
+    let comp_c2s = read_list(mut c, payload)?
+    let comp_s2c = read_list(mut c, payload)?
+    let lang_c2s = read_list(mut c, payload)?
+    let lang_s2c = read_list(mut c, payload)?
+    let first_follows = c.read_bool(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    let reserved = c.read_u32(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    c.finish(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    KexInit {
+        cookie: cookie
+        kex_algorithms: move kex
+        server_host_key_algorithms: move host_keys
+        encryption_c2s: move enc_c2s
+        encryption_s2c: move enc_s2c
+        mac_c2s: move mac_c2s
+        mac_s2c: move mac_s2c
+        compression_c2s: move comp_c2s
+        compression_s2c: move comp_s2c
+        languages_c2s: move lang_c2s
+        languages_s2c: move lang_s2c
+        first_kex_packet_follows: first_follows
+        reserved: reserved
+    }
+}
+
+priv fn write_list(mut out: std.bytes.Bytes, names: [str]) fails { KexInitError } {
+    core.wire.write_name_list(mut out, names) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+priv fn read_list(mut c: core.wire.Cursor, payload: [u8]) -> Vec<str> fails { KexInitError } {
+    c.read_name_list(payload, core.wire.MAX_NAME_LIST_LEN, core.wire.MAX_NAME_LIST_COUNT) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Category of algorithm negotiation failure.
+@derive(Copy, Eq, Show)
+pub enum NegotiationFailureKind {
+    NoSharedKex
+    NoSharedHostKey
+    NoSharedCipherC2s
+    NoSharedCipherS2c
+    NoSharedCompressionC2s
+    NoSharedCompressionS2c
+    StrictKexRequired
+    PseudoAlgorithmSelected
+}
+
+/// Detailed algorithm negotiation error naming what each side offered and an actionable fix.
+@derive(Eq, Show)
+pub struct NegotiationError {
+    pub kind: NegotiationFailureKind
+    pub client_offered: Vec<str>
+    pub server_offered: Vec<str>
+    pub message: str
+}
+
+/// Result of successful RFC 4253 §7.1 + RFC 8308 + strict-KEX algorithm negotiation.
+@derive(Copy, Eq, Show)
+pub struct Negotiated {
+    pub kex: KexAlg
+    pub host_key: HostKeyAlg
+    pub strict_kex: bool
+    pub peer_ext_info: bool
+    pub ignore_first_kex_packet: bool
+}
+
+/// Returns true iff `needle` appears in `haystack`.
+pub fn vec_contains_str(haystack: [str], needle: str) -> bool {
+    for i in 0..haystack.len() {
+        if (haystack[i] == needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns a copy of `xs` as an owned `Vec<str>`.
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Returns `xs` filtered to remove pseudo-algorithm markers (`ext-info-*`, `kex-strict-*`).
+priv fn strip_pseudo_algs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        if (!is_pseudo_kex_alg(xs[i])) {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+/// Formats a list of algorithm names for human-readable error messages.
+priv fn format_alg_list(xs: [str]) -> str {
+    if (xs.len() == 0) {
+        return "(none)"
+    }
+    let out = ""
+    for i in 0..xs.len() {
+        if (i > 0) {
+            out.push(", ")
+        }
+        out.push(core.transport.sanitize_peer_text(xs[i]))
+    }
+    out
+}
+
+/// RFC 4253 §7.1 first-match selection: first algorithm in `client` that also appears in `server`.
+priv fn first_match(client: [str], server: [str]) -> Option<str> {
+    for i in 0..client.len() {
+        let cand = client[i]
+        if (vec_contains_str(server, cand)) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+/// First non-pseudo algorithm in a list (for RFC 4253 §7.1 `first_kex_packet_follows` guess check).
+priv fn first_real_alg(xs: [str]) -> Option<str> {
+    for i in 0..xs.len() {
+        if (!is_pseudo_kex_alg(xs[i])) {
+            return .Some(xs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Negotiates algorithms between `client` and `server` `SSH_MSG_KEXINIT` messages
+/// (RFC 4253 §7.1, RFC 8308 §2, `draft-ietf-sshm-strict-kex-03` §3.1,
+/// `draft-miller-sshm-aes-gcm-01` §2.2).
+///
+/// Never selects a non-ML-KEM key exchange, an unapproved host key, a cipher other than
+/// `aes256-gcm@openssh.com`, or compression other than `none`. Skips MAC negotiation
+/// because `aes256-gcm@openssh.com` is an AEAD cipher.
+pub fn negotiate(
+    client: KexInit,
+    server: KexInit,
+    role: Role,
+    policy: Policy,
+    is_initial: bool,
+) -> Negotiated fails { NegotiationError } {
+    // 1. Check strict KEX & ext-info markers on initial KEX only (KEX-9, KEX-10).
+    let strict_kex = false
+    let peer_ext_info = false
+    if (is_initial) {
+        let std_pair = vec_contains_str(client.kex_algorithms.view_of(), KEX_STRICT_C)
+            && vec_contains_str(server.kex_algorithms.view_of(), KEX_STRICT_S)
+        let openssh_pair = vec_contains_str(client.kex_algorithms.view_of(), KEX_STRICT_C_OPENSSH)
+            && vec_contains_str(server.kex_algorithms.view_of(), KEX_STRICT_S_OPENSSH)
+        strict_kex = std_pair || openssh_pair
+        peer_ext_info = match (role) {
+            .Client => vec_contains_str(server.kex_algorithms.view_of(), EXT_INFO_S)
+            .Server => vec_contains_str(client.kex_algorithms.view_of(), EXT_INFO_C)
+        }
+        if (policy.require_strict_kex && !strict_kex) {
+            let c_str = format_alg_list(client.kex_algorithms.view_of())
+            let s_str = format_alg_list(server.kex_algorithms.view_of())
+            fail NegotiationError {
+                kind: .StrictKexRequired
+                client_offered: clone_str_vec(client.kex_algorithms.view_of())
+                server_offered: clone_str_vec(server.kex_algorithms.view_of())
+                message: "Peer does not support strict key exchange (kex-strict). Client offered: $c_str. Server offered: $s_str. Upgrade the peer to OpenSSH 9.6 or newer (OpenSSH 10.7 recommended)."
+            }
+        }
+    }
+
+    // 2. Key exchange selection (RFC 4253 §7.1, RFC 8308 §2.2, KEX-1, KEX-11).
+    let raw_kex_match = first_match(client.kex_algorithms.view_of(), server.kex_algorithms.view_of())
+    let kex_alg: KexAlg = match (raw_kex_match) {
+        .None => {
+            let c_real = strip_pseudo_algs(client.kex_algorithms.view_of())
+            let s_real = strip_pseudo_algs(server.kex_algorithms.view_of())
+            let c_str = format_alg_list(c_real.view_of())
+            let s_str = format_alg_list(s_real.view_of())
+            let fix = if (policy.strict && vec_contains_str(server.kex_algorithms.view_of(), KEX_MLKEM768_X25519)) {
+                "--strict requires mlkem1024nistp384-sha384 (ML-KEM-1024), which this server does not offer (OpenSSH 10.7 offers mlkem768x25519-sha256). Retry without --strict or upgrade the server."
+            } else {
+                "This server has no ML-KEM hybrid key exchange. Upgrade the server to OpenSSH 10.7 (which enables mlkem768x25519-sha256 by default) or noshor."
+            }
+            fail NegotiationError {
+                kind: .NoSharedKex
+                client_offered: move c_real
+                server_offered: move s_real
+                message: "No shared key exchange algorithm. Client offered: $c_str. Server offered: $s_str. $fix"
+            }
+        }
+        .Some(name) => {
+            if (is_pseudo_kex_alg(name)) {
+                fail NegotiationError {
+                    kind: .PseudoAlgorithmSelected
+                    client_offered: clone_str_vec(client.kex_algorithms.view_of())
+                    server_offered: clone_str_vec(server.kex_algorithms.view_of())
+                    message: "Refused pseudo-algorithm '$name' selected as key exchange (RFC 8308 §2.2)."
+                }
+            }
+            match (KexAlg.from_wire_name(name)) {
+                .Some(alg) if policy.allows_kex(alg) => alg
+                _ => {
+                    let c_real = strip_pseudo_algs(client.kex_algorithms.view_of())
+                    let s_real = strip_pseudo_algs(server.kex_algorithms.view_of())
+                    let c_str = format_alg_list(c_real.view_of())
+                    let s_str = format_alg_list(s_real.view_of())
+                    fail NegotiationError {
+                        kind: .NoSharedKex
+                        client_offered: move c_real
+                        server_offered: move s_real
+                        message: "No shared approved ML-KEM key exchange algorithm. Client offered: $c_str. Server offered: $s_str. Enable mlkem1024nistp384-sha384 or mlkem768x25519-sha256."
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Server host key selection (RFC 4253 §7.1, KEY-1).
+    let raw_hk_match = first_match(
+        client.server_host_key_algorithms.view_of(),
+        server.server_host_key_algorithms.view_of(),
+    )
+    let host_key_alg: HostKeyAlg = match (raw_hk_match) {
+        .None => {
+            let c_str = format_alg_list(client.server_host_key_algorithms.view_of())
+            let s_str = format_alg_list(server.server_host_key_algorithms.view_of())
+            let fix = if (policy.strict) {
+                "This server has no ssh-mldsa87-p384 host key (required by --strict). On OpenSSH 10.7, its administrator can run ssh-keygen -A and restart sshd."
+            } else {
+                "This server has no ssh-mldsa87-p384 or P-384 host key. On OpenSSH 10.7, its administrator can run ssh-keygen -A and restart sshd."
+            }
+            fail NegotiationError {
+                kind: .NoSharedHostKey
+                client_offered: clone_str_vec(client.server_host_key_algorithms.view_of())
+                server_offered: clone_str_vec(server.server_host_key_algorithms.view_of())
+                message: "$fix Client offered: $c_str. Server offered: $s_str."
+            }
+        }
+        .Some(name) => {
+            match (HostKeyAlg.from_wire_name(name)) {
+                .Some(alg) if policy.allows_host_key(alg) => alg
+                _ => {
+                    let c_str = format_alg_list(client.server_host_key_algorithms.view_of())
+                    let s_str = format_alg_list(server.server_host_key_algorithms.view_of())
+                    fail NegotiationError {
+                        kind: .NoSharedHostKey
+                        client_offered: clone_str_vec(client.server_host_key_algorithms.view_of())
+                        server_offered: clone_str_vec(server.server_host_key_algorithms.view_of())
+                        message: "This server has no ssh-mldsa87-p384 or P-384 host key. On OpenSSH 10.7, its administrator can run ssh-keygen -A and restart sshd. Client offered: $c_str. Server offered: $s_str."
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Cipher selection (both directions must select aes256-gcm@openssh.com, ENC-1).
+    let enc_c2s = first_match(client.encryption_c2s.view_of(), server.encryption_c2s.view_of())
+    if (enc_c2s != .Some(CIPHER_AES256_GCM)) {
+        let c_str = format_alg_list(client.encryption_c2s.view_of())
+        let s_str = format_alg_list(server.encryption_c2s.view_of())
+        fail NegotiationError {
+            kind: .NoSharedCipherC2s
+            client_offered: clone_str_vec(client.encryption_c2s.view_of())
+            server_offered: clone_str_vec(server.encryption_c2s.view_of())
+            message: "No shared client-to-server cipher (noshor requires aes256-gcm@openssh.com). Client offered: $c_str. Server offered: $s_str. Add aes256-gcm@openssh.com to Ciphers in sshd_config and restart sshd."
+        }
+    }
+    let enc_s2c = first_match(client.encryption_s2c.view_of(), server.encryption_s2c.view_of())
+    if (enc_s2c != .Some(CIPHER_AES256_GCM)) {
+        let c_str = format_alg_list(client.encryption_s2c.view_of())
+        let s_str = format_alg_list(server.encryption_s2c.view_of())
+        fail NegotiationError {
+            kind: .NoSharedCipherS2c
+            client_offered: clone_str_vec(client.encryption_s2c.view_of())
+            server_offered: clone_str_vec(server.encryption_s2c.view_of())
+            message: "No shared server-to-client cipher (noshor requires aes256-gcm@openssh.com). Client offered: $c_str. Server offered: $s_str. Add aes256-gcm@openssh.com to Ciphers in sshd_config and restart sshd."
+        }
+    }
+
+    // 5. MAC negotiation is intentionally skipped because aes256-gcm@openssh.com is AEAD
+    // (`draft-miller-sshm-aes-gcm-01` §2.2, ENC-1).
+
+    // 6. Compression selection (both directions must select "none", ENC-2).
+    let comp_c2s = first_match(client.compression_c2s.view_of(), server.compression_c2s.view_of())
+    if (comp_c2s != .Some(COMPRESSION_NONE)) {
+        let c_str = format_alg_list(client.compression_c2s.view_of())
+        let s_str = format_alg_list(server.compression_c2s.view_of())
+        fail NegotiationError {
+            kind: .NoSharedCompressionC2s
+            client_offered: clone_str_vec(client.compression_c2s.view_of())
+            server_offered: clone_str_vec(server.compression_c2s.view_of())
+            message: "No shared client-to-server compression (noshor requires none). Client offered: $c_str. Server offered: $s_str. Set Compression no in sshd_config and restart sshd."
+        }
+    }
+    let comp_s2c = first_match(client.compression_s2c.view_of(), server.compression_s2c.view_of())
+    if (comp_s2c != .Some(COMPRESSION_NONE)) {
+        let c_str = format_alg_list(client.compression_s2c.view_of())
+        let s_str = format_alg_list(server.compression_s2c.view_of())
+        fail NegotiationError {
+            kind: .NoSharedCompressionS2c
+            client_offered: clone_str_vec(client.compression_s2c.view_of())
+            server_offered: clone_str_vec(server.compression_s2c.view_of())
+            message: "No shared server-to-client compression (noshor requires none). Client offered: $c_str. Server offered: $s_str. Set Compression no in sshd_config and restart sshd."
+        }
+    }
+
+    // 7. Determine whether a guessed packet from the peer must be ignored (RFC 4253 §7.1).
+    let peer_first_follows = match (role) {
+        .Client => server.first_kex_packet_follows
+        .Server => client.first_kex_packet_follows
+    }
+    let guess_correct = first_real_alg(client.kex_algorithms.view_of())
+        == first_real_alg(server.kex_algorithms.view_of())
+        && first_real_alg(client.server_host_key_algorithms.view_of())
+            == first_real_alg(server.server_host_key_algorithms.view_of())
+    let ignore_first = peer_first_follows && !guess_correct
+
+    Negotiated {
+        kex: kex_alg
+        host_key: host_key_alg
+        strict_kex: strict_kex
+        peer_ext_info: peer_ext_info
+        ignore_first_kex_packet: ignore_first
+    }
+}
+
+/// Encodes `SSH_MSG_EXT_INFO` (message 7) advertising `"server-sig-algs"` (RFC 8308 §2.3, §3.1).
+pub fn encode_ext_info_server_sig_algs(policy: Policy, mut out: std.bytes.Bytes) fails { KexInitError } {
+    core.wire.write_byte(mut out, MSG_EXT_INFO)
+    core.wire.write_u32(mut out, 1)
+    core.wire.write_string_str(mut out, "server-sig-algs") catch {
+        e => fail .WireError { err: e }
+    }
+    let algs = if (policy.strict) {
+        KEY_MLDSA87_P384
+    } else {
+        "$KEY_MLDSA87_P384,$KEY_ECDSA_NISTP384"
+    }
+    core.wire.write_string_str(mut out, algs) catch {
+        e => fail .WireError { err: e }
+    }
+}

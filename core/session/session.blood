@@ -1,0 +1,1136 @@
+/// Pure sans-I/O SSH transport state machine: banner exchange, strict KEX,
+/// RFC 10042 hybrid key exchange, host-key approval gate before `NEWKEYS`,
+/// `SSH_MSG_EXT_INFO`, encrypted transport, and bidirectional / simultaneous rekey
+/// (RFC 4253 §4–§7, §11; RFC 8308; RFC 10042; `draft-ietf-sshm-strict-kex-03`).
+///
+/// Performs zero I/O: callers feed inbound bytes and drain outbound bytes and events.
+namespace core.session
+
+/// Errors produced by the SSH transport state machine.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidState
+    AlreadyClosed
+    RekeyInProgress
+    AwaitingHostKeyApproval
+    BannerFailed { err: core.transport.BannerError }
+    PacketFailed { err: core.packet.Error }
+    KexInitFailed { err: core.kex.KexInitError }
+    NegotiationFailed { err: core.kex.NegotiationError }
+    HybridFailed { err: core.kex.HybridError }
+    HostKeyFailed { err: core.kex.HostKeyError }
+    HostKeyChangedOnRekey
+    UnexpectedMessage { msg_type: u8 }
+    PeerDisconnected { reason: core.transport.DisconnectReason, description: str }
+    MissingServerHostKey
+    MessageFailed { err: core.transport.MessageError }
+}
+
+/// Information about the server's cryptographically verified host key presented to
+/// the caller BEFORE the client sends `SSH_MSG_NEWKEYS` or any secret.
+@derive(Eq, Show)
+pub struct HostKeyInfo {
+    pub kex: core.kex.KexAlg
+    pub host_key_alg: core.kex.HostKeyAlg
+    pub host_key_blob: Vec<u8>
+    pub fingerprints: core.kex.Fingerprints
+    pub server_banner: str
+    pub server_kex_offered: Vec<str>
+    pub server_host_keys_offered: Vec<str>
+    pub strict_kex: bool
+}
+
+/// Events emitted by `Session.feed` and `Session.approve_host_key`.
+@derive(Eq, Show)
+pub enum Event {
+    /// Peer SSH-2.0 banner received and validated.
+    PeerBanner { banner: str }
+    /// Server host signature verified; caller MUST call `approve_host_key` or `reject_host_key`
+    /// before the client will send `SSH_MSG_NEWKEYS` or any encrypted data.
+    HostKeyVerify { info: HostKeyInfo }
+    /// Initial handshake completed; encrypted transport is active in both directions.
+    Established { kex: core.kex.KexAlg, host_key: core.kex.HostKeyAlg, key_generation: u64 }
+    /// Rekey completed; new encryption keys are active in both directions.
+    RekeyComplete { kex: core.kex.KexAlg, host_key: core.kex.HostKeyAlg, key_generation: u64 }
+    /// Decrypted upper-layer SSH payload (after both sides completed `NEWKEYS`).
+    Payload { data: Vec<u8> }
+    /// Peer sent `SSH_MSG_EXT_INFO` (message 7) after initial `NEWKEYS`.
+    ExtInfo { payload: Vec<u8> }
+    /// Peer sent `SSH_MSG_DISCONNECT` (message 1); session is now closed.
+    PeerDisconnected { reason: core.transport.DisconnectReason, description: str }
+}
+
+/// Result of feeding a chunk of inbound wire bytes into `Session.feed`.
+pub struct FeedResult {
+    /// Number of bytes consumed from the input chunk. May be less than `chunk.len()`
+    /// if the session paused for `HostKeyVerify` or closed.
+    pub consumed: u64
+    /// Ordered events produced while processing the consumed bytes.
+    pub events: Vec<Event>
+}
+
+/// Linear container holding the server's configured host key pairs (at most one per approved type).
+pub linear struct ServerHostKeys {
+    mldsa87: Option<core.kex.HostKeyPair>
+    ecdsa384: Option<core.kex.HostKeyPair>
+}
+
+/// Creates an empty `ServerHostKeys` container.
+pub fn ServerHostKeys.empty() -> ServerHostKeys {
+    ServerHostKeys { mldsa87: .None, ecdsa384: .None }
+}
+
+/// Creates `ServerHostKeys` with a single host key pair.
+pub fn ServerHostKeys.single(move kp: core.kex.HostKeyPair) -> ServerHostKeys {
+    match (kp.alg()) {
+        .SshMldsa87P384 => ServerHostKeys { mldsa87: .Some(move kp), ecdsa384: .None }
+        .EcdsaSha2Nistp384 => ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move kp) }
+    }
+}
+
+/// Creates `ServerHostKeys` with both `ssh-mldsa87-p384` and `ecdsa-sha2-nistp384` host keys.
+pub fn ServerHostKeys.both(
+    move mldsa87: core.kex.HostKeyPair,
+    move ecdsa384: core.kex.HostKeyPair,
+) -> ServerHostKeys {
+    ServerHostKeys {
+        mldsa87: .Some(move mldsa87)
+        ecdsa384: .Some(move ecdsa384)
+    }
+}
+
+/// Returns the list of host key algorithms configured in `keys`, in noshor preference order.
+pub fn ServerHostKeys.algorithms(keys: ServerHostKeys) -> Vec<core.kex.HostKeyAlg> {
+    let out: Vec<core.kex.HostKeyAlg> = []
+    if (keys.mldsa87.is_some()) {
+        out.push(.SshMldsa87P384)
+    }
+    if (keys.ecdsa384.is_some()) {
+        out.push(.EcdsaSha2Nistp384)
+    }
+    out
+}
+
+/// Wipes all configured host keys.
+pub fn ServerHostKeys.wipe(move keys: ServerHostKeys) {
+    let ServerHostKeys { mldsa87, ecdsa384 } = move keys
+    match (move mldsa87) {
+        .Some(k) => k.wipe()
+        .None => {}
+    }
+    match (move ecdsa384) {
+        .Some(k) => k.wipe()
+        .None => {}
+    }
+}
+
+/// High-level phase of the transport state machine.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    WaitStart
+    WaitPeerBanner
+    WaitPeerKexInit
+    WaitHybridInit
+    WaitHybridReply
+    AwaitingHostKeyApproval
+    WaitPeerNewKeys
+    Established
+    RekeyWaitPeerKexInit
+    Closed
+}
+
+/// Linear holder for an optional client ephemeral hybrid keypair.
+linear enum OptEphemeral {
+    None
+    Some { eph: core.kex.ClientEphemeral }
+}
+
+priv fn wipe_opt_ephemeral(move o: OptEphemeral) {
+    match (move o) {
+        .None => {}
+        .Some { eph } => eph.wipe()
+    }
+}
+
+/// Linear holder for pending `SealState` / `OpenState` before `NEWKEYS` activation.
+linear enum OptSeal {
+    None
+    Some { state: core.seal.SealState }
+}
+
+linear enum OptOpen {
+    None
+    Some { state: core.seal.OpenState }
+}
+
+priv fn wipe_opt_seal(move o: OptSeal) {
+    match (move o) {
+        .None => {}
+        .Some { state } => state.wipe()
+    }
+}
+
+priv fn wipe_opt_open(move o: OptOpen) {
+    match (move o) {
+        .None => {}
+        .Some { state } => state.wipe()
+    }
+}
+
+/// Pure sans-I/O SSH transport session (client or server).
+/// Must be explicitly consumed via `Session.wipe` to zeroize all active and pending secrets.
+pub linear struct Session {
+    role: core.kex.Role
+    policy: core.kex.Policy
+    our_banner_line: str
+    our_banner_raw: str
+    peer_banner_raw: str
+    banner_reader: core.transport.BannerReader
+    writer: core.packet.PacketWriter
+    reader: core.packet.PacketReader
+    phase: Phase
+    initial_kex_done: bool
+    key_generation: u64
+    session_id: Vec<u8>
+    approved_host_key_blob: Vec<u8>
+    our_kexinit: Option<core.kex.KexInit>
+    our_kexinit_bytes: Vec<u8>
+    peer_kexinit: Option<core.kex.KexInit>
+    peer_kexinit_bytes: Vec<u8>
+    negotiated: Option<core.kex.Negotiated>
+    ignore_next_kex_packet: bool
+    client_ephemeral: OptEphemeral
+    pending_seal: OptSeal
+    pending_open: OptOpen
+    server_host_keys: ServerHostKeys
+    strict_kex_active: bool
+}
+
+/// Creates a new sans-I/O SSH client session.
+pub fn Session.new_client(version: str, policy: core.kex.Policy) -> Session fails { Error } {
+    let banner_line = core.transport.format_banner(version) catch {
+        e => fail .BannerFailed { err: e }
+    }
+    let banner_raw = banner_line[0..(banner_line.len() - 2)].clone()
+    Session {
+        role: .Client
+        policy: policy
+        our_banner_line: move banner_line
+        our_banner_raw: move banner_raw
+        peer_banner_raw: ""
+        banner_reader: core.transport.BannerReader.new(true)
+        writer: core.packet.PacketWriter.new(policy.require_strict_kex)
+        reader: core.packet.PacketReader.new(policy.require_strict_kex)
+        phase: .WaitStart
+        initial_kex_done: false
+        key_generation: 0
+        session_id: []
+        approved_host_key_blob: []
+        our_kexinit: .None
+        our_kexinit_bytes: []
+        peer_kexinit: .None
+        peer_kexinit_bytes: []
+        negotiated: .None
+        ignore_next_kex_packet: false
+        client_ephemeral: .None
+        pending_seal: .None
+        pending_open: .None
+        server_host_keys: ServerHostKeys.empty()
+        strict_kex_active: policy.require_strict_kex
+    }
+}
+
+/// Creates a new sans-I/O SSH server session with the given host key pairs.
+pub fn Session.new_server(
+    version: str,
+    policy: core.kex.Policy,
+    move host_keys: ServerHostKeys,
+) -> Session fails { Error } {
+    let banner_line = match (try core.transport.format_banner(version)) {
+        .Ok(b) => b
+        .Err(e) => {
+            host_keys.wipe()
+            fail .BannerFailed { err: e }
+        }
+    }
+    let banner_raw = banner_line[0..(banner_line.len() - 2)].clone()
+    Session {
+        role: .Server
+        policy: policy
+        our_banner_line: move banner_line
+        our_banner_raw: move banner_raw
+        peer_banner_raw: ""
+        banner_reader: core.transport.BannerReader.new(false)
+        writer: core.packet.PacketWriter.new(policy.require_strict_kex)
+        reader: core.packet.PacketReader.new(policy.require_strict_kex)
+        phase: .WaitStart
+        initial_kex_done: false
+        key_generation: 0
+        session_id: []
+        approved_host_key_blob: []
+        our_kexinit: .None
+        our_kexinit_bytes: []
+        peer_kexinit: .None
+        peer_kexinit_bytes: []
+        negotiated: .None
+        ignore_next_kex_packet: false
+        client_ephemeral: .None
+        pending_seal: .None
+        pending_open: .None
+        server_host_keys: move host_keys
+        strict_kex_active: policy.require_strict_kex
+    }
+}
+
+pub fn Session.phase(s: Session) -> Phase { s.phase }
+pub fn Session.is_established(s: Session) -> bool { s.phase == .Established }
+pub fn Session.is_closed(s: Session) -> bool { s.phase == .Closed }
+pub fn Session.key_generation(s: Session) -> u64 { s.key_generation }
+pub fn Session.session_id(s: Session) -> [u8] from { s } { s.session_id.view_of() }
+pub fn Session.negotiated(s: Session) -> Option<core.kex.Negotiated> { s.negotiated }
+pub fn Session.writer_seq(s: Session) -> u32 { s.writer.seq() }
+pub fn Session.reader_seq(s: Session) -> u32 { s.reader.seq() }
+
+/// Wipes all active, pending, and ephemeral secrets and consumes the linear `Session`.
+pub fn Session.wipe(move s: Session) {
+    let Session {
+        role: _,
+        policy: _,
+        our_banner_line: _,
+        our_banner_raw: _,
+        peer_banner_raw: _,
+        banner_reader: _,
+        writer,
+        reader,
+        phase: _,
+        initial_kex_done: _,
+        key_generation: _,
+        session_id,
+        approved_host_key_blob: _,
+        our_kexinit: _,
+        our_kexinit_bytes: _,
+        peer_kexinit: _,
+        peer_kexinit_bytes: _,
+        negotiated: _,
+        ignore_next_kex_packet: _,
+        client_ephemeral,
+        pending_seal,
+        pending_open,
+        server_host_keys,
+        strict_kex_active: _,
+    } = move s
+    writer.wipe()
+    reader.wipe()
+    std.mem.volatile_zero(mut session_id)
+    wipe_opt_ephemeral(move client_ephemeral)
+    wipe_opt_seal(move pending_seal)
+    wipe_opt_open(move pending_open)
+    server_host_keys.wipe()
+}
+
+/// Wipes pending ephemeral/derived KEX state and marks the session closed.
+priv fn Session.close_and_clear_pending(mut s: Session) {
+    s.phase = .Closed
+    let eph = std.mem.replace(mut s.client_ephemeral, .None)
+    wipe_opt_ephemeral(move eph)
+    let ps = std.mem.replace(mut s.pending_seal, .None)
+    wipe_opt_seal(move ps)
+    let po = std.mem.replace(mut s.pending_open, .None)
+    wipe_opt_open(move po)
+}
+
+/// Sends `SSH_MSG_DISCONNECT` best-effort and closes the session.
+priv fn Session.send_disconnect_and_close(
+    mut s: Session,
+    reason: core.transport.DisconnectReason,
+    description: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    let payload = std.bytes.Bytes.with_capacity(64)
+    let msg = core.transport.DisconnectMsg {
+        reason: reason
+        description: description.clone()
+        language_tag: ""
+    }
+    let enc_ok = match (try core.transport.encode_disconnect(msg, mut payload)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if (enc_ok) {
+        let _sent = match (try s.writer.write_packet(payload.view_of(), mut out)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    s.close_and_clear_pending()
+}
+
+/// Cleanly disconnects the session by sending `SSH_MSG_DISCONNECT` and closing.
+pub fn Session.disconnect(
+    mut s: Session,
+    reason: core.transport.DisconnectReason,
+    description: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    if (s.phase == .Closed) {
+        return
+    }
+    s.send_disconnect_and_close(reason, description, mut out)
+}
+
+/// Starts the session by writing our SSH-2.0 identification banner into `out`.
+pub fn Session.start(mut s: Session, mut out: std.bytes.Bytes) fails { Error } {
+    if (s.phase != .WaitStart) {
+        fail .InvalidState
+    }
+    out.push_str(s.our_banner_line)
+    s.phase = .WaitPeerBanner
+}
+
+/// Builds and transmits our `SSH_MSG_KEXINIT` packet into `out`.
+priv fn Session.send_kexinit(mut s: Session, is_initial: bool, mut out: std.bytes.Bytes)
+    needs { std.sys.Random } fails { Error }
+{
+    let host_algs = s.server_host_keys.algorithms()
+    let ki = core.kex.KexInit.build(s.role, s.policy, is_initial, host_algs.view_of()) catch {
+        e => {
+            s.close_and_clear_pending()
+            fail .KexInitFailed { err: e }
+        }
+    }
+    let ki_bytes = ki.to_bytes() catch {
+        e => {
+            s.close_and_clear_pending()
+            fail .KexInitFailed { err: e }
+        }
+    }
+    s.writer.write_packet(ki_bytes.view_of(), mut out) catch {
+        e => {
+            s.close_and_clear_pending()
+            fail .PacketFailed { err: e }
+        }
+    }
+    s.our_kexinit = .Some(move ki)
+    s.our_kexinit_bytes = move ki_bytes
+}
+
+/// Initiates a rekey from an `Established` session (either client or server).
+/// Safe to call simultaneously on both endpoints without deadlocking.
+pub fn Session.initiate_rekey(mut s: Session, mut out: std.bytes.Bytes)
+    needs { std.sys.Random } fails { Error }
+{
+    if (s.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    if (s.phase != .Established) {
+        fail .InvalidState
+    }
+    s.send_kexinit(false, mut out)?
+    s.phase = .RekeyWaitPeerKexInit
+}
+
+/// Encrypts and frames an upper-layer SSH payload packet into `out`.
+/// Forbidden before initial handshake completes, during rekey, or while awaiting host-key approval.
+pub fn Session.send_payload(mut s: Session, payload: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Random } fails { Error }
+{
+    if (s.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    if (s.phase == .AwaitingHostKeyApproval) {
+        fail .AwaitingHostKeyApproval
+    }
+    if (s.phase != .Established) {
+        if (s.initial_kex_done) {
+            fail .RekeyInProgress
+        }
+        fail .InvalidState
+    }
+    s.writer.write_packet(payload, mut out) catch {
+        e => {
+            s.close_and_clear_pending()
+            fail .PacketFailed { err: e }
+        }
+    }
+}
+
+/// Client-only: approves the server's verified host key, sends `SSH_MSG_NEWKEYS`,
+/// activates the outbound `aes256-gcm@openssh.com` cipher, and transitions to `WaitPeerNewKeys`.
+pub fn Session.approve_host_key(mut s: Session, mut out: std.bytes.Bytes)
+    needs { std.sys.Random } fails { Error }
+{
+    if (s.phase != .AwaitingHostKeyApproval) {
+        fail .InvalidState
+    }
+    let seal_opt = std.mem.replace(mut s.pending_seal, .None)
+    let seal_state = match (move seal_opt) {
+        .Some { state } => state
+        .None => {
+            s.close_and_clear_pending()
+            fail .InvalidState
+        }
+    }
+    let newkeys_payload: [u8; 1] = [core.kex.MSG_NEWKEYS]
+    s.writer.write_packet(newkeys_payload, mut out) catch {
+        e => {
+            seal_state.wipe()
+            s.close_and_clear_pending()
+            fail .PacketFailed { err: e }
+        }
+    }
+    s.writer.activate_cipher(move seal_state)
+    s.phase = .WaitPeerNewKeys
+}
+
+/// Client-only: rejects the server's host key, wipes pending session keys without sending
+/// `SSH_MSG_NEWKEYS`, sends `SSH_MSG_DISCONNECT`, and closes the session.
+pub fn Session.reject_host_key(
+    mut s: Session,
+    reason: core.transport.DisconnectReason,
+    description: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    if (s.phase != .AwaitingHostKeyApproval) {
+        fail .InvalidState
+    }
+    s.send_disconnect_and_close(reason, description, mut out)
+}
+
+/// Runs RFC 4253 §7.1 negotiation once both `our_kexinit` and `peer_kexinit` are present,
+/// and advances the state machine (sending `SSH_MSG_KEX_HYBRID_INIT` if we are the client).
+priv fn Session.start_kex_after_kexinit(
+    mut s: Session,
+    is_initial: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    let .Some(our_ki) = s.our_kexinit else {
+        s.close_and_clear_pending()
+        fail .InvalidState
+    }
+    let .Some(peer_ki) = s.peer_kexinit else {
+        s.close_and_clear_pending()
+        fail .InvalidState
+    }
+    let neg = try {
+        match (s.role) {
+            .Client => core.kex.negotiate(our_ki, peer_ki, .Client, s.policy, is_initial)?
+            .Server => core.kex.negotiate(peer_ki, our_ki, .Server, s.policy, is_initial)?
+        }
+    } catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, e.message, mut out)
+            fail .NegotiationFailed { err: e }
+        }
+    }
+    if (is_initial && neg.strict_kex) {
+        s.strict_kex_active = true
+        s.writer.enable_strict_kex()
+        s.reader.enable_strict_kex()
+    }
+    s.negotiated = .Some(neg)
+    s.ignore_next_kex_packet = neg.ignore_first_kex_packet
+
+    match (s.role) {
+        .Client => {
+            let eph = core.kex.ClientEphemeral.generate(neg.kex) catch {
+                e => {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "ephemeral key generation failed", mut out)
+                    fail .HybridFailed { err: e }
+                }
+            }
+            let init_payload = std.bytes.Bytes.with_capacity(neg.kex.c_init_len() + 5)
+            core.kex.encode_hybrid_init(eph.c_init(), mut init_payload) catch {
+                e => {
+                    eph.wipe()
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "failed to encode KEX_HYBRID_INIT", mut out)
+                    fail .HybridFailed { err: e }
+                }
+            }
+            s.writer.write_packet(init_payload.view_of(), mut out) catch {
+                e => {
+                    eph.wipe()
+                    s.close_and_clear_pending()
+                    fail .PacketFailed { err: e }
+                }
+            }
+            let old_eph = std.mem.replace(mut s.client_ephemeral, .Some { eph: move eph })
+            wipe_opt_ephemeral(move old_eph)
+            s.phase = .WaitHybridReply
+        }
+        .Server => {
+            s.phase = .WaitHybridInit
+        }
+    }
+}
+
+/// Server-side handler for `SSH_MSG_KEX_HYBRID_INIT` (message 30).
+priv fn Session.handle_hybrid_init(
+    mut s: Session,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    let .Some(neg) = s.negotiated else {
+        s.close_and_clear_pending()
+        fail .InvalidState
+    }
+    let c_init = core.kex.decode_hybrid_init(neg.kex, payload) catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "invalid KEX_HYBRID_INIT", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+    let resp = core.kex.server_respond(neg.kex, c_init.view_of()) catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "hybrid key exchange validation failed", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+    defer { resp.wipe() }
+
+    // Fetch server host key blob for the negotiated algorithm.
+    let k_s = match (neg.host_key) {
+        .SshMldsa87P384 => {
+            let .Some(kp) = s.server_host_keys.mldsa87 else {
+                s.send_disconnect_and_close(.KeyExchangeFailed, "missing ssh-mldsa87-p384 host key", mut out)
+                fail .MissingServerHostKey
+            }
+            kp.public_key_blob() catch {
+                e => {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "bad server host key", mut out)
+                    fail .HostKeyFailed { err: e }
+                }
+            }
+        }
+        .EcdsaSha2Nistp384 => {
+            let .Some(kp) = s.server_host_keys.ecdsa384 else {
+                s.send_disconnect_and_close(.KeyExchangeFailed, "missing ecdsa-sha2-nistp384 host key", mut out)
+                fail .MissingServerHostKey
+            }
+            kp.public_key_blob() catch {
+                e => {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "bad server host key", mut out)
+                    fail .HostKeyFailed { err: e }
+                }
+            }
+        }
+    }
+
+    // Compute exchange hash H (client is peer, server is us).
+    let v_c = std.bytes.of_str(s.peer_banner_raw)
+    let v_s = std.bytes.of_str(s.our_banner_raw)
+    let h = core.kex.compute_exchange_hash(
+        neg.kex,
+        v_c.view_of(),
+        v_s.view_of(),
+        s.peer_kexinit_bytes.view_of(),
+        s.our_kexinit_bytes.view_of(),
+        k_s.view_of(),
+        c_init.view_of(),
+        resp.s_reply.view_of(),
+        resp.shared_secret,
+    )
+    if (!s.initial_kex_done) {
+        let sid = Vec.with_capacity<u8>(h.len())
+        for i in 0..h.len() {
+            sid.push(h[i])
+        }
+        s.session_id = move sid
+    }
+
+    // Sign H with the negotiated host key.
+    let sig_h = match (neg.host_key) {
+        .SshMldsa87P384 => {
+            let .Some(kp) = s.server_host_keys.mldsa87 else {
+                s.close_and_clear_pending()
+                fail .MissingServerHostKey
+            }
+            kp.sign(h.view_of()) catch {
+                e => {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "host signing failed", mut out)
+                    fail .HostKeyFailed { err: e }
+                }
+            }
+        }
+        .EcdsaSha2Nistp384 => {
+            let .Some(kp) = s.server_host_keys.ecdsa384 else {
+                s.close_and_clear_pending()
+                fail .MissingServerHostKey
+            }
+            kp.sign(h.view_of()) catch {
+                e => {
+                    s.send_disconnect_and_close(.KeyExchangeFailed, "host signing failed", mut out)
+                    fail .HostKeyFailed { err: e }
+                }
+            }
+        }
+    }
+
+    // Derive session keys and convert into outbound SealState / inbound OpenState.
+    let keys = core.kex.derive_session_keys(
+        neg.kex,
+        resp.shared_secret,
+        h.view_of(),
+        s.session_id.view_of(),
+    )
+    let ciphers = keys.into_ciphers(.Server) catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "key derivation failed", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+
+    // Send SSH_MSG_KEX_HYBRID_REPLY (under old key / plaintext) then SSH_MSG_NEWKEYS.
+    let reply_payload = std.bytes.Bytes.with_capacity(k_s.len() + resp.s_reply.len() + sig_h.len() + 16)
+    core.kex.encode_hybrid_reply(k_s.view_of(), resp.s_reply.view_of(), sig_h.view_of(), mut reply_payload) catch {
+        e => {
+            ciphers.wipe()
+            s.close_and_clear_pending()
+            fail .HybridFailed { err: e }
+        }
+    }
+    let (seal, open) = ciphers.into_parts()
+    s.writer.write_packet(reply_payload.view_of(), mut out) catch {
+        e => {
+            seal.wipe()
+            open.wipe()
+            s.close_and_clear_pending()
+            fail .PacketFailed { err: e }
+        }
+    }
+    let newkeys_payload: [u8; 1] = [core.kex.MSG_NEWKEYS]
+    s.writer.write_packet(newkeys_payload, mut out) catch {
+        e => {
+            seal.wipe()
+            open.wipe()
+            s.close_and_clear_pending()
+            fail .PacketFailed { err: e }
+        }
+    }
+    s.writer.activate_cipher(move seal)
+    let old_open = std.mem.replace(mut s.pending_open, .Some { state: move open })
+    wipe_opt_open(move old_open)
+
+    // RFC 8308 §2.3 (TRANS-3): send SSH_MSG_EXT_INFO immediately after initial NEWKEYS
+    // if the client advertised ext-info-c.
+    if (!s.initial_kex_done && neg.peer_ext_info) {
+        let ext_payload = std.bytes.Bytes.with_capacity(64)
+        let ext_ok = match (try core.kex.encode_ext_info_server_sig_algs(s.policy, mut ext_payload)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if (ext_ok) {
+            s.writer.write_packet(ext_payload.view_of(), mut out) catch {
+                e => {
+                    s.close_and_clear_pending()
+                    fail .PacketFailed { err: e }
+                }
+            }
+        }
+    }
+
+    s.phase = .WaitPeerNewKeys
+}
+
+/// Client-side handler for `SSH_MSG_KEX_HYBRID_REPLY` (message 31).
+priv fn Session.handle_hybrid_reply(
+    mut s: Session,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+    mut events: Vec<Event>,
+) needs { std.sys.Random } fails { Error } {
+    let .Some(neg) = s.negotiated else {
+        s.close_and_clear_pending()
+        fail .InvalidState
+    }
+    let eph_opt = std.mem.replace(mut s.client_ephemeral, .None)
+    let eph = match (move eph_opt) {
+        .Some { eph } => eph
+        .None => {
+            s.close_and_clear_pending()
+            fail .InvalidState
+        }
+    }
+
+    let reply = core.kex.decode_hybrid_reply(neg.kex, payload) catch {
+        e => {
+            eph.wipe()
+            s.send_disconnect_and_close(.KeyExchangeFailed, "invalid KEX_HYBRID_REPLY", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+
+    // Copy C_INIT before consuming and wiping the ephemeral secret keys.
+    let c_init_view = eph.c_init()
+    let c_init = Vec.with_capacity<u8>(c_init_view.len())
+    for i in 0..c_init_view.len() {
+        c_init.push(c_init_view[i])
+    }
+
+    // Decapsulate ML-KEM + compute classical ECDH + wipe ephemeral keys unconditionally.
+    let shared_secret = eph.finish(reply.s_reply.view_of()) catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "hybrid key exchange failed", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+    defer { shared_secret.wipe() }
+
+    // Decode & validate server host public key against negotiated host key algorithm.
+    let host_pk = core.kex.decode_host_public_key(neg.host_key, reply.host_key_blob.view_of()) catch {
+        e => {
+            s.send_disconnect_and_close(.HostKeyNotVerifiable, "invalid server host key", mut out)
+            fail .HostKeyFailed { err: e }
+        }
+    }
+
+    // On rekey, ensure the server presented the exact same approved host key.
+    if (s.initial_kex_done) {
+        if (!std.crypto.ct_eq(s.approved_host_key_blob.view_of(), host_pk.blob.view_of())) {
+            s.send_disconnect_and_close(.HostKeyNotVerifiable, "server host key changed during rekey", mut out)
+            fail .HostKeyChangedOnRekey
+        }
+    }
+
+    // Compute exchange hash H (client is us, server is peer).
+    let v_c = std.bytes.of_str(s.our_banner_raw)
+    let v_s = std.bytes.of_str(s.peer_banner_raw)
+    let h = core.kex.compute_exchange_hash(
+        neg.kex,
+        v_c.view_of(),
+        v_s.view_of(),
+        s.our_kexinit_bytes.view_of(),
+        s.peer_kexinit_bytes.view_of(),
+        reply.host_key_blob.view_of(),
+        c_init.view_of(),
+        reply.s_reply.view_of(),
+        shared_secret,
+    )
+
+    // Verify host signature over H BEFORE approving or sending NEWKEYS.
+    // Note: if ML-KEM ciphertext was tampered, K is wrong -> H is wrong -> signature fails here!
+    host_pk.verify(h.view_of(), reply.sig_h.view_of()) catch {
+        e => {
+            s.send_disconnect_and_close(.HostKeyNotVerifiable, "server host signature verification failed", mut out)
+            fail .HostKeyFailed { err: e }
+        }
+    }
+
+    if (!s.initial_kex_done) {
+        let sid = Vec.with_capacity<u8>(h.len())
+        for i in 0..h.len() {
+            sid.push(h[i])
+        }
+        s.session_id = move sid
+    }
+
+    let keys = core.kex.derive_session_keys(
+        neg.kex,
+        shared_secret,
+        h.view_of(),
+        s.session_id.view_of(),
+    )
+    let ciphers = keys.into_ciphers(.Client) catch {
+        e => {
+            s.send_disconnect_and_close(.KeyExchangeFailed, "key derivation failed", mut out)
+            fail .HybridFailed { err: e }
+        }
+    }
+    let (seal, open) = ciphers.into_parts()
+    let old_open = std.mem.replace(mut s.pending_open, .Some { state: move open })
+    wipe_opt_open(move old_open)
+
+    if (!s.initial_kex_done) {
+        // Initial KEX: hold outbound SealState and pause for caller's host-key decision
+        // BEFORE sending SSH_MSG_NEWKEYS or anything secret (Requirement 5).
+        let old_seal = std.mem.replace(mut s.pending_seal, .Some { state: move seal })
+        wipe_opt_seal(move old_seal)
+
+        let approved_copy = Vec.with_capacity<u8>(host_pk.blob.len())
+        for i in 0..host_pk.blob.len() {
+            approved_copy.push(host_pk.blob[i])
+        }
+        s.approved_host_key_blob = move approved_copy
+
+        let fps = host_pk.fingerprints()
+        let (server_kex_offered, server_hk_offered) = match (s.peer_kexinit) {
+            .Some(pki) => {
+                let sk: Vec<str> = []
+                for i in 0..pki.kex_algorithms.len() {
+                    if (!core.kex.is_pseudo_kex_alg(pki.kex_algorithms[i])) {
+                        sk.push(pki.kex_algorithms[i].clone())
+                    }
+                }
+                let shk: Vec<str> = []
+                for i in 0..pki.server_host_key_algorithms.len() {
+                    shk.push(pki.server_host_key_algorithms[i].clone())
+                }
+                (move sk, move shk)
+            }
+            .None => (Vec.new<str>(), Vec.new<str>())
+        }
+        let info = HostKeyInfo {
+            kex: neg.kex
+            host_key_alg: neg.host_key
+            host_key_blob: move host_pk.blob
+            fingerprints: move fps
+            server_banner: core.transport.sanitize_peer_text(s.peer_banner_raw)
+            server_kex_offered: move server_kex_offered
+            server_host_keys_offered: move server_hk_offered
+            strict_kex: neg.strict_kex
+        }
+        s.phase = .AwaitingHostKeyApproval
+        events.push(.HostKeyVerify { info: move info })
+    } else {
+        // Rekey: host key already approved and verified identical; send NEWKEYS immediately.
+        let newkeys_payload: [u8; 1] = [core.kex.MSG_NEWKEYS]
+        s.writer.write_packet(newkeys_payload, mut out) catch {
+            e => {
+                seal.wipe()
+                s.close_and_clear_pending()
+                fail .PacketFailed { err: e }
+            }
+        }
+        s.writer.activate_cipher(move seal)
+        s.phase = .WaitPeerNewKeys
+    }
+}
+
+/// Processes one complete decoded SSH packet payload according to the current `Phase`.
+priv fn Session.dispatch_packet(
+    mut s: Session,
+    move payload: Vec<u8>,
+    mut out: std.bytes.Bytes,
+    mut events: Vec<Event>,
+) needs { std.sys.Random } fails { Error } {
+    if (payload.len() == 0) {
+        s.send_disconnect_and_close(.ProtocolError, "empty SSH packet payload", mut out)
+        fail .UnexpectedMessage { msg_type: 0 }
+    }
+    let mtype = payload[0]
+
+    // SSH_MSG_DISCONNECT (1) is valid in any post-banner phase.
+    if (mtype == core.transport.MSG_DISCONNECT) {
+        let tm = core.transport.decode_message(payload.view_of()) catch {
+            e => {
+                s.close_and_clear_pending()
+                fail .MessageFailed { err: e }
+            }
+        }
+        match (move tm) {
+            .Disconnect { msg } => {
+                let desc = msg.safe_description()
+                let reason = msg.reason
+                s.close_and_clear_pending()
+                events.push(.PeerDisconnected { reason: reason, description: desc.clone() })
+                fail .PeerDisconnected { reason: reason, description: move desc }
+            }
+            _ => {
+                s.close_and_clear_pending()
+                fail .UnexpectedMessage { msg_type: mtype }
+            }
+        }
+    }
+
+    // IGNORE / DEBUG / UNIMPLEMENTED are allowed only after initial KEX completes
+    // (strict KEX forbids them before initial NEWKEYS, which PacketReader also enforces).
+    if (mtype == core.transport.MSG_IGNORE || mtype == core.transport.MSG_DEBUG || mtype == core.transport.MSG_UNIMPLEMENTED) {
+        if (!s.initial_kex_done) {
+            s.send_disconnect_and_close(.ProtocolError, "non-KEX message before initial NEWKEYS", mut out)
+            fail .UnexpectedMessage { msg_type: mtype }
+        }
+        // Validate syntax and ignore cleanly.
+        let _ = core.transport.decode_message(payload.view_of()) catch {
+            e => {
+                s.send_disconnect_and_close(.ProtocolError, "malformed transport message", mut out)
+                fail .MessageFailed { err: e }
+            }
+        }
+        return
+    }
+
+    // Discard guessed KEX packet if first_kex_packet_follows guessed wrong (RFC 4253 §7.1).
+    if (s.ignore_next_kex_packet) {
+        s.ignore_next_kex_packet = false
+        return
+    }
+
+    match (s.phase) {
+        .WaitPeerKexInit => {
+            if (mtype != core.kex.MSG_KEXINIT) {
+                s.send_disconnect_and_close(.ProtocolError, "expected SSH_MSG_KEXINIT", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            }
+            let pki = core.kex.decode_kexinit(payload.view_of()) catch {
+                e => {
+                    s.send_disconnect_and_close(.ProtocolError, "malformed SSH_MSG_KEXINIT", mut out)
+                    fail .KexInitFailed { err: e }
+                }
+            }
+            s.peer_kexinit = .Some(move pki)
+            s.peer_kexinit_bytes = move payload
+            s.start_kex_after_kexinit(true, mut out)?
+        }
+        .RekeyWaitPeerKexInit => {
+            if (mtype == core.kex.MSG_KEXINIT) {
+                // Simultaneous rekey: we already sent our KEXINIT; negotiate immediately!
+                let pki = core.kex.decode_kexinit(payload.view_of()) catch {
+                    e => {
+                        s.send_disconnect_and_close(.ProtocolError, "malformed rekey SSH_MSG_KEXINIT", mut out)
+                        fail .KexInitFailed { err: e }
+                    }
+                }
+                s.peer_kexinit = .Some(move pki)
+                s.peer_kexinit_bytes = move payload
+                s.start_kex_after_kexinit(false, mut out)?
+            } else {
+                // Peer data sent before peer saw our rekey KEXINIT is still valid under current inbound key.
+                if (mtype == core.kex.MSG_EXT_INFO) {
+                    events.push(.ExtInfo { payload: move payload })
+                } else {
+                    events.push(.Payload { data: move payload })
+                }
+            }
+        }
+        .WaitHybridInit => {
+            if (mtype != core.kex.MSG_KEX_HYBRID_INIT) {
+                s.send_disconnect_and_close(.ProtocolError, "expected SSH_MSG_KEX_HYBRID_INIT", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            }
+            s.handle_hybrid_init(payload.view_of(), mut out)?
+        }
+        .WaitHybridReply => {
+            if (mtype != core.kex.MSG_KEX_HYBRID_REPLY) {
+                s.send_disconnect_and_close(.ProtocolError, "expected SSH_MSG_KEX_HYBRID_REPLY", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            }
+            s.handle_hybrid_reply(payload.view_of(), mut out, mut events)?
+        }
+        .WaitPeerNewKeys => {
+            if (mtype != core.kex.MSG_NEWKEYS || payload.len() != 1) {
+                s.send_disconnect_and_close(.ProtocolError, "expected SSH_MSG_NEWKEYS", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            }
+            let open_opt = std.mem.replace(mut s.pending_open, .None)
+            let open_state = match (move open_opt) {
+                .Some { state } => state
+                .None => {
+                    s.close_and_clear_pending()
+                    fail .InvalidState
+                }
+            }
+            s.reader.activate_cipher(move open_state)
+            let was_initial = !s.initial_kex_done
+            s.initial_kex_done = true
+            s.key_generation += 1
+            s.phase = .Established
+            let .Some(neg) = s.negotiated else {
+                s.close_and_clear_pending()
+                fail .InvalidState
+            }
+            if (was_initial) {
+                events.push(.Established {
+                    kex: neg.kex
+                    host_key: neg.host_key
+                    key_generation: s.key_generation
+                })
+            } else {
+                events.push(.RekeyComplete {
+                    kex: neg.kex
+                    host_key: neg.host_key
+                    key_generation: s.key_generation
+                })
+            }
+        }
+        .Established => {
+            if (mtype == core.kex.MSG_KEXINIT) {
+                // Peer-initiated rekey: send our rekey KEXINIT and negotiate.
+                let pki = core.kex.decode_kexinit(payload.view_of()) catch {
+                    e => {
+                        s.send_disconnect_and_close(.ProtocolError, "malformed rekey SSH_MSG_KEXINIT", mut out)
+                        fail .KexInitFailed { err: e }
+                    }
+                }
+                s.peer_kexinit = .Some(move pki)
+                s.peer_kexinit_bytes = move payload
+                s.send_kexinit(false, mut out)?
+                s.start_kex_after_kexinit(false, mut out)?
+            } else if (mtype == core.kex.MSG_EXT_INFO) {
+                events.push(.ExtInfo { payload: move payload })
+            } else if (mtype == core.kex.MSG_NEWKEYS || mtype == core.kex.MSG_KEX_HYBRID_INIT || mtype == core.kex.MSG_KEX_HYBRID_REPLY) {
+                s.send_disconnect_and_close(.ProtocolError, "unexpected KEX message outside key exchange", mut out)
+                fail .UnexpectedMessage { msg_type: mtype }
+            } else {
+                events.push(.Payload { data: move payload })
+            }
+        }
+        .WaitStart | .WaitPeerBanner | .AwaitingHostKeyApproval | .Closed => {
+            s.close_and_clear_pending()
+            fail .InvalidState
+        }
+    }
+}
+
+/// Feeds inbound bytes from the peer into the state machine, writing any response bytes
+/// into `out` and returning consumed count and emitted events.
+///
+/// Stops immediately upon entering `AwaitingHostKeyApproval` so the caller can decide on
+/// the host key before any subsequent packets (such as peer's `NEWKEYS`) are processed.
+pub fn Session.feed(
+    mut s: Session,
+    chunk: [u8],
+    mut out: std.bytes.Bytes,
+) -> FeedResult needs { std.sys.Random } fails { Error } {
+    if (s.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    if (s.phase == .WaitStart) {
+        fail .InvalidState
+    }
+    if (s.phase == .AwaitingHostKeyApproval) {
+        fail .AwaitingHostKeyApproval
+    }
+
+    let events: Vec<Event> = []
+    let pos: u64 = 0
+
+    // Phase 1: Banner exchange.
+    if (s.phase == .WaitPeerBanner) {
+        let bstep = s.banner_reader.step(chunk[pos..chunk.len()]) catch {
+            e => {
+                s.close_and_clear_pending()
+                fail .BannerFailed { err: e }
+            }
+        }
+        pos += bstep.consumed
+        if (bstep.banner is .Some(banner)) {
+            let display = banner.display_text()
+            s.peer_banner_raw = move banner.raw
+            events.push(.PeerBanner { banner: move display })
+            s.send_kexinit(true, mut out)?
+            s.phase = .WaitPeerKexInit
+        } else {
+            return FeedResult { consumed: pos, events: move events }
+        }
+    }
+
+    // Phase 2+: Binary packet stream.
+    while (pos < chunk.len()) {
+        if (s.phase == .AwaitingHostKeyApproval || s.phase == .Closed) {
+            break
+        }
+        let pstep = s.reader.step(chunk[pos..chunk.len()]) catch {
+            e => {
+                s.send_disconnect_and_close(.ProtocolError, "SSH packet framing or authentication error", mut out)
+                fail .PacketFailed { err: e }
+            }
+        }
+        pos += pstep.consumed
+        if (pstep.payload is .Some(payload)) {
+            s.dispatch_packet(move payload, mut out, mut events)?
+        } else if (pstep.consumed == 0) {
+            break
+        }
+    }
+
+    FeedResult { consumed: pos, events: move events }
+}

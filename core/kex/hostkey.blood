@@ -1,0 +1,188 @@
+/// Host public key decoding, signing, verification, and SHA-256 / SHA-384 fingerprints
+/// (`draft-ietf-sshm-composite-sigs-04` §4.1–§4.2; RFC 5656 §3.1; `docs/spec.md` §3.2, §9 KEY-1..7, SIG-1..6).
+namespace core.kex
+
+/// Errors produced by host key decoding, signing, or signature verification.
+@derive(Copy, Eq, Show)
+pub enum HostKeyError {
+    BadPublicKey
+    AlgorithmMismatch
+    InvalidSignature
+    SigningFailed
+    RandomFailed
+}
+
+/// SHA-256 (matching OpenSSH `FingerprintHash SHA256`) and SHA-384 fingerprints of a wire
+/// public key blob (`docs/spec.md` §9 KEY-7).
+@derive(Eq, Show)
+pub struct Fingerprints {
+    pub sha256: str
+    pub sha384: str
+}
+
+/// Computes `SHA256:<unpadded-base64>` and `SHA384:<unpadded-base64>` over a wire public key blob.
+pub fn host_key_fingerprints(blob: [u8]) -> Fingerprints {
+    let h256 = std.crypto.sha256(blob)
+    let h384 = std.crypto.sha384(blob)
+    let b256 = std.enc.base64_str(h256, .StandardNoPad)
+    let b384 = std.enc.base64_str(h384, .StandardNoPad)
+    Fingerprints {
+        sha256: "SHA256:$b256"
+        sha384: "SHA384:$b384"
+    }
+}
+
+/// Validated server host public key (`ssh-mldsa87-p384` or `ecdsa-sha2-nistp384`).
+/// Rejects compressed P-384 points (uncompressed 97B `0x04 || X || Y` only).
+@derive(Eq)
+pub struct HostPublicKey {
+    pub alg: HostKeyAlg
+    pub blob: Vec<u8>
+    priv composite_pk: Option<composite.PublicKey>
+    priv p384_point: [u8; 97]
+}
+
+/// Decodes and validates a server host public key wire blob `K_S`, requiring it to match
+/// the negotiated `expected_alg` (`draft-ietf-sshm-composite-sigs-04` §4.1.2.1; RFC 5656 §3.1).
+pub fn decode_host_public_key(expected_alg: HostKeyAlg, blob: [u8]) -> HostPublicKey fails { HostKeyError } {
+    // Peek key type name first to distinguish AlgorithmMismatch from BadPublicKey.
+    let c = core.wire.Cursor.new()
+    let key_type = c.read_string_utf8(blob, core.wire.MAX_NAME_LEN) catch {
+        _ => fail .BadPublicKey
+    }
+    if (key_type != expected_alg.wire_name()) {
+        fail .AlgorithmMismatch
+    }
+
+    let owned_blob = Vec.with_capacity<u8>(blob.len())
+    for i in 0..blob.len() {
+        owned_blob.push(blob[i])
+    }
+
+    match (expected_alg) {
+        .SshMldsa87P384 => {
+            let pk = composite.decode_public_key(blob) catch {
+                _ => fail .BadPublicKey
+            }
+            HostPublicKey {
+                alg: .SshMldsa87P384
+                blob: move owned_blob
+                composite_pk: .Some(move pk)
+                p384_point: [0u8; 97]
+            }
+        }
+        .EcdsaSha2Nistp384 => {
+            let pt = p384.decode_ssh_public_key(blob) catch {
+                _ => fail .BadPublicKey
+            }
+            HostPublicKey {
+                alg: .EcdsaSha2Nistp384
+                blob: move owned_blob
+                composite_pk: .None
+                p384_point: pt
+            }
+        }
+    }
+}
+
+/// Returns both `SHA256:` and `SHA384:` fingerprints for `pk`.
+pub fn HostPublicKey.fingerprints(pk: HostPublicKey) -> Fingerprints {
+    host_key_fingerprints(pk.blob.view_of())
+}
+
+/// Verifies `sig_blob` over `exchange_hash` (`H`) under `pk`.
+/// For `ssh-mldsa87-p384`, BOTH ML-DSA-87 and ECDSA-P384 must verify (`SIG-4`).
+/// For `ecdsa-sha2-nistp384`, verifies RFC 5656 §3.1.2 ECDSA-SHA384 (`SIG-5`, `SIG-6`).
+pub fn HostPublicKey.verify(pk: HostPublicKey, exchange_hash: [u8], sig_blob: [u8]) fails { HostKeyError } {
+    match (pk.alg) {
+        .SshMldsa87P384 => {
+            let .Some(cpk) = pk.composite_pk else {
+                fail .BadPublicKey
+            }
+            composite.verify(cpk, exchange_hash, sig_blob) catch {
+                _ => fail .InvalidSignature
+            }
+        }
+        .EcdsaSha2Nistp384 => {
+            p384.verify_ssh(pk.p384_point, exchange_hash, sig_blob) catch {
+                _ => fail .InvalidSignature
+            }
+        }
+    }
+}
+
+/// Linear server host key pair for signing exchange hashes `H`.
+/// Must be explicitly wiped via `HostKeyPair.wipe`.
+pub linear enum HostKeyPair {
+    Mldsa87P384 { sk: composite.PrivateKey }
+    EcdsaNistp384 { sk: p384.PrivateKey, point: [u8; 97] }
+}
+
+/// Generates a fresh host key pair for `alg` from `std.sys.Random`.
+pub fn HostKeyPair.generate(alg: HostKeyAlg) -> HostKeyPair needs { std.sys.Random } fails { HostKeyError } {
+    match (alg) {
+        .SshMldsa87P384 => {
+            let sk = composite.generate() catch {
+                _ => fail .RandomFailed
+            }
+            .Mldsa87P384 { sk: move sk }
+        }
+        .EcdsaSha2Nistp384 => {
+            let sk = p384.generate_private_key() catch {
+                _ => fail .RandomFailed
+            }
+            let pt = match (try p384.public_key(sk)) {
+                .Ok(q) => q
+                .Err(_) => {
+                    sk.wipe()
+                    fail .SigningFailed
+                }
+            }
+            .EcdsaNistp384 { sk: move sk, point: pt }
+        }
+    }
+}
+
+/// Returns the algorithm of `kp`.
+pub fn HostKeyPair.alg(kp: HostKeyPair) -> HostKeyAlg {
+    match (kp) {
+        .Mldsa87P384 { sk: _ } => .SshMldsa87P384
+        .EcdsaNistp384 { sk: _, point: _ } => .EcdsaSha2Nistp384
+    }
+}
+
+/// Returns the SSH wire public key blob `K_S` for `kp`.
+pub fn HostKeyPair.public_key_blob(kp: HostKeyPair) -> Vec<u8> fails { HostKeyError } {
+    match (kp) {
+        .Mldsa87P384 { sk } => sk.public_key().encode()
+        .EcdsaNistp384 { sk: _, point } => {
+            p384.encode_ssh_public_key(point) catch {
+                _ => fail .BadPublicKey
+            }
+        }
+    }
+}
+
+/// Signs `exchange_hash` (`H`) and returns the SSH wire signature blob `sig_H`.
+pub fn HostKeyPair.sign(kp: HostKeyPair, exchange_hash: [u8]) -> Vec<u8> needs { std.sys.Random } fails { HostKeyError } {
+    match (kp) {
+        .Mldsa87P384 { sk } => {
+            composite.sign(sk, exchange_hash) catch {
+                _ => fail .SigningFailed
+            }
+        }
+        .EcdsaNistp384 { sk, point: _ } => {
+            p384.sign_ssh(sk, exchange_hash) catch {
+                _ => fail .SigningFailed
+            }
+        }
+    }
+}
+
+/// Wipes private key material and consumes the linear `HostKeyPair`.
+pub fn HostKeyPair.wipe(move kp: HostKeyPair) {
+    match (move kp) {
+        .Mldsa87P384 { sk } => sk.wipe()
+        .EcdsaNistp384 { sk, point: _ } => sk.wipe()
+    }
+}

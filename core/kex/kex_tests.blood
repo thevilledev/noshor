@@ -1,0 +1,489 @@
+namespace core.kex
+
+priv fn hex_val(c: u8) -> u8 {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10
+    }
+    0
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while (i + 1 < s.len()) {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+test "KEXINIT default and strict algorithm order, empty MACs, and strict KEX markers" {
+    let zero_cookie: [u8; 16] = [0; 16]
+
+    // Default client initial KEXINIT.
+    let c_def = KexInit.build_with_cookie(.Client, Policy.default(), true, [], zero_cookie)
+    assert c_def.kex_algorithms == [
+        "mlkem1024nistp384-sha384",
+        "mlkem768x25519-sha256",
+        "ext-info-c",
+        "kex-strict-c",
+        "kex-strict-c-v00@openssh.com",
+    ]
+    assert c_def.server_host_key_algorithms == [
+        "ssh-mldsa87-p384",
+        "ecdsa-sha2-nistp384",
+    ]
+    assert c_def.encryption_c2s == ["aes256-gcm@openssh.com"]
+    assert c_def.encryption_s2c == ["aes256-gcm@openssh.com"]
+    assert c_def.mac_c2s.len() == 0
+    assert c_def.mac_s2c.len() == 0
+    assert c_def.compression_c2s == ["none"]
+    assert c_def.compression_s2c == ["none"]
+    assert !c_def.first_kex_packet_follows
+
+    // --strict client initial KEXINIT leaves only ML-KEM-1024 and ssh-mldsa87-p384.
+    let c_strict = KexInit.build_with_cookie(.Client, Policy.strict(), true, [], zero_cookie)
+    assert c_strict.kex_algorithms == [
+        "mlkem1024nistp384-sha384",
+        "ext-info-c",
+        "kex-strict-c",
+        "kex-strict-c-v00@openssh.com",
+    ]
+    assert c_strict.server_host_key_algorithms == ["ssh-mldsa87-p384"]
+
+    // Rekey omits pseudo-algorithms (ext-info-*, kex-strict-*).
+    let c_rekey = KexInit.build_with_cookie(.Client, Policy.default(), false, [], zero_cookie)
+    assert c_rekey.kex_algorithms == [
+        "mlkem1024nistp384-sha384",
+        "mlkem768x25519-sha256",
+    ]
+
+    // Round-trip encode/decode.
+    let buf = std.bytes.Bytes.new()
+    encode_kexinit(c_def, mut buf)?
+    let decoded = decode_kexinit(buf.view_of())?
+    assert decoded == c_def
+}
+
+test "negotiation selects first client match and gives actionable errors on mismatch" {
+    let cookie: [u8; 16] = [1; 16]
+    let client_def = KexInit.build_with_cookie(.Client, Policy.default(), true, [], cookie)
+    let server_both = KexInit.build_with_cookie(
+        .Server,
+        Policy.default(),
+        true,
+        [.SshMldsa87P384, .EcdsaSha2Nistp384],
+        cookie,
+    )
+
+    let neg = negotiate(client_def, server_both, .Client, Policy.default(), true)?
+    assert neg.kex == .Mlkem1024Nistp384Sha384
+    assert neg.host_key == .SshMldsa87P384
+    assert neg.strict_kex
+    assert neg.peer_ext_info
+
+    // Server offering only mlkem768x25519-sha256 + ecdsa-sha2-nistp384 (like OpenSSH 10.7 w/o mldsa).
+    let server_768 = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-s-v00@openssh.com"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let neg_768 = negotiate(client_def, server_768, .Client, Policy.default(), true)?
+    assert neg_768.kex == .Mlkem768X25519Sha256
+    assert neg_768.host_key == .EcdsaSha2Nistp384
+
+    // --strict against server_768 must fail and mention ML-KEM-1024.
+    let client_strict = KexInit.build_with_cookie(.Client, Policy.strict(), true, [], cookie)
+    let err_strict = try {
+        let _ = negotiate(client_strict, server_768, .Client, Policy.strict(), true)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert err_strict.contains("ML-KEM-1024")
+
+    // Server with no supported host key (e.g. only ssh-ed25519) must give the ssh-keygen -A fix.
+    let server_ed25519 = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256", "kex-strict-s-v00@openssh.com"]
+        server_host_key_algorithms: ["ssh-ed25519", "rsa-sha2-256"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let err_hk = try {
+        let _ = negotiate(client_def, server_ed25519, .Client, Policy.default(), true)?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert err_hk.contains("ssh-keygen -A")
+    assert err_hk.contains("ssh-ed25519")
+
+    // Server without ML-KEM KEX (e.g. curve25519-sha256 only) must be refused.
+    let server_no_pq = KexInit {
+        cookie: cookie
+        kex_algorithms: ["curve25519-sha256", "kex-strict-s-v00@openssh.com"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let res_no_pq = try negotiate(client_def, server_no_pq, .Client, Policy.default(), true)
+    assert res_no_pq.is_err()
+
+    // Server without strict KEX marker must be refused on initial KEX.
+    let server_no_strict = KexInit {
+        cookie: cookie
+        kex_algorithms: ["mlkem768x25519-sha256"]
+        server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+        encryption_c2s: ["aes256-gcm@openssh.com"]
+        encryption_s2c: ["aes256-gcm@openssh.com"]
+        mac_c2s: []
+        mac_s2c: []
+        compression_c2s: ["none"]
+        compression_s2c: ["none"]
+        languages_c2s: []
+        languages_s2c: []
+        first_kex_packet_follows: false
+        reserved: 0
+    }
+    let res_no_strict = try negotiate(client_def, server_no_strict, .Client, Policy.default(), true)
+    assert res_no_strict.is_err()
+}
+
+test "fixed RFC 10042 transcript: mlkem1024nistp384-sha384 matches tools/gen_kex_transcripts.py" {
+    let v_c = std.bytes.of_str("SSH-2.0-noshor_0.1.0")
+    let v_s = std.bytes.of_str("SSH-2.0-noshor_0.1.0")
+    let i_c = Vec.with_capacity<u8>(33)
+    i_c.push(20)
+    for b in 1..33 {
+        i_c.push(b.to_u8())
+    }
+    let i_s = Vec.with_capacity<u8>(33)
+    i_s.push(20)
+    for b in 33..65 {
+        i_s.push(b.to_u8())
+    }
+    let k_s = std.bytes.of_str("test-host-key-blob-fixed-transcript")
+
+    let c_mlkem_seed: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        c_mlkem_seed[i] = ((i * 7 + 3) & 0xff).to_u8()
+    }
+    let c_p384_d: [u8; 48] = [0; 48]
+    for i in 0..48 {
+        c_p384_d[i] = ((i * 11 + 5) & 0xff).to_u8()
+    }
+    let s_mlkem_m: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s_mlkem_m[i] = ((i * 13 + 9) & 0xff).to_u8()
+    }
+    let s_p384_d: [u8; 48] = [0; 48]
+    for i in 0..48 {
+        s_p384_d[i] = ((i * 17 + 1) & 0xff).to_u8()
+    }
+
+    let c_eph = ClientEphemeral.from_seeds_mlkem1024_p384(c_mlkem_seed, c_p384_d)?
+    let c_init = c_eph.c_init().to_vec()
+    assert c_init.len() == 1665
+    let c_init_h = std.crypto.sha256(c_init.view_of())
+    assert c_init_h == from_hex("2e2f65dedae1ff4fadf7a13d87d9e4d9a4df59d47aaf71c1e4f8d9a3b7d63459")
+
+    let s_out = server_respond_deterministic_mlkem1024_p384(c_init.view_of(), s_mlkem_m, s_p384_d) catch {
+        e => { c_eph.wipe(); fail e }
+    }
+    let s_reply = s_out.s_reply.clone()
+    assert s_reply.len() == 1665
+    let s_reply_h = std.crypto.sha256(s_reply.view_of())
+    assert s_reply_h == from_hex("7b7acedea3c95826b61f3a6c24206ae58a5a073083fa293848b676b150fb0cef")
+
+    let ServerKexOutput { s_reply: _, shared_secret: s_secret } = move s_out
+    defer { s_secret.wipe() }
+    let c_secret = c_eph.finish(s_reply.view_of())?
+    defer { c_secret.wipe() }
+
+    // Expected values from independent Python script tools/gen_kex_transcripts.py.
+    let want_k = from_hex("88f7b0f36fd0c98ca64c99191e199f631e541c0f4f76f1e256fe50a5223d8a24d97bda088d2e702e52ee58ee932c9706")
+    let want_h = from_hex("51866b4433812c510bd3141e845be1b5423740de9aea584ace19a863f22e8e2336ade02f4c47b0d964039f357fd34819")
+    let want_iv_c2s = from_hex("52222cc2d6c92c6a987b6992")
+    let want_iv_s2c = from_hex("ce346f8427e331342a85d55c")
+    let want_key_c2s = from_hex("27e79ea396b9eff3079c1a4a64d7e6a91ce5857471a49dfe638cac13c3761187")
+    let want_key_s2c = from_hex("c87bbad1b5955caf1650fa6f8c0a83647c3d9c08306b648ca8daa9e5d7126d0f")
+
+    assert c_secret.expose_bytes() == want_k.view_of()
+    assert s_secret.expose_bytes() == want_k.view_of()
+
+    let h = compute_exchange_hash(
+        .Mlkem1024Nistp384Sha384,
+        v_c,
+        v_s,
+        i_c.view_of(),
+        i_s.view_of(),
+        k_s,
+        c_init.view_of(),
+        s_reply.view_of(),
+        c_secret,
+    )
+    assert h == want_h
+
+    let keys = derive_session_keys(.Mlkem1024Nistp384Sha384, c_secret, h.view_of(), h.view_of())
+    assert keys.iv_c2s.expose_bytes() == want_iv_c2s.view_of()
+    assert keys.iv_s2c.expose_bytes() == want_iv_s2c.view_of()
+    assert keys.key_c2s.expose_bytes() == want_key_c2s.view_of()
+    assert keys.key_s2c.expose_bytes() == want_key_s2c.view_of()
+
+    keys.wipe()
+}
+
+test "fixed RFC 10042 transcript: mlkem768x25519-sha256 matches tools/gen_kex_transcripts.py" {
+    let v_c = std.bytes.of_str("SSH-2.0-noshor_0.1.0")
+    let v_s = std.bytes.of_str("SSH-2.0-noshor_0.1.0")
+    let i_c = Vec.with_capacity<u8>(33)
+    i_c.push(20)
+    for b in 1..33 {
+        i_c.push(b.to_u8())
+    }
+    let i_s = Vec.with_capacity<u8>(33)
+    i_s.push(20)
+    for b in 33..65 {
+        i_s.push(b.to_u8())
+    }
+    let k_s = std.bytes.of_str("test-host-key-blob-fixed-transcript")
+
+    let c_mlkem_seed: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        c_mlkem_seed[i] = ((i * 5 + 11) & 0xff).to_u8()
+    }
+    let c_x_sk: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        c_x_sk[i] = ((i * 19 + 7) & 0xff).to_u8()
+    }
+    let s_mlkem_m: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s_mlkem_m[i] = ((i * 23 + 3) & 0xff).to_u8()
+    }
+    let s_x_sk: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        s_x_sk[i] = ((i * 29 + 13) & 0xff).to_u8()
+    }
+
+    let c_eph = ClientEphemeral.from_seeds_mlkem768_x25519(c_mlkem_seed, c_x_sk)
+    let c_init = c_eph.c_init().to_vec()
+    assert c_init.len() == 1216
+    assert std.crypto.sha256(c_init.view_of()) == from_hex("c458f451572785ef42d8fd156190346701dff9003915b469c7913da72e6792ea")
+
+    let s_out = server_respond_deterministic_mlkem768_x25519(c_init.view_of(), s_mlkem_m, s_x_sk) catch {
+        e => { c_eph.wipe(); fail e }
+    }
+    let s_reply = s_out.s_reply.clone()
+    assert s_reply.len() == 1120
+    assert std.crypto.sha256(s_reply.view_of()) == from_hex("7d577198619c9a757703b67e4af351d6787a01b044e2efd2e1d495e8fc0663e0")
+
+    let ServerKexOutput { s_reply: _, shared_secret: s_secret } = move s_out
+    defer { s_secret.wipe() }
+    let c_secret = c_eph.finish(s_reply.view_of())?
+    defer { c_secret.wipe() }
+
+    let want_k = from_hex("2570a9e343d942d6a895d57ca74b12538a3e0b3edb208e40e7b381231a8bb31a")
+    let want_h = from_hex("d9386b2eca503c102aa33ce351f17018a0b67c35da48709178909494dc00dfa7")
+    let want_iv_c2s = from_hex("9b954f7b4218a2c9de032d0c")
+    let want_iv_s2c = from_hex("b63f07c5e4559f370e0380ab")
+    let want_key_c2s = from_hex("abd157a7b9028ac38179c16cfadf4944a5d9dc60b83263673c9451c71772db0b")
+    let want_key_s2c = from_hex("a06f437696fb063824f08b598d4820f4c2af52fea020b2e19aa6ba2b6406e1ff")
+
+    assert c_secret.expose_bytes() == want_k.view_of()
+    assert s_secret.expose_bytes() == want_k.view_of()
+
+    let h = compute_exchange_hash(
+        .Mlkem768X25519Sha256,
+        v_c,
+        v_s,
+        i_c.view_of(),
+        i_s.view_of(),
+        k_s,
+        c_init.view_of(),
+        s_reply.view_of(),
+        c_secret,
+    )
+    assert h == want_h
+
+    let keys = derive_session_keys(.Mlkem768X25519Sha256, c_secret, h.view_of(), h.view_of())
+    assert keys.iv_c2s.expose_bytes() == want_iv_c2s.view_of()
+    assert keys.iv_s2c.expose_bytes() == want_iv_s2c.view_of()
+    assert keys.key_c2s.expose_bytes() == want_key_c2s.view_of()
+    assert keys.key_s2c.expose_bytes() == want_key_s2c.view_of()
+
+    keys.wipe()
+}
+
+test "RFC 10042 validation rejects bad ML-KEM ek, compressed/invalid P-384, and all-zero X25519" {
+    provide { std.sys.Random.Live } {
+    // 1. Invalid ML-KEM-1024 encapsulation key (all 0xFF -> coefficients = 4095 >= 3329).
+    let bad_c_init = Vec.with_capacity<u8>(1665)
+    for _ in 0..1568 {
+        bad_c_init.push(0xff)
+    }
+    bad_c_init.push(0x04)
+    for _ in 0..96 {
+        bad_c_init.push(0x01)
+    }
+    match (try server_respond(.Mlkem1024Nistp384Sha384, bad_c_init.view_of())) {
+        .Ok(o) => { o.wipe(); assert false }
+        .Err(_) => {}
+    }
+
+    // 2. Compressed P-384 point (prefix 0x02) must be rejected.
+    let eph = ClientEphemeral.generate(.Mlkem1024Nistp384Sha384)?
+    let bad_p384 = eph.c_init().to_vec()
+    bad_p384[1568] = 0x02
+    match (try server_respond(.Mlkem1024Nistp384Sha384, bad_p384.view_of())) {
+        .Ok(o) => { o.wipe(); eph.wipe(); assert false }
+        .Err(_) => {}
+    }
+    eph.wipe()
+
+    // 3. Low-order all-zero X25519 public key must be rejected by both server and client.
+    let eph768 = ClientEphemeral.generate(.Mlkem768X25519Sha256)?
+    let bad_x25519 = eph768.c_init().to_vec()
+    for i in 1184..1216 {
+        bad_x25519[i] = 0
+    }
+    match (try server_respond(.Mlkem768X25519Sha256, bad_x25519.view_of())) {
+        .Ok(o) => { o.wipe(); eph768.wipe(); assert false }
+        .Err(_) => {}
+    }
+
+    // Client receiving all-zero X25519 server public key must reject.
+    let valid_s = server_respond(.Mlkem768X25519Sha256, eph768.c_init()) catch {
+        e => { eph768.wipe(); fail e }
+    }
+    let bad_reply = valid_s.s_reply.clone()
+    let ServerKexOutput { s_reply: _, shared_secret: ss } = move valid_s
+    ss.wipe()
+    for i in 1088..1120 {
+        bad_reply[i] = 0
+    }
+    match (try eph768.finish(bad_reply.view_of())) {
+        .Ok(s) => { s.wipe(); assert false }
+        .Err(_) => {}
+    }
+    }
+}
+
+test "ML-KEM wrong ciphertext silently produces wrong secret without KEM error" {
+    provide { std.sys.Random.Live } {
+    let eph = ClientEphemeral.generate(.Mlkem768X25519Sha256)?
+    let s_out = server_respond(.Mlkem768X25519Sha256, eph.c_init()) catch {
+        e => { eph.wipe(); fail e }
+    }
+    let tampered_reply = s_out.s_reply.clone()
+    let ServerKexOutput { s_reply: _, shared_secret: s_secret } = move s_out
+    defer { s_secret.wipe() }
+
+    // Flip one bit in the ML-KEM ciphertext (first byte).
+    tampered_reply[0] = tampered_reply[0] ^ 0x01
+    let c_secret = eph.finish(tampered_reply.view_of())?
+    defer { c_secret.wipe() }
+
+    // Decapsulation MUST succeed (silent implicit rejection) and produce a DIFFERENT K.
+    let same = std.crypto.ct_eq(c_secret.expose_bytes(), s_secret.expose_bytes())
+    assert !same
+    }
+}
+
+test "host key generation, fingerprints, sign, verify, and tamper rejection" {
+    provide { std.sys.Random.Live } {
+    let algs: [HostKeyAlg; 2] = [.SshMldsa87P384, .EcdsaSha2Nistp384]
+    for i in 0..2 {
+        let alg = algs[i]
+        let kp = HostKeyPair.generate(alg)?
+        defer { kp.wipe() }
+        let blob = kp.public_key_blob()?
+        let pk = decode_host_public_key(alg, blob.view_of())?
+
+        let fp = host_key_fingerprints(blob.view_of())
+        assert fp.sha256.starts_with("SHA256:")
+        assert fp.sha384.starts_with("SHA384:")
+        assert !fp.sha256.contains("=")
+        assert !fp.sha384.contains("=")
+
+        let msg = std.bytes.of_str("exchange-hash-test-message")
+        let sig = kp.sign(msg)?
+        pk.verify(msg, sig.view_of())?
+
+        // Tampered message must fail.
+        let bad_msg = std.bytes.of_str("exchange-hash-test-messagX")
+        assert (try pk.verify(bad_msg, sig.view_of())).is_err()
+
+        // Tampered signature must fail.
+        let bad_sig = sig.clone()
+        let last = bad_sig.len() - 1
+        bad_sig[last] = bad_sig[last] ^ 0x01
+        assert (try pk.verify(msg, bad_sig.view_of())).is_err()
+
+        // Wrong expected algorithm must fail.
+        let other: HostKeyAlg = match (alg) {
+            .SshMldsa87P384 => .EcdsaSha2Nistp384
+            .EcdsaSha2Nistp384 => .SshMldsa87P384
+        }
+        assert (try decode_host_public_key(other, blob.view_of())).is_err()
+    }
+    }
+}
+
+test "kex and hostkey parser fuzzing never traps" {
+    verify.property(verify.TrialOptions { seed: 701, trials: 300, name: "kexinit_fuzz" }) { mut t =>
+        let raw = t.bytes(512)
+        let _ = (try decode_kexinit(raw)).is_ok()
+        true
+    }
+
+    verify.property(verify.TrialOptions { seed: 702, trials: 300, name: "hybrid_msg_fuzz" }) { mut t =>
+        let raw = t.bytes(2048)
+        let _ = (try decode_hybrid_init(.Mlkem1024Nistp384Sha384, raw)).is_ok()
+        let _ = (try decode_hybrid_init(.Mlkem768X25519Sha256, raw)).is_ok()
+        let _ = (try decode_hybrid_reply(.Mlkem1024Nistp384Sha384, raw)).is_ok()
+        let _ = (try decode_hybrid_reply(.Mlkem768X25519Sha256, raw)).is_ok()
+        true
+    }
+
+    verify.property(verify.TrialOptions { seed: 703, trials: 300, name: "hostkey_decode_fuzz" }) { mut t =>
+        let raw = t.bytes(512)
+        let _ = (try decode_host_public_key(.SshMldsa87P384, raw)).is_ok()
+        let _ = (try decode_host_public_key(.EcdsaSha2Nistp384, raw)).is_ok()
+        true
+    }
+}

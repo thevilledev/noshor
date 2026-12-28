@@ -1,6 +1,54 @@
 Lock {
   deps: [
     LockedDep {
+      name: "composite"
+      url: "https://github.com/thevilledev/blood-pq.git"
+      version: "0.1.0"
+      commit: "70619e25f5559ffe7a419652ea6a3488c100e585"
+      hash: "blake3:5c48adbce5cc26e9db5056728daf0187f13935f49eea5f435bcfa8fa9c76b860"
+      path: "composite"
+      deps: ["mldsa", "p384"]
+      caps: [.Fs, .Random]
+    }
+    LockedDep {
+      name: "mldsa"
+      url: "https://github.com/thevilledev/blood-pq.git"
+      version: "0.1.0"
+      commit: "70619e25f5559ffe7a419652ea6a3488c100e585"
+      hash: "blake3:55406112d93f9acea5b9e6e63d81ef98718a1e4117c0ef3186276949cfba3ebc"
+      path: "mldsa"
+      caps: [.Random]
+    }
+    LockedDep {
+      name: "mlkem"
+      url: "https://github.com/thevilledev/blood-pq.git"
+      version: "0.1.0"
+      commit: "70619e25f5559ffe7a419652ea6a3488c100e585"
+      hash: "blake3:55bf8899d7fe6b46b14a9534add5c835a14a489fc9d10735502f5f69be2b55f9"
+      path: "mlkem"
+      caps: [.Random]
+    }
+    LockedDep {
+      name: "p384"
+      url: "https://github.com/thevilledev/blood-pq.git"
+      version: "0.1.0"
+      commit: "70619e25f5559ffe7a419652ea6a3488c100e585"
+      hash: "blake3:6c2a1aecfcef33259fcb5e5f94411760e3f5c3e358969a58f8cfb81be651b47c"
+      path: "p384"
+      deps: ["tls"]
+      caps: [.Fs, .Random]
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

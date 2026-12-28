@@ -1,0 +1,435 @@
+/// Thin outer-layer `noshor probe` implementation (TCP + DNS + terminal formatting).
+/// All SSH protocol logic lives in `core.session` (pure sans-I/O).
+namespace noshor
+
+/// Parsed CLI options for `noshor probe`.
+pub struct ProbeOptions {
+    pub host: str
+    pub port: u16
+    pub strict: bool
+    pub json: bool
+}
+
+/// Parses `u16` port string (1..=65535).
+priv fn parse_port(s: str) -> Option<u16> {
+    if (s.len() == 0 || s.len() > 5) {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 0x30 || b > 0x39) {
+            return .None
+        }
+        val = val * 10 + (b - 0x30).to_u64()
+    }
+    if (val == 0 || val > 65535) {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+/// Splits optional `HOST:PORT` or `[IPv6]:PORT` syntax when no explicit `-p` was given.
+priv fn split_host_port(raw: str, default_port: u16) -> Option<(str, u16)> {
+    if (raw.len() == 0) {
+        return .None
+    }
+    // Bracketed IPv6: `[::1]:2222` or `[::1]`
+    if (raw.byte(0) == 0x5b) {
+        let close_idx: u64 = 0
+        let found_close = for i in 1..raw.len() {
+            if (raw.byte(i) == 0x5d) {
+                close_idx = i
+                break true
+            }
+        } else {
+            false
+        }
+        if (!found_close || close_idx <= 1) {
+            return .None
+        }
+        let host = raw[1..close_idx].clone()
+        if (close_idx + 1 == raw.len()) {
+            return .Some((move host, default_port))
+        }
+        if (raw.byte(close_idx + 1) == 0x3a) {
+            let p = parse_port(raw[(close_idx + 2)..raw.len()])
+            return match (p) {
+                .Some(port) => .Some((move host, port))
+                .None => .None
+            }
+        }
+        return .None
+    }
+    // Count colons: if exactly 1, treat as `host:port`; if 0 or >1 (bare IPv6), keep as host.
+    let colons: u64 = 0
+    let colon_pos: u64 = 0
+    for i in 0..raw.len() {
+        if (raw.byte(i) == 0x3a) {
+            colons += 1
+            colon_pos = i
+        }
+    }
+    if (colons == 1) {
+        if (colon_pos == 0) {
+            return .None
+        }
+        let host = raw[0..colon_pos].clone()
+        let p = parse_port(raw[(colon_pos + 1)..raw.len()])
+        return match (p) {
+            .Some(port) => .Some((move host, port))
+            .None => .None
+        }
+    }
+    .Some((raw.clone(), default_port))
+}
+
+/// Parses arguments after `probe`.
+pub fn parse_probe_args(args: [str]) -> Option<ProbeOptions> {
+    let strict = false
+    let json = false
+    let explicit_port: Option<u16> = .None
+    let host_arg: Option<str> = .None
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--strict") {
+            strict = true
+            i += 1
+        } else if (a == "--json") {
+            json = true
+            i += 1
+        } else if (a == "-p" || a == "--port") {
+            if (i + 1 >= args.len()) {
+                return .None
+            }
+            let p = parse_port(args[i + 1])
+            match (p) {
+                .Some(port) => explicit_port = .Some(port)
+                .None => return .None
+            }
+            i += 2
+        } else if (a.starts_with("-")) {
+            return .None
+        } else {
+            if (host_arg is .Some(_)) {
+                return .None
+            }
+            host_arg = .Some(a.clone())
+            i += 1
+        }
+    }
+
+    let raw_host = match (move host_arg) {
+        .Some(h) => h
+        .None => return .None
+    }
+
+    let (host, port) = match (explicit_port) {
+        .Some(p) => (move raw_host, p)
+        .None => {
+            match (split_host_port(raw_host, 22)) {
+                .Some(hp) => hp
+                .None => return .None
+            }
+        }
+    }
+    .Some(ProbeOptions {
+        host: move host
+        port: port
+        strict: strict
+        json: json
+    })
+}
+
+/// Escapes a string as a JSON string literal (including quotes).
+priv fn json_str(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == 0x22) {
+            out.push("\\\"")
+        } else if (b == 0x5c) {
+            out.push("\\\\")
+        } else if (b == 0x0a) {
+            out.push("\\n")
+        } else if (b == 0x0d) {
+            out.push("\\r")
+        } else if (b == 0x09) {
+            out.push("\\t")
+        } else if (b >= 0x20 && b < 0x7f) {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if (i > 0) {
+            out.push(",")
+        }
+        out.push(json_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Pads `s` on the right with spaces to at least `width` bytes.
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while (out.len() < width) {
+        out.push(" ")
+    }
+    out
+}
+
+/// Computes the human-readable `result` line for a successful probe.
+priv fn format_probe_result_line(info: core.session.HostKeyInfo) -> str {
+    let has_1024 = info.kex == .Mlkem1024Nistp384Sha384
+    let has_mldsa = info.host_key_alg == .SshMldsa87P384
+    if (has_1024 && has_mldsa) {
+        return "ready for noshor (including --strict)."
+    }
+    if (!has_1024 && has_mldsa) {
+        return "ready for noshor. --strict needs ML-KEM-1024, which this server does not offer."
+    }
+    if (has_1024 && !has_mldsa) {
+        return "ready for noshor (host identity is classical ECDSA P-384). --strict needs ssh-mldsa87-p384, which this server does not offer."
+    }
+    "ready for noshor (host identity is classical ECDSA P-384). --strict needs ML-KEM-1024 and ssh-mldsa87-p384, which this server does not offer."
+}
+
+/// Formats the successful probe output in text or JSON format.
+pub fn format_probe_success(opts: ProbeOptions, info: core.session.HostKeyInfo) -> str {
+    let kex_name = info.kex.wire_name()
+    let kex_status = "post-quantum"
+    let hk_name = info.host_key_alg.wire_name()
+    let hk_status = if (info.host_key_alg.is_post_quantum()) { "post-quantum" } else { "classical" }
+    let strict_ready = info.kex == .Mlkem1024Nistp384Sha384 && info.host_key_alg == .SshMldsa87P384
+    let result_line = format_probe_result_line(info)
+
+    if (opts.json) {
+        let j_host = json_str(opts.host)
+        let j_banner = json_str(info.server_banner)
+        let j_kex = json_str(kex_name)
+        let j_kex_st = json_str(kex_status)
+        let j_hk = json_str(hk_name)
+        let j_hk_st = json_str(hk_status)
+        let j_fp256 = json_str(info.fingerprints.sha256)
+        let j_fp384 = json_str(info.fingerprints.sha384)
+        let j_res = json_str(result_line)
+        let sk_bool = if (info.strict_kex) { "true" } else { "false" }
+        let sr_bool = if (strict_ready) { "true" } else { "false" }
+        return "{\"ok\":true,\"host\":$j_host,\"port\":${opts.port},\"banner\":$j_banner,\"strict_kex\":$sk_bool,\"key_exchange\":{\"algorithm\":$j_kex,\"status\":$j_kex_st},\"host_key\":{\"algorithm\":$j_hk,\"status\":$j_hk_st,\"sha256\":$j_fp256,\"sha384\":$j_fp384,\"trusted\":false},\"cipher\":{\"algorithm\":\"aes256-gcm@openssh.com\",\"status\":\"ok\"},\"strict_ready\":$sr_bool,\"result\":$j_res}\n"
+    }
+
+    let kex_col = pad_right(kex_name, 26)
+    let hk_col = pad_right(hk_name, 26)
+    let cipher_col = pad_right("aes256-gcm", 26)
+    let out = ""
+    out.push("key exchange   $kex_col$kex_status\n")
+    out.push("host key       $hk_col$hk_status\n")
+    out.push("cipher         ${cipher_col}ok\n")
+    out.push("fingerprint    ${info.fingerprints.sha256}\n")
+    out.push("fingerprint    ${info.fingerprints.sha384}\n")
+    out.push("trust          host key is not trusted yet\n")
+    out.push("result         $result_line\n")
+    out
+}
+
+/// Formats a probe failure in text or JSON format.
+priv fn format_probe_failure(
+    opts: ProbeOptions,
+    err_msg: str,
+    client_offered: [str],
+    server_offered: [str],
+) -> str {
+    if (opts.json) {
+        let j_host = json_str(opts.host)
+        let j_err = json_str(err_msg)
+        let j_co = json_str_array(client_offered)
+        let j_so = json_str_array(server_offered)
+        return "{\"ok\":false,\"host\":$j_host,\"port\":${opts.port},\"error\":$j_err,\"client_offered\":$j_co,\"server_offered\":$j_so}\n"
+    }
+    "noshor probe: $err_msg\n"
+}
+
+/// Resolves `host:port` to a `SocketAddr` (literal IPv4, literal IPv6, or DNS lookup).
+priv fn resolve_target(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    match (try std.sys.Ipv4Addr.parse(host)) {
+        .Ok(ip4) => return .Some(.V4 { ip: ip4, port: port })
+        .Err(_) => {}
+    }
+    match (try std.sys.Ipv6Addr.parse(host)) {
+        .Ok(ip6) => return .Some(.V6 { ip: ip6, port: port })
+        .Err(_) => {}
+    }
+    let addrs = match (try std.sys.Dns.resolve(host)) {
+        .Ok(list) => list
+        .Err(_) => return .None
+    }
+    for i in 0..addrs.len() {
+        match (try std.sys.Ipv4Addr.parse(addrs[i])) {
+            .Ok(ip4) => return .Some(.V4 { ip: ip4, port: port })
+            .Err(_) => {}
+        }
+        match (try std.sys.Ipv6Addr.parse(addrs[i])) {
+            .Ok(ip6) => return .Some(.V6 { ip: ip6, port: port })
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Formats a `core.session.Error` into an actionable user message and optional offered lists.
+priv fn describe_session_error(err: core.session.Error) -> (str, Vec<str>, Vec<str>) {
+    match (err) {
+        .NegotiationFailed { err: ne } => {
+            (ne.message.clone(), ne.client_offered.clone(), ne.server_offered.clone())
+        }
+        .PeerDisconnected { reason: _, description } => {
+            ("server disconnected: $description", Vec.new<str>(), Vec.new<str>())
+        }
+        .BannerFailed { .. } => {
+            ("invalid or unsupported SSH-2.0 server banner", Vec.new<str>(), Vec.new<str>())
+        }
+        .PacketFailed { .. } => {
+            ("SSH packet framing or strict key exchange violation", Vec.new<str>(), Vec.new<str>())
+        }
+        .HybridFailed { .. } => {
+            ("RFC 10042 hybrid key exchange validation failed", Vec.new<str>(), Vec.new<str>())
+        }
+        .HostKeyFailed { .. } => {
+            ("server host key or signature verification failed", Vec.new<str>(), Vec.new<str>())
+        }
+        _ => ("SSH handshake failed", Vec.new<str>(), Vec.new<str>())
+    }
+}
+
+/// Writes a probe failure to stdout (JSON) or stderr (text) and returns exit code 1.
+priv fn emit_probe_failure(
+    opts: ProbeOptions,
+    err_msg: str,
+    client_offered: [str],
+    server_offered: [str],
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = format_probe_failure(opts, err_msg, client_offered, server_offered)
+    if (opts.json) {
+        std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+    } else {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
+    }
+    1
+}
+
+/// Executes `noshor probe`. Returns exit code 0 only if the handshake and host signature succeeded.
+pub fn run_probe(opts: ProbeOptions) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let addr = match (resolve_target(opts.host, opts.port)) {
+        .Some(a) => a
+        .None => return emit_probe_failure(opts, "could not resolve host '${opts.host}'", [], [])?
+    }
+
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd = match (try std.sys.Net.connect(addr, .Some(timeout))) {
+        .Ok(f) => f
+        .Err(_) => return emit_probe_failure(opts, "failed to connect to ${opts.host}:${opts.port}", [], [])?
+    }
+    defer {
+        let _closed = match (try std.sys.Net.close(move fd)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+
+    let policy = if (opts.strict) {
+        core.kex.Policy.strict()
+    } else {
+        core.kex.Policy.default()
+    }
+    let session = match (try core.session.Session.new_client(VERSION, policy)) {
+        .Ok(s) => s
+        .Err(_) => return emit_probe_failure(opts, "failed to initialize SSH client session", [], [])?
+    }
+    defer {
+        session.wipe()
+    }
+
+    let out = std.bytes.Bytes.new()
+    if ((try session.start(mut out)).is_err()) {
+        return emit_probe_failure(opts, "failed to start SSH banner exchange", [], [])?
+    }
+    if (out.len() > 0) {
+        if ((try std.sys.Net.send(fd, out.view_of())).is_err()) {
+            return emit_probe_failure(opts, "failed to send SSH banner", [], [])?
+        }
+        out.clear()
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let total_reads: u64 = 0
+    while (total_reads < 128) {
+        total_reads += 1
+        rx.clear()
+        let n = match (try std.sys.Net.recv_upto(fd, mut rx, 16384)) {
+            .Ok(got) => got
+            .Err(_) => return emit_probe_failure(opts, "connection read error during SSH handshake", [], [])?
+        }
+        if (n == 0) {
+            return emit_probe_failure(opts, "server closed connection before key exchange completed", [], [])?
+        }
+
+        let res = match (try session.feed(rx.view_of(), mut out)) {
+            .Ok(r) => r
+            .Err(e) => {
+                // Flush any DISCONNECT packet queued by session before returning error.
+                if (out.len() > 0) {
+                    let _sent = match (try std.sys.Net.send(fd, out.view_of())) {
+                        .Ok(_) => true
+                        .Err(_) => false
+                    }
+                    out.clear()
+                }
+                let (emsg, co, so) = describe_session_error(e)
+                return emit_probe_failure(opts, emsg, co.view_of(), so.view_of())?
+            }
+        }
+
+        // Flush any outbound handshake packets (KEXINIT, HYBRID_INIT).
+        if (out.len() > 0) {
+            if ((try std.sys.Net.send(fd, out.view_of())).is_err()) {
+                return emit_probe_failure(opts, "failed to send SSH handshake packet", [], [])?
+            }
+            out.clear()
+        }
+
+        // Check if host key verification succeeded!
+        for i in 0..res.events.len() {
+            if (res.events[i] is .HostKeyVerify { info }) {
+                // Disconnect cleanly WITHOUT sending NEWKEYS or any login request.
+                let _rej = match (try session.reject_host_key(.ByApplication, "noshor probe complete", mut out)) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                if (out.len() > 0) {
+                    let _sent = match (try std.sys.Net.send(fd, out.view_of())) {
+                        .Ok(_) => true
+                        .Err(_) => false
+                    }
+                    out.clear()
+                }
+                let rendered = format_probe_success(opts, info)
+                std.sys.Stdio.write_out(std.bytes.of_str(rendered))?
+                return 0
+            }
+        }
+    }
+
+    emit_probe_failure(opts, "handshake did not complete within read limit", [], [])?
+}
