@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 760" width="920" height="760" role="img" aria-label="noshor SSH-2.0 handshake sequence diagram">
+  <defs>
+    <marker id="arrow-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-l" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 10 1 L 0 5 L 10 9 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="arrow-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-bl" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 10 1 L 0 5 L 10 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <style>
+    .bg { fill: #0f172a; }
+    .card { fill: #1e293b; stroke: #334155; stroke-width: 1.2; rx: 8; }
+    .phase-bg { fill: #172033; stroke: #273449; stroke-width: 1; rx: 6; }
+    .gate-bg { fill: #2a1f16; stroke: #f59e0b; stroke-width: 1.5; rx: 6; }
+    .enc-bg { fill: #10261f; stroke: #10b981; stroke-width: 1.2; rx: 6; }
+    .title { font: 700 18px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #f8fafc; }
+    .subtitle { font: 400 12px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #94a3b8; }
+    .actor { font: 700 14px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #f8fafc; text-anchor: middle; }
+    .actor-sub { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; text-anchor: middle; }
+    .phase { font: 700 11px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #64748b; letter-spacing: 0.06em; }
+    .msg { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e2e8f0; text-anchor: middle; }
+    .detail { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; text-anchor: middle; }
+    .gate-title { font: 700 12px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #fbbf24; }
+    .gate-text { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #fde68a; }
+    .enc-title { font: 700 11px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #34d399; letter-spacing: 0.06em; }
+    .lifeline { stroke: #334155; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .line-r { stroke: #38bdf8; stroke-width: 1.8; marker-end: url(#arrow-r); }
+    .line-l { stroke: #a78bfa; stroke-width: 1.8; marker-start: url(#arrow-l); }
+    .line-both { stroke: #34d399; stroke-width: 1.8; marker-start: url(#arrow-bl); marker-end: url(#arrow-b); }
+  </style>
+
+  <!-- Background -->
+  <rect class="bg" width="920" height="760" rx="10"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="title">noshor SSH-2.0 Handshake &amp; Session Flow</text>
+  <text x="32" y="57" class="subtitle">Strict KEX · RFC 10042 ML-KEM hybrid KEX · Host-key approval gate before NEWKEYS · RFC 8308 EXT_INFO · Public-key auth · AES-256-GCM</text>
+
+  <!-- Actor boxes -->
+  <rect class="card" x="95" y="76" width="230" height="48"/>
+  <text x="210" y="97" class="actor">Client (noshor)</text>
+  <text x="210" y="114" class="actor-sub">trust store + key / ssh-agent</text>
+
+  <rect class="card" x="595" y="76" width="230" height="48"/>
+  <text x="710" y="97" class="actor">Server</text>
+  <text x="710" y="114" class="actor-sub">noshor serve / OpenSSH 10.7</text>
+
+  <!-- Lifelines -->
+  <line class="lifeline" x1="210" y1="124" x2="210" y2="732"/>
+  <line class="lifeline" x1="710" y1="124" x2="710" y2="732"/>
+
+  <!-- Phase 1: Banner & Strict KEX -->
+  <rect class="phase-bg" x="28" y="138" width="864" height="106"/>
+  <text x="42" y="156" class="phase">1. BANNER &amp; STRICT KEX NEGOTIATION (CLEARTEXT)</text>
+
+  <text x="460" y="176" class="msg">SSH-2.0-noshor_0.1.0  &lt;--&gt;  SSH-2.0-...</text>
+  <line class="line-both" x1="216" y1="184" x2="704" y2="184"/>
+
+  <text x="460" y="207" class="msg">SSH_MSG_KEXINIT (seq 0)  &lt;--&gt;  SSH_MSG_KEXINIT (seq 0)</text>
+  <line class="line-both" x1="216" y1="215" x2="704" y2="215"/>
+  <text x="460" y="233" class="detail">kex: mlkem1024nistp384-sha384, mlkem768x25519-sha256 + ext-info-* + kex-strict-* · cipher: aes256-gcm@openssh.com · comp: none</text>
+
+  <!-- Phase 2: Hybrid KEX -->
+  <rect class="phase-bg" x="28" y="256" width="864" height="104"/>
+  <text x="42" y="274" class="phase">2. ML-KEM HYBRID KEY EXCHANGE (RFC 10042 — NO NON-KEX PACKETS ALLOWED)</text>
+
+  <text x="460" y="294" class="msg">SSH_MSG_KEX_HYBRID_INIT (30): C_INIT = C_PK2 (ML-KEM ek) || C_PK1 (P-384 / X25519 pk)</text>
+  <line class="line-r" x1="216" y1="302" x2="704" y2="302"/>
+
+  <text x="460" y="330" class="msg">SSH_MSG_KEX_HYBRID_REPLY (31): K_S || S_REPLY (ML-KEM ct || pk) || sig_H</text>
+  <line class="line-l" x1="216" y1="338" x2="704" y2="338"/>
+  <text x="460" y="353" class="detail">K = HASH(K_PQ || K_CL) encoded as SSH string · exchange hash H binds banners, KEXINITs, K_S, C_INIT, S_REPLY, K</text>
+
+  <!-- Phase 3: Host-Key Approval Gate -->
+  <rect class="gate-bg" x="52" y="372" width="540" height="72"/>
+  <text x="68" y="392" class="gate-title">3. HOST-KEY APPROVAL GATE (BEFORE NEWKEYS — NO TOFU)</text>
+  <text x="68" y="411" class="gate-text">1. Verify sig_H over H (ssh-mldsa87-p384: both ML-DSA-87 + P-384; or ecdsa-sha2-nistp384)</text>
+  <text x="68" y="429" class="gate-text">2. Match K_S in local trust store (ct_eq); unknown or changed key -&gt; DISCONNECT, never sends NEWKEYS</text>
+
+  <!-- Phase 4: NEWKEYS & EXT_INFO -->
+  <rect class="enc-bg" x="28" y="456" width="864" height="272"/>
+  <text x="42" y="475" class="enc-title">4. KEY ACTIVATION, EXT_INFO, PUBLIC-KEY AUTH &amp; ENCRYPTED CHANNELS (AES-256-GCM)</text>
+
+  <text x="460" y="497" class="msg">SSH_MSG_NEWKEYS (21)  &lt;--&gt;  SSH_MSG_NEWKEYS (21)</text>
+  <line class="line-both" x1="216" y1="505" x2="704" y2="505"/>
+  <text x="460" y="520" class="detail">strict KEX resets send/recv seq to 0 · activate aes256-gcm@openssh.com (12B IV, 4B AAD length, 16B tag)</text>
+
+  <text x="460" y="544" class="msg">SSH_MSG_EXT_INFO (7): server-sig-algs = ssh-mldsa87-p384,ecdsa-sha2-nistp384</text>
+  <line class="line-l" x1="216" y1="552" x2="704" y2="552"/>
+
+  <text x="460" y="578" class="msg">SSH_MSG_SERVICE_REQUEST ("ssh-userauth")  --&gt;  SSH_MSG_SERVICE_ACCEPT</text>
+  <line class="line-both" x1="216" y1="586" x2="704" y2="586"/>
+
+  <text x="460" y="612" class="msg">SSH_MSG_USERAUTH_REQUEST ("publickey", key_blob, sig over session_id)</text>
+  <line class="line-r" x1="216" y1="620" x2="704" y2="620"/>
+
+  <text x="460" y="646" class="msg">SSH_MSG_USERAUTH_SUCCESS (52)   [passwords rejected; pre-auth channels disconnected]</text>
+  <line class="line-l" x1="216" y1="654" x2="704" y2="654"/>
+
+  <text x="460" y="684" class="msg">SSH_MSG_CHANNEL_OPEN ("session")  ·  pty-req / shell / exec / subsystem ("sftp")</text>
+  <line class="line-both" x1="216" y1="692" x2="704" y2="692"/>
+  <text x="460" y="712" class="detail">SSH_MSG_CHANNEL_DATA / EXTENDED_DATA · automatic hybrid rekey at 1 GiB, 1 h, or 2^31 packets</text>
+</svg>

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 560" width="1040" height="560" role="img" aria-label="Real noshor terminal session against OpenSSH 10.7">
+  <style>
+    .frame { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; rx: 10; }
+    .bar { fill: #161b22; }
+    .bar-line { stroke: #30363d; stroke-width: 1; }
+    .title { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8b949e; text-anchor: middle; }
+    .txt { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e6edf3; white-space: pre; }
+    .prompt { fill: #3fb950; font-weight: 700; }
+    .cmd { fill: #f0f6fc; font-weight: 600; }
+    .dim { fill: #8b949e; }
+    .pq { fill: #58a6ff; }
+    .ok { fill: #3fb950; }
+    .warn { fill: #d29922; }
+  </style>
+
+  <rect class="frame" x="1" y="1" width="1038" height="558"/>
+  <path class="bar" d="M 11 1.5 H 1029 A 9.5 9.5 0 0 1 1038.5 11 V 34 H 1.5 V 11 A 9.5 9.5 0 0 1 11 1.5 Z"/>
+  <line class="bar-line" x1="1" y1="34" x2="1039" y2="34"/>
+
+  <!-- Window controls -->
+  <circle cx="22" cy="18" r="5.5" fill="#f85149"/>
+  <circle cx="40" cy="18" r="5.5" fill="#d29922"/>
+  <circle cx="58" cy="18" r="5.5" fill="#3fb950"/>
+  <text x="520" y="22" class="title">noshor 0.1.0 -&gt; OpenSSH 10.7 (captured from live loopback run)</text>
+
+  <!-- Terminal lines -->
+  <g class="txt" xml:space="preserve" transform="translate(20, 58)">
+    <text y="0"><tspan class="prompt">$</tspan> <tspan class="cmd">noshor probe -p 2222 server.example</tspan></text>
+    <text y="20">key exchange   mlkem768x25519-sha256     <tspan class="pq">post-quantum</tspan></text>
+    <text y="38">host key       ssh-mldsa87-p384          <tspan class="pq">post-quantum</tspan></text>
+    <text y="56">cipher         aes256-gcm                <tspan class="ok">ok</tspan></text>
+    <text y="74">fingerprint    <tspan class="dim">SHA256:XDyiI2HmU87UtFUQetZX8TOXohlHcp2WkFaj7W+v4Q4</tspan></text>
+    <text y="92">fingerprint    <tspan class="dim">SHA384:9MhmsBSuUbTF8cWuRW21Ewbj+8jat7kGuw917jLgd0SIq7Njv0ci+a6NpjtJmfqO</tspan></text>
+    <text y="110">trust          <tspan class="warn">host key is not trusted yet</tspan></text>
+    <text y="128">result         ready for noshor. --strict needs ML-KEM-1024, which this server does not offer.</text>
+
+    <text y="160"><tspan class="prompt">$</tspan> <tspan class="cmd">noshor trust add -p 2222 server.example --fingerprint SHA256:XDyiI2HmU87UtFUQetZX8TOXohlHcp2WkFaj7W+v4Q4</tspan></text>
+    <text y="180"><tspan class="ok">trusted:</tspan> [server.example]:2222 ssh-mldsa87-p384 (<tspan class="pq">post-quantum</tspan>)</text>
+    <text y="198">  fingerprint:   <tspan class="dim">SHA256:XDyiI2HmU87UtFUQetZX8TOXohlHcp2WkFaj7W+v4Q4</tspan></text>
+    <text y="216">  fingerprint:   <tspan class="dim">SHA384:9MhmsBSuUbTF8cWuRW21Ewbj+8jat7kGuw917jLgd0SIq7Njv0ci+a6NpjtJmfqO</tspan></text>
+    <text y="234">  store:         <tspan class="dim">~/.config/noshor/known_hosts</tspan></text>
+
+    <text y="266"><tspan class="prompt">$</tspan> <tspan class="cmd">noshor -v -p 2222 -i ~/.config/noshor/id_mldsa alice@server.example uname -srm</tspan></text>
+    <text y="286" class="dim">noshor: connecting to server.example:2222 (alias 'server.example')</text>
+    <text y="304">noshor: host key trusted: ssh-mldsa87-p384 [<tspan class="pq">post-quantum hybrid</tspan>] SHA256:XDyiI2HmU87UtFUQetZX8TOXohlHcp2WkFaj7W+v4Q4</text>
+    <text y="322">noshor: negotiated kex=mlkem768x25519-sha256 [<tspan class="pq">post-quantum hybrid</tspan>] host_key=ssh-mldsa87-p384 [<tspan class="pq">post-quantum hybrid</tspan>] cipher=aes256-gcm@openssh.com compression=none</text>
+    <text y="340" class="dim">noshor: authenticating user='alice' via key file key=ssh-mldsa87-p384 [post-quantum hybrid] SHA256:nmqwwvdRBQ8bhY7tC52cs0Ev9juPZv79fxvUjJ7Djqc</text>
+    <text y="358" class="ok">noshor: authenticated user='alice'</text>
+    <text y="376" class="dim">noshor: session channel opened (local=0 remote=0)</text>
+    <text y="394" class="cmd">Linux 6.8.0-1060-aws x86_64</text>
+    <text y="412" class="dim">noshor: remote exit-status 0</text>
+
+    <text y="444"><tspan class="prompt">$</tspan> <tspan class="cmd">noshor cp -p 2222 -i ~/.config/noshor/id_mldsa hello.txt alice@server.example:/tmp/hello.txt</tspan></text>
+    <text y="464">hello.txt  23/23 bytes (100%)</text>
+  </g>
+</svg>
