@@ -14,23 +14,23 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NOSHOR_BIN="${NOSHOR_BIN:-/tmp/noshor-release-algcheck}"
-OWNED_BIN=0
-
-if [[ ! -x "$NOSHOR_BIN" ]]; then
-    echo "Building release noshor binary for algorithm allowlist check..."
-    (cd "$REPO_ROOT" && blood build noshor.main -o "$NOSHOR_BIN" --release --frozen)
-    OWNED_BIN=1
-fi
-
 TMP="$(mktemp -d /tmp/noshor-algcheck.XXXXXX)"
 cleanup() {
     rm -rf "$TMP"
-    if [[ "$OWNED_BIN" -eq 1 ]]; then
-        rm -f "$NOSHOR_BIN"
-    fi
 }
 trap cleanup EXIT
+
+if [[ -n "${NOSHOR_BIN:-}" ]]; then
+    NOSHOR_BIN="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$NOSHOR_BIN")"
+    if [[ ! -x "$NOSHOR_BIN" ]]; then
+        echo "ERROR: NOSHOR_BIN is not an executable file: $NOSHOR_BIN" >&2
+        exit 1
+    fi
+else
+    NOSHOR_BIN="$TMP/noshor-release-algcheck"
+    echo "Building release noshor binary for algorithm allowlist check..."
+    (cd "$REPO_ROOT" && blood build noshor.main -o "$NOSHOR_BIN" --release --frozen)
+fi
 
 python3 - "$NOSHOR_BIN" "$TMP" <<'PY'
 import os
