@@ -1,0 +1,10 @@
+namespace noshor
+
+test "noshor version formats a valid SSH-2.0 banner" {
+    let banner = core.transport.format_banner(VERSION)?
+    assert banner == "SSH-2.0-noshor_0.1.0\r\n"
+    let r = core.transport.BannerReader.new(false)
+    let step = r.step(std.bytes.of_str(banner))?
+    let .Some(parsed) = step.banner else { assert false; return }
+    assert parsed.software == "noshor_0.1.0"
+}

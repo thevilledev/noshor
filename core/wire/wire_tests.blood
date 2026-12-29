@@ -1,0 +1,266 @@
+namespace core.wire
+
+priv fn hex_val(c: u8) -> u8 {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10
+    }
+    0
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while (i + 1 < s.len()) {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+test "wire primitives round trip and RFC 4251 section 5 boolean" {
+    let out = std.bytes.Bytes.new()
+    write_byte(mut out, 0xab)
+    write_bool(mut out, false)
+    write_bool(mut out, true)
+    write_u32(mut out, 0x0102_0304)
+    write_u64(mut out, 0x0102_0304_0506_0708)
+    write_string_str(mut out, "noshor")?
+    let raw = out.view_of()
+
+    // Writer must only emit 0 and 1 for booleans.
+    assert raw[1] == 0
+    assert raw[2] == 1
+
+    let c = Cursor.new()
+    assert c.read_byte(raw)? == 0xab
+    assert c.read_bool(raw)? == false
+    assert c.read_bool(raw)? == true
+    assert c.read_u32(raw)? == 0x0102_0304
+    assert c.read_u64(raw)? == 0x0102_0304_0506_0708
+    assert c.read_string_utf8(raw, 64)? == "noshor"
+    c.finish(raw)?
+
+    // RFC 4251 §5: any non-zero boolean byte MUST be interpreted as TRUE.
+    let nz: [u8; 2] = [0x00, 0x7f]
+    let c2 = Cursor.new()
+    assert c2.read_bool(nz)? == false
+    assert c2.read_bool(nz)? == true
+    c2.finish(nz)?
+}
+
+test "wire rejects trailing bytes and every truncation boundary" {
+    let out = std.bytes.Bytes.new()
+    write_u32(mut out, 42)
+    write_string_str(mut out, "hello")?
+    let full = out.view_of()
+
+    // Truncated at every byte boundary 0..full.len() must fail without trapping.
+    for cut in 0..full.len() {
+        let prefix = full[0..cut]
+        let c = Cursor.new()
+        let res = try {
+            let _ = c.read_u32(prefix)?
+            let _ = c.read_string_utf8(prefix, 64)?
+            c.finish(prefix)?
+        }
+        assert res.is_err()
+    }
+
+    // Trailing byte must fail finish() with TrailingBytes.
+    out.push_byte(0x00)
+    let with_extra = out.view_of()
+    let c3 = Cursor.new()
+    assert c3.read_u32(with_extra)? == 42
+    assert c3.read_string_utf8(with_extra, 64)? == "hello"
+    let got = try {
+        c3.finish(with_extra)?
+        Error.UnexpectedEof
+    } catch {
+        e => e
+    }
+    assert got == .TrailingBytes
+}
+
+test "wire string enforces max_len before allocation" {
+    // Claim length 0x7fff_ffff with only 4 bytes in buffer.
+    let hostile: [u8; 4] = [0x7f, 0xff, 0xff, 0xff]
+    let c = Cursor.new()
+    let err = try {
+        let _ = c.read_string_bytes(hostile, 1024)?
+        Error.UnexpectedEof
+    } catch {
+        e => e
+    }
+    assert err == .LengthExceeded
+}
+
+test "wire name-list valid and invalid cases" {
+    let out = std.bytes.Bytes.new()
+    write_name_list(mut out, [])?
+    write_name_list(mut out, ["mlkem1024nistp384-sha384", "mlkem768x25519-sha256"])?
+    let raw = out.view_of()
+
+    let c = Cursor.new()
+    let empty = c.read_name_list(raw, MAX_NAME_LIST_LEN, MAX_NAME_LIST_COUNT)?
+    assert empty.len() == 0
+    let list = c.read_name_list(raw, MAX_NAME_LIST_LEN, MAX_NAME_LIST_COUNT)?
+    assert list.len() == 2
+    assert list[0] == "mlkem1024nistp384-sha384"
+    assert list[1] == "mlkem768x25519-sha256"
+    c.finish(raw)?
+
+    // Reject leading comma, trailing comma, empty element, space, NUL, and count cap.
+    let bad_inputs: Vec<str> = [",a", "a,", "a,,b", "a b", "a\x00b"]
+    for i in 0..bad_inputs.len() {
+        let b = std.bytes.Bytes.new()
+        write_string_str(mut b, bad_inputs[i])?
+        let rc = Cursor.new()
+        let err = try {
+            let _ = rc.read_name_list(b.view_of(), 256, 16)?
+            Error.UnexpectedEof
+        } catch {
+            e => e
+        }
+        assert err == .InvalidNameList
+    }
+
+    // Count cap enforced.
+    let b2 = std.bytes.Bytes.new()
+    write_string_str(mut b2, "a,b,c")?
+    let rc2 = Cursor.new()
+    let err2 = try {
+        let _ = rc2.read_name_list(b2.view_of(), 256, 2)?
+        Error.UnexpectedEof
+    } catch {
+        e => e
+    }
+    assert err2 == .LengthExceeded
+}
+
+test "wire mpint RFC 4251 section 5 examples and canonical rejection" {
+    // RFC 4251 §5 examples:
+    // 0 -> 00 00 00 00
+    // 9a378f9b2e332a7 -> 00 00 00 08 09 a3 78 f9 b2 e3 32 a7
+    // 0x80 -> 00 00 00 02 00 80
+    // -0x1234 -> 00 00 00 02 ed cc
+    // -0xdeadbeef -> 00 00 00 05 ff 21 52 41 11
+    let z = from_hex("00000000")
+    let c0 = Cursor.new()
+    assert c0.read_mpint_raw(z, 64)?.len() == 0
+    c0.finish(z)?
+
+    let pos1 = from_hex("0000000809a378f9b2e332a7")
+    let c1 = Cursor.new()
+    assert c1.read_mpint_unsigned(pos1, 64)? == from_hex("09a378f9b2e332a7")
+    c1.finish(pos1)?
+
+    let pos80 = from_hex("000000020080")
+    let c2 = Cursor.new()
+    assert c2.read_mpint_positive(pos80, 64)? == from_hex("80")
+    c2.finish(pos80)?
+
+    let neg1 = from_hex("00000002edcc")
+    let c3 = Cursor.new()
+    assert c3.read_mpint_raw(neg1, 64)? == from_hex("edcc")
+    c3.finish(neg1)?
+    let c3u = Cursor.new()
+    let neg_err = try {
+        let _ = c3u.read_mpint_unsigned(neg1, 64)?
+        Error.UnexpectedEof
+    } catch {
+        e => e
+    }
+    assert neg_err == .NegativeMpint
+
+    let neg2 = from_hex("00000005ff21524111")
+    let c4 = Cursor.new()
+    assert c4.read_mpint_raw(neg2, 64)? == from_hex("ff21524111")
+    c4.finish(neg2)?
+
+    // Encode unsigned 0x00, 0x00_80, 0x00_00_7f canonically.
+    let enc = std.bytes.Bytes.new()
+    write_mpint_unsigned(mut enc, from_hex("0000"))?
+    write_mpint_unsigned(mut enc, from_hex("0080"))?
+    write_mpint_unsigned(mut enc, from_hex("00007f"))?
+    assert enc.view_of() == from_hex("00000000000000020080000000017f")
+
+    // Non-canonical encodings MUST be rejected:
+    // 00 (zero with length 1), 00 7f (unnecessary leading zero), ff 80 (unnecessary leading 0xff).
+    let bads: Vec<Vec<u8>> = [
+        from_hex("0000000100"),
+        from_hex("00000002007f"),
+        from_hex("00000002ff80"),
+    ]
+    for i in 0..bads.len() {
+        let cb = Cursor.new()
+        let err = try {
+            let _ = cb.read_mpint_raw(bads[i], 64)?
+            Error.UnexpectedEof
+        } catch {
+            e => e
+        }
+        assert err == .InvalidMpint
+    }
+}
+
+test "wire property round trip and parser fuzzing" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 300, name: "wire_roundtrip" }) { mut t =>
+        let b = t.draw<u8>()
+        let fl = t.bool()
+        let u32v = t.draw<u32>()
+        let u64v = t.draw<u64>()
+        let payload = t.bytes(128)
+        let mag = t.bytes(64)
+
+        let out = std.bytes.Bytes.new()
+        write_byte(mut out, b)
+        write_bool(mut out, fl)
+        write_u32(mut out, u32v)
+        write_u64(mut out, u64v)
+        let res = try {
+            write_string_bytes(mut out, payload)?
+            write_mpint_unsigned(mut out, mag)?
+            let raw = out.view_of()
+            let c = Cursor.new()
+            let rb = c.read_byte(raw)?
+            let rfl = c.read_bool(raw)?
+            let ru32 = c.read_u32(raw)?
+            let ru64 = c.read_u64(raw)?
+            let rstr = c.read_string_bytes(raw, 256)?
+            let rmag = c.read_mpint_unsigned(raw, 128)?
+            c.finish(raw)?
+            // Expected stripped magnitude.
+            let start: u64 = 0
+            while (start < mag.len() && mag[start] == 0) {
+                start += 1
+            }
+            let want_mag = mag.slice(start, mag.len())
+            rb == b && rfl == fl && ru32 == u32v && ru64 == u64v && rstr == payload && rmag == want_mag
+        }
+        res.ok() ?? false
+    }
+
+    // Fuzz Cursor methods with arbitrary untrusted bytes: must never trap or hang.
+    verify.property(verify.TrialOptions { seed: 202, trials: 500, name: "wire_fuzz" }) { mut t =>
+        let raw = t.bytes(256)
+        let c1 = Cursor.new()
+        let _ = (try c1.read_string_bytes(raw, 256)).is_ok()
+        let c2 = Cursor.new()
+        let _ = (try c2.read_name_list(raw, 256, 32)).is_ok()
+        let c3 = Cursor.new()
+        let _ = (try c3.read_mpint_raw(raw, 256)).is_ok()
+        let c4 = Cursor.new()
+        let _ = (try c4.read_mpint_unsigned(raw, 256)).is_ok()
+        let c5 = Cursor.new()
+        let _ = (try c5.read_string_utf8(raw, 256)).is_ok()
+        true
+    }
+}

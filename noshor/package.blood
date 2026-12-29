@@ -1,0 +1,9 @@
+Package {
+    name: "noshor"
+    version: "0.1.0"
+    entry: "noshor.main"
+    caps: [.Stdio, .Env]
+    deps: [
+        Dep { name: "core" }
+    ]
+}

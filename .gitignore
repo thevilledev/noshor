@@ -1,0 +1,7 @@
+/.blood/
+/noshor/noshor
+/noshor-bin
+*.o
+*.a
+*.so
+*.dylib

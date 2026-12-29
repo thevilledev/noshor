@@ -1,0 +1,210 @@
+namespace core.seal
+
+priv fn hex_val(c: u8) -> u8 {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10
+    }
+    0
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() / 2)
+    let i: u64 = 0
+    while (i + 1 < s.len()) {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn check_gcm_vector(key_hex: str, iv_hex: str, aad_hex: str, pt_hex: str, ct_hex: str, tag_hex: str) -> bool {
+    let key = from_hex(key_hex)
+    let iv = from_hex(iv_hex)
+    let aad = from_hex(aad_hex)
+    let pt = from_hex(pt_hex)
+    let want_ct = from_hex(ct_hex)
+    let want_tag = from_hex(tag_hex)
+    let want_sealed = std.bytes.Bytes.new()
+    want_sealed.push_bytes(want_ct)
+    want_sealed.push_bytes(want_tag)
+
+    let sealed = std.bytes.Bytes.new()
+    let opened = std.bytes.Bytes.new()
+    let res = try {
+        aes256_gcm_seal(key, iv, aad, pt, mut sealed)?
+        if (sealed.view_of() != want_sealed.view_of()) {
+            return false
+        }
+        aes256_gcm_open(key, iv, aad, sealed.view_of(), mut opened)?
+        opened.view_of() == pt.view_of()
+    }
+    res.ok() ?? false
+}
+
+test "seal published NIST SP 800-38D AES-256-GCM test cases 13 to 16" {
+    // McGrew & Viega / NIST GCM Test Case 13 (empty PT, empty AAD).
+    assert check_gcm_vector(
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000",
+        "",
+        "",
+        "",
+        "530f8afbc74536b9a963b4f1c4cb738b",
+    )
+
+    // Test Case 14 (16-byte zero PT, empty AAD).
+    assert check_gcm_vector(
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000",
+        "",
+        "00000000000000000000000000000000",
+        "cea7403d4d606b6e074ec5d3baf39d18",
+        "d0d1c8a799996bf0265b98b5d48ab919",
+    )
+
+    // Test Case 15 (64-byte PT, empty AAD).
+    assert check_gcm_vector(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        "cafebabefacedbaddecaf888",
+        "",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+        "b094dac5d93471bdec1a502270e3cc6c",
+    )
+
+    // Test Case 16 (60-byte PT, 20-byte AAD).
+    assert check_gcm_vector(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        "cafebabefacedbaddecaf888",
+        "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        "76fc6ece0f4e1768cddf8853bb2d551b",
+    )
+}
+
+test "seal rejects non-256-bit keys and non-12-byte IVs" {
+    let key16 = Vec.filled<u8>(16, 0x11)
+    let key32 = Vec.filled<u8>(32, 0x22)
+    let iv12 = Vec.filled<u8>(12, 0x33)
+    let iv8 = Vec.filled<u8>(8, 0x44)
+
+    let err_k = try {
+        let s = SealState.new(key16, iv12)?
+        s.wipe()
+        Error.AuthFailed
+    } catch {
+        e => e
+    }
+    assert err_k == .InvalidKeyLength
+
+    let err_iv = try {
+        let s = SealState.new(key32, iv8)?
+        s.wipe()
+        Error.AuthFailed
+    } catch {
+        e => e
+    }
+    assert err_iv == .InvalidIvLength
+}
+
+test "seal nonce counter wraps mod 2^64 and refuses before repeat" {
+    let key = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    // Initial IV with fixed = deadbeef, counter = 0xffff_ffff_ffff_fffe (2 before wrap).
+    let iv = from_hex("deadbeeffffffffffffffffe")
+    let se = SealState.new_with_limit(key, iv, 3)?
+    defer { se.wipe() }
+    let op = OpenState.new_with_limit(key, iv, 3)?
+    defer { op.wipe() }
+
+    assert std.text.show(se) == "<SealState:REDACTED>"
+    assert std.text.show(op) == "<OpenState:REDACTED>"
+
+    let plain = Vec.filled<u8>(16, 0x5a)
+    for i in 0..3 {
+        let wire = std.bytes.Bytes.new()
+        se.seal_packet(plain, mut wire)?
+        let wv = wire.view_of()
+        assert wv.len() == 4 + 16 + 16
+        // Verify plaintext packet_length AAD is 0x00000010.
+        assert wv[0] == 0 && wv[1] == 0 && wv[2] == 0 && wv[3] == 16
+        let hdr: [u8; 4] = [wv[0], wv[1], wv[2], wv[3]]
+        let pt = std.bytes.Bytes.new()
+        op.open_packet(hdr, wv[4..wv.len()], mut pt)?
+        assert pt.view_of() == plain.view_of()
+        let _ = i
+    }
+
+    // Counter wrapped: fffe -> ffff -> 0000 -> 0001.
+    assert se.counter() == 1
+    assert op.counter() == 1
+    assert se.invocations() == 3
+    assert op.invocations() == 3
+
+    // 4th invocation MUST be refused before limit is exceeded (both SealState and OpenState).
+    let extra = std.bytes.Bytes.new()
+    let err = try {
+        se.seal_packet(plain, mut extra)?
+        Error.AuthFailed
+    } catch {
+        e => e
+    }
+    assert err == .NonceLimitReached
+    assert se.is_poisoned()
+    assert extra.len() == 0
+
+    let op_extra = std.bytes.Bytes.new()
+    let dummy_hdr: [u8; 4] = [0, 0, 0, 16]
+    let dummy_ct = Vec.filled<u8>(32, 0x00)
+    let op_err = try {
+        op.open_packet(dummy_hdr, dummy_ct, mut op_extra)?
+        Error.AuthFailed
+    } catch {
+        e => e
+    }
+    assert op_err == .NonceLimitReached
+    assert op.is_poisoned()
+    assert op_extra.len() == 0
+}
+
+test "seal flips every single bit in length, ciphertext, and tag without releasing plaintext" {
+    let key = from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let iv = from_hex("cafebabefacedbaddecaf888")
+    let se = SealState.new(key, iv)?
+    defer { se.wipe() }
+    let plain = Vec.filled<u8>(32, 0x42)
+    let wire = std.bytes.Bytes.new()
+    se.seal_packet(plain, mut wire)?
+
+    let orig = wire.view_of()
+    assert orig.len() == 4 + 32 + 16
+
+    // Flip every bit across all 52 bytes (4B length AAD + 32B ciphertext + 16B tag).
+    for byte_idx in 0..orig.len() {
+        for bit_idx in 0..8 {
+            let mutated = Vec.with_capacity<u8>(orig.len())
+            for k in 0..orig.len() {
+                mutated.push(orig[k])
+            }
+            let mask = (1u8 << bit_idx.to_u8())
+            mutated[byte_idx] = mutated[byte_idx] ^ mask
+
+            let op = OpenState.new(key, iv)?
+            let hdr: [u8; 4] = [mutated[0], mutated[1], mutated[2], mutated[3]]
+            let out = std.bytes.Bytes.new()
+            let res = try op.open_packet(hdr, mutated.view_of()[4..mutated.len()], mut out)
+            assert res.is_err()
+            assert out.len() == 0
+            assert op.is_poisoned()
+            op.wipe()
+        }
+    }
+}

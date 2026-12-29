@@ -1,0 +1,151 @@
+namespace core.transport
+
+/// Soft rekey byte limit per direction: 1 GiB = 2^30 bytes (`docs/spec.md` §6, KEX-12).
+pub const REKEY_SOFT_BYTES: u64 = 1_073_741_824
+
+/// Soft rekey time limit since last `NEWKEYS`: 1 hour = 3600 seconds (`docs/spec.md` §6, KEX-12).
+pub const REKEY_SOFT_SECS: u64 = 3_600
+
+/// Soft rekey packet limit per direction: 2^31 packets (RFC 4344 §3.1; `docs/spec.md` §6, KEX-12).
+pub const REKEY_SOFT_PACKETS: u64 = 2_147_483_648
+
+/// Hard disconnect byte ceiling per direction: 2 GiB = 2^31 bytes (`docs/spec.md` §6, KEX-12).
+pub const REKEY_HARD_BYTES: u64 = 2_147_483_648
+
+/// Hard disconnect packet ceiling per direction: 2^31 + 2^16 packets (`docs/spec.md` §6, KEX-12).
+pub const REKEY_HARD_PACKETS: u64 = 2_147_549_184
+
+/// Hard disconnect stall ceiling: 60 seconds after soft trigger without completing `NEWKEYS`
+/// (`docs/spec.md` §6, KEX-12).
+pub const REKEY_HARD_STALL_SECS: u64 = 60
+
+/// Rekey policy evaluation outcome (`docs/spec.md` §6, KEX-12).
+@derive(Copy, Eq, Show)
+pub enum RekeyStatus {
+    Ok
+    SoftTrigger
+    HardLimitExceeded
+}
+
+/// Saturating `u64` addition so untrusted/long-running counters can never overflow or trap.
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if (std.u64.MAX - a < b) {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Monotonic elapsed seconds (`0` if clock did not advance).
+priv fn elapsed_secs(now_secs: u64, since_secs: u64) -> u64 {
+    if (now_secs <= since_secs) {
+        0
+    } else {
+        now_secs - since_secs
+    }
+}
+
+/// Pure sans-I/O rekey counter state for both directions (`docs/spec.md` §6, KEX-12).
+/// Callers pass monotonic timestamps in seconds (`now_secs`).
+@derive(Copy, Eq, Show)
+pub struct RekeyTracker {
+    send_bytes: u64
+    send_packets: u64
+    recv_bytes: u64
+    recv_packets: u64
+    last_newkeys_secs: u64
+    soft_triggered_at: Option<u64>
+    send_rekeyed: bool
+    recv_rekeyed: bool
+}
+
+/// Creates a new `RekeyTracker` anchored at monotonic timestamp `now_secs`.
+pub fn RekeyTracker.new(now_secs: u64) -> RekeyTracker {
+    RekeyTracker {
+        send_bytes: 0
+        send_packets: 0
+        recv_bytes: 0
+        recv_packets: 0
+        last_newkeys_secs: now_secs
+        soft_triggered_at: .None
+        send_rekeyed: false
+        recv_rekeyed: false
+    }
+}
+
+pub fn RekeyTracker.send_bytes(t: RekeyTracker) -> u64 { t.send_bytes }
+pub fn RekeyTracker.send_packets(t: RekeyTracker) -> u64 { t.send_packets }
+pub fn RekeyTracker.recv_bytes(t: RekeyTracker) -> u64 { t.recv_bytes }
+pub fn RekeyTracker.recv_packets(t: RekeyTracker) -> u64 { t.recv_packets }
+
+/// Evaluates soft and hard rekey limits at monotonic timestamp `now_secs` (`docs/spec.md` §6, KEX-12).
+pub fn RekeyTracker.check(mut t: RekeyTracker, now_secs: u64) -> RekeyStatus {
+    let hard_vol = t.send_bytes >= REKEY_HARD_BYTES
+        || t.recv_bytes >= REKEY_HARD_BYTES
+        || t.send_packets >= REKEY_HARD_PACKETS
+        || t.recv_packets >= REKEY_HARD_PACKETS
+    if (hard_vol) {
+        return .HardLimitExceeded
+    }
+
+    if (t.soft_triggered_at is .Some(triggered_at)) {
+        if (elapsed_secs(now_secs, triggered_at) >= REKEY_HARD_STALL_SECS) {
+            return .HardLimitExceeded
+        }
+        return .SoftTrigger
+    }
+
+    let soft_hit = t.send_bytes >= REKEY_SOFT_BYTES
+        || t.recv_bytes >= REKEY_SOFT_BYTES
+        || t.send_packets >= REKEY_SOFT_PACKETS
+        || t.recv_packets >= REKEY_SOFT_PACKETS
+        || elapsed_secs(now_secs, t.last_newkeys_secs) >= REKEY_SOFT_SECS
+    if (soft_hit) {
+        t.soft_triggered_at = .Some(now_secs)
+        return .SoftTrigger
+    }
+
+    .Ok
+}
+
+/// Records one sent packet of `wire_bytes` and evaluates rekey limits.
+pub fn RekeyTracker.record_send(mut t: RekeyTracker, wire_bytes: u64, now_secs: u64) -> RekeyStatus {
+    t.send_bytes = sat_add(t.send_bytes, wire_bytes)
+    t.send_packets = sat_add(t.send_packets, 1)
+    t.check(now_secs)
+}
+
+/// Records one received packet of `wire_bytes` and evaluates rekey limits.
+pub fn RekeyTracker.record_recv(mut t: RekeyTracker, wire_bytes: u64, now_secs: u64) -> RekeyStatus {
+    t.recv_bytes = sat_add(t.recv_bytes, wire_bytes)
+    t.recv_packets = sat_add(t.recv_packets, 1)
+    t.check(now_secs)
+}
+
+/// Resets outbound counters upon sending `SSH_MSG_NEWKEYS`.
+/// Clears the rekey stall timer once both directions have completed `NEWKEYS`.
+pub fn RekeyTracker.on_send_newkeys(mut t: RekeyTracker, now_secs: u64) {
+    t.send_bytes = 0
+    t.send_packets = 0
+    t.send_rekeyed = true
+    if (t.recv_rekeyed) {
+        t.last_newkeys_secs = now_secs
+        t.soft_triggered_at = .None
+        t.send_rekeyed = false
+        t.recv_rekeyed = false
+    }
+}
+
+/// Resets inbound counters upon receiving `SSH_MSG_NEWKEYS`.
+/// Clears the rekey stall timer once both directions have completed `NEWKEYS`.
+pub fn RekeyTracker.on_recv_newkeys(mut t: RekeyTracker, now_secs: u64) {
+    t.recv_bytes = 0
+    t.recv_packets = 0
+    t.recv_rekeyed = true
+    if (t.send_rekeyed) {
+        t.last_newkeys_secs = now_secs
+        t.soft_triggered_at = .None
+        t.send_rekeyed = false
+        t.recv_rekeyed = false
+    }
+}
