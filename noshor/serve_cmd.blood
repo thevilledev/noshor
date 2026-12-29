@@ -236,9 +236,7 @@ priv fn signal_number_to_ssh_name(sig: u32) -> str {
     if (sig == 6) { return "ABRT" }
     if (sig == 8) { return "FPE" }
     if (sig == 9) { return "KILL" }
-    if (sig == 10) { return "USR1" }
     if (sig == 11) { return "SEGV" }
-    if (sig == 12) { return "USR2" }
     if (sig == 13) { return "PIPE" }
     if (sig == 14) { return "ALRM" }
     if (sig == 15) { return "TERM" }
