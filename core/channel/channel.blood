@@ -1,0 +1,823 @@
+/// Pure sans-I/O RFC 4254 SSH channel multiplexer and flow-control engine.
+///
+/// - Backed by `std.SecureMap` (`SEC-4`) for channel IDs referenced by peer packets.
+/// - Enforces strict limits on open channels, per-channel and total outbound buffered bytes,
+///   control packet queue length, and inbound receive window (`TRANS-2`).
+/// - Slow readers naturally apply backpressure: `SSH_MSG_CHANNEL_WINDOW_ADJUST` is only
+///   emitted when the application acknowledges consumed inbound bytes via `consume_rx`.
+/// - Overflow-safe window arithmetic: rejects any `WINDOW_ADJUST` that would overflow `u32`
+///   and rejects any `DATA`/`EXTENDED_DATA` exceeding our current local receive window.
+/// - Rekey-safe: `flush_to_session` only drains payloads while `session.is_established()`;
+///   packets remain safely queued during rekeys and resume automatically once `RekeyComplete`.
+namespace core.channel
+
+/// Default maximum simultaneous open channels (`TRANS-2`).
+pub const DEFAULT_MAX_OPEN_CHANNELS: u64 = 16
+
+/// Default initial per-channel receive window: 256 KiB.
+pub const DEFAULT_LOCAL_WINDOW: u32 = 262_144
+
+/// Default per-channel local maximum packet size: 32 KiB (RFC 4253 §6.1).
+pub const DEFAULT_LOCAL_MAX_PACKET: u32 = 32_768
+
+/// Default maximum outbound queued bytes per channel: 512 KiB.
+pub const DEFAULT_MAX_OUTBOUND_PER_CHANNEL: u64 = 524_288
+
+/// Default maximum total outbound queued bytes across all channels: 1 MiB.
+pub const DEFAULT_MAX_TOTAL_OUTBOUND: u64 = 1_048_576
+
+/// Default maximum pending control packets queued (e.g. during rekey).
+pub const DEFAULT_MAX_PENDING_CONTROL: u64 = 256
+
+/// Absolute RFC 4254 §5.2 window ceiling (`2^32 - 1`).
+pub const MAX_SSH_WINDOW: u64 = 0xffff_ffff
+
+/// Configurable resource and flow-control limits for `ChannelManager`.
+@derive(Copy, Eq, Show)
+pub struct ChannelLimits {
+    pub max_open_channels: u64
+    pub initial_local_window: u32
+    pub local_max_packet: u32
+    pub window_adjust_threshold: u32
+    pub max_outbound_per_channel: u64
+    pub max_total_outbound: u64
+    pub max_pending_control: u64
+}
+
+/// Returns the default defensive `ChannelLimits`.
+pub fn ChannelLimits.default() -> ChannelLimits {
+    ChannelLimits {
+        max_open_channels: DEFAULT_MAX_OPEN_CHANNELS
+        initial_local_window: DEFAULT_LOCAL_WINDOW
+        local_max_packet: DEFAULT_LOCAL_MAX_PACKET
+        window_adjust_threshold: DEFAULT_LOCAL_WINDOW / 2
+        max_outbound_per_channel: DEFAULT_MAX_OUTBOUND_PER_CHANNEL
+        max_total_outbound: DEFAULT_MAX_TOTAL_OUTBOUND
+        max_pending_control: DEFAULT_MAX_PENDING_CONTROL
+    }
+}
+
+/// Lifecycle phase of a single RFC 4254 channel.
+@derive(Copy, Eq, Show)
+pub enum ChannelPhase {
+    Opening
+    Open
+    Closed
+}
+
+/// Exit signal details received via `SSH_MSG_CHANNEL_REQUEST("exit-signal")`.
+@derive(Eq, Show)
+pub struct ExitSignalInfo {
+    pub signal_name: str
+    pub core_dumped: bool
+    pub error_message: str
+}
+
+/// Events emitted by `ChannelManager.on_payload`.
+@derive(Eq, Show)
+pub enum ChannelEvent {
+    Opened { local_id: u32, remote_id: u32 }
+    OpenFailed { local_id: u32, reason_code: u32, description: str }
+    Data { local_id: u32, data: Vec<u8> }
+    ExtendedData { local_id: u32, data_type: u32, data: Vec<u8> }
+    Eof { local_id: u32 }
+    Closed { local_id: u32 }
+    RequestSuccess { local_id: u32 }
+    RequestFailure { local_id: u32 }
+    ExitStatus { local_id: u32, code: u32 }
+    ExitSignal { local_id: u32, info: ExitSignalInfo }
+    GlobalRequestRejected { request_type: str }
+    IncomingChannelRejected { sender_channel: u32, channel_type: str }
+}
+
+/// Internal per-channel state.
+priv struct ChannelState {
+    local_id: u32
+    remote_id: u32
+    phase: ChannelPhase
+    local_window: u32
+    unacked_rx: u32
+    consumed_since_adjust: u32
+    remote_window: u32
+    remote_max_packet: u32
+    local_eof: bool
+    remote_eof: bool
+    local_close_sent: bool
+    remote_close_recv: bool
+    outbound: Vec<u8>
+    outbound_head: u64
+    pending_eof: bool
+    pending_close: bool
+    exit_status: Option<u32>
+    exit_signal: Option<ExitSignalInfo>
+}
+
+priv fn ChannelState.outbound_len(st: ChannelState) -> u64 {
+    if (st.outbound_head >= st.outbound.len()) {
+        0
+    } else {
+        st.outbound.len() - st.outbound_head
+    }
+}
+
+/// Pure sans-I/O RFC 4254 channel manager.
+pub struct ChannelManager {
+    limits: ChannelLimits
+    channels: std.SecureMap<u32, ChannelState>
+    channel_ids: Vec<u32>
+    next_local_id: u32
+    control_queue: Vec<Vec<u8>>
+    control_head: u64
+    total_outbound_bytes: u64
+    total_unacked_rx: u64
+}
+
+/// Creates a new `ChannelManager` with validated limits and a randomized `std.SecureMap` (`SEC-4`).
+pub fn ChannelManager.new(limits: ChannelLimits) -> ChannelManager
+    needs { std.sys.Random } fails { ChannelError }
+{
+    if (limits.max_open_channels == 0
+        || limits.initial_local_window == 0
+        || limits.local_max_packet == 0
+        || limits.local_max_packet.to_u64() > MAX_DECODE_DATA_LEN
+        || limits.max_outbound_per_channel == 0
+        || limits.max_total_outbound == 0
+        || limits.max_pending_control == 0)
+    {
+        fail .InvalidLimit
+    }
+    let ch_map = std.SecureMap.new<u32, ChannelState>() catch {
+        _ => fail .RandomFailed
+    }
+    ChannelManager {
+        limits: limits
+        channels: move ch_map
+        channel_ids: []
+        next_local_id: 0
+        control_queue: []
+        control_head: 0
+        total_outbound_bytes: 0
+        total_unacked_rx: 0
+    }
+}
+
+/// Creates a new `ChannelManager` with default defensive limits.
+pub fn ChannelManager.default() -> ChannelManager
+    needs { std.sys.Random } fails { ChannelError }
+{
+    ChannelManager.new(ChannelLimits.default())?
+}
+
+pub fn ChannelManager.open_channel_count(m: ChannelManager) -> u64 {
+    m.channels.len()
+}
+
+pub fn ChannelManager.total_outbound_buffered(m: ChannelManager) -> u64 {
+    m.total_outbound_bytes
+}
+
+pub fn ChannelManager.total_unacked_rx(m: ChannelManager) -> u64 {
+    m.total_unacked_rx
+}
+
+priv fn ChannelManager.pending_control_len(m: ChannelManager) -> u64 {
+    if (m.control_head >= m.control_queue.len()) {
+        0
+    } else {
+        m.control_queue.len() - m.control_head
+    }
+}
+
+priv fn ChannelManager.enqueue_control(mut m: ChannelManager, move pkt: Vec<u8>) fails { ChannelError } {
+    if (m.pending_control_len() >= m.limits.max_pending_control) {
+        fail .ControlQueueFull
+    }
+    m.control_queue.push(move pkt)
+}
+
+priv fn ChannelManager.pop_control(mut m: ChannelManager) -> Option<Vec<u8>> {
+    if (m.control_head >= m.control_queue.len()) {
+        return .None
+    }
+    let pkt = m.control_queue[m.control_head].clone()
+    m.control_head += 1
+    if (m.control_head >= m.control_queue.len()) {
+        m.control_queue.clear()
+        m.control_head = 0
+    } else if (m.control_head >= 64) {
+        let rest: Vec<Vec<u8>> = []
+        for i in m.control_head..m.control_queue.len() {
+            rest.push(m.control_queue[i].clone())
+        }
+        m.control_queue = move rest
+        m.control_head = 0
+    }
+    .Some(move pkt)
+}
+
+priv fn ChannelManager.remove_channel_id(mut m: ChannelManager, id: u32) {
+    let next: Vec<u32> = []
+    for i in 0..m.channel_ids.len() {
+        if (m.channel_ids[i] != id) {
+            next.push(m.channel_ids[i])
+        }
+    }
+    m.channel_ids = move next
+}
+
+priv fn ChannelManager.drop_channel(mut m: ChannelManager, id: u32) {
+    if (m.channels.remove(id) is .Some(st)) {
+        let out_rem = st.outbound_len()
+        if (m.total_outbound_bytes >= out_rem) {
+            m.total_outbound_bytes -= out_rem
+        } else {
+            m.total_outbound_bytes = 0
+        }
+        let rx_rem = st.unacked_rx.to_u64()
+        if (m.total_unacked_rx >= rx_rem) {
+            m.total_unacked_rx -= rx_rem
+        } else {
+            m.total_unacked_rx = 0
+        }
+    }
+    m.remove_channel_id(id)
+}
+
+/// Returns how many additional outbound bytes can currently be buffered for `local_id`.
+pub fn ChannelManager.outbound_space(m: ChannelManager, local_id: u32) -> u64 {
+    let .Some(st) = m.channels.get_view(local_id) else { return 0 }
+    if (st.phase != .Open || st.local_eof || st.pending_eof || st.local_close_sent || st.pending_close) {
+        return 0
+    }
+    let ch_used = st.outbound_len()
+    let ch_cap = if (ch_used >= m.limits.max_outbound_per_channel) {
+        0
+    } else {
+        m.limits.max_outbound_per_channel - ch_used
+    }
+    let tot_cap = if (m.total_outbound_bytes >= m.limits.max_total_outbound) {
+        0
+    } else {
+        m.limits.max_total_outbound - m.total_outbound_bytes
+    }
+    if (ch_cap < tot_cap) { ch_cap } else { tot_cap }
+}
+
+/// Returns true if the manager has control packets or channel data ready to send.
+pub fn ChannelManager.has_pending_outbound(m: ChannelManager) -> bool {
+    if (m.pending_control_len() > 0) {
+        return true
+    }
+    for i in 0..m.channel_ids.len() {
+        let id = m.channel_ids[i]
+        if (m.channels.get_view(id) is .Some(st)) {
+            if (st.phase == .Open) {
+                let olen = st.outbound_len()
+                if (olen > 0 && st.remote_window > 0) {
+                    return true
+                }
+                if (olen == 0 && st.pending_eof && !st.local_eof) {
+                    return true
+                }
+                if (olen == 0 && st.pending_close && !st.local_close_sent) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Opens a new RFC 4254 `"session"` channel and enqueues `SSH_MSG_CHANNEL_OPEN`.
+pub fn ChannelManager.open_session(mut m: ChannelManager) -> u32 fails { ChannelError } {
+    if (m.channels.len() >= m.limits.max_open_channels) {
+        fail .TooManyChannels
+    }
+    // Allocate a free local channel ID without trapping on wrap.
+    let local_id = m.next_local_id
+    let tries: u64 = 0
+    while (m.channels.contains(local_id)) {
+        if (local_id == 0xffff_ffffu32) {
+            local_id = 0
+        } else {
+            local_id += 1
+        }
+        tries += 1
+        if (tries > m.limits.max_open_channels + 1) {
+            fail .TooManyChannels
+        }
+    }
+    m.next_local_id = if (local_id == 0xffff_ffffu32) { 0 } else { local_id + 1 }
+
+    let pkt = encode_channel_open_session(
+        local_id,
+        m.limits.initial_local_window,
+        m.limits.local_max_packet,
+    )?
+    m.enqueue_control(move pkt)?
+
+    let st = ChannelState {
+        local_id: local_id
+        remote_id: 0
+        phase: .Opening
+        local_window: m.limits.initial_local_window
+        unacked_rx: 0
+        consumed_since_adjust: 0
+        remote_window: 0
+        remote_max_packet: 0
+        local_eof: false
+        remote_eof: false
+        local_close_sent: false
+        remote_close_recv: false
+        outbound: []
+        outbound_head: 0
+        pending_eof: false
+        pending_close: false
+        exit_status: .None
+        exit_signal: .None
+    }
+    m.channels.insert(local_id, move st)
+    m.channel_ids.push(local_id)
+    local_id
+}
+
+/// Enqueues an `SSH_MSG_CHANNEL_REQUEST` on an open channel.
+pub fn ChannelManager.send_request(
+    mut m: ChannelManager,
+    local_id: u32,
+    kind: ChannelRequestKind,
+    want_reply: bool,
+) fails { ChannelError } {
+    let .Some(st) = m.channels.get_view(local_id) else {
+        fail .UnknownChannel { channel_id: local_id }
+    }
+    if (st.phase != .Open || st.local_close_sent) {
+        fail .InvalidChannelState
+    }
+    let pkt = encode_channel_request(st.remote_id, want_reply, kind)?
+    m.enqueue_control(move pkt)?
+}
+
+/// Buffers outbound application data for `local_id`, strictly respecting per-channel and
+/// global outbound buffer limits. Returns the number of bytes accepted (may be less than
+/// `data.len()` when backpressured; returns `0` if buffer is full).
+pub fn ChannelManager.write_data(
+    mut m: ChannelManager,
+    local_id: u32,
+    data: [u8],
+) -> u64 fails { ChannelError } {
+    let .Some(st) = m.channels.remove(local_id) else {
+        fail .UnknownChannel { channel_id: local_id }
+    }
+    if (st.phase != .Open || st.local_eof || st.pending_eof || st.local_close_sent || st.pending_close) {
+        m.channels.insert(local_id, move st)
+        fail .InvalidChannelState
+    }
+    let ch_used = st.outbound_len()
+    let ch_cap = if (ch_used >= m.limits.max_outbound_per_channel) {
+        0
+    } else {
+        m.limits.max_outbound_per_channel - ch_used
+    }
+    let tot_cap = if (m.total_outbound_bytes >= m.limits.max_total_outbound) {
+        0
+    } else {
+        m.limits.max_total_outbound - m.total_outbound_bytes
+    }
+    let avail = if (ch_cap < tot_cap) { ch_cap } else { tot_cap }
+    let take = if (data.len() < avail) { data.len() } else { avail }
+    for i in 0..take {
+        st.outbound.push(data[i])
+    }
+    m.total_outbound_bytes += take
+    m.channels.insert(local_id, move st)
+    take
+}
+
+/// Marks local EOF on `local_id`; `SSH_MSG_CHANNEL_EOF` is sent once all queued outbound data drains.
+pub fn ChannelManager.send_eof(mut m: ChannelManager, local_id: u32) fails { ChannelError } {
+    let .Some(st) = m.channels.remove(local_id) else {
+        fail .UnknownChannel { channel_id: local_id }
+    }
+    if (st.phase != .Open || st.local_close_sent) {
+        m.channels.insert(local_id, move st)
+        fail .InvalidChannelState
+    }
+    st.pending_eof = true
+    m.channels.insert(local_id, move st)
+}
+
+/// Initiates closing `local_id`; `SSH_MSG_CHANNEL_CLOSE` is sent once queued outbound data drains.
+pub fn ChannelManager.close_channel(mut m: ChannelManager, local_id: u32) fails { ChannelError } {
+    let .Some(st) = m.channels.remove(local_id) else {
+        fail .UnknownChannel { channel_id: local_id }
+    }
+    if (st.phase == .Closed || st.local_close_sent) {
+        m.channels.insert(local_id, move st)
+        return
+    }
+    st.pending_close = true
+    m.channels.insert(local_id, move st)
+}
+
+/// Acknowledges that the application has consumed `bytes` of inbound data/extended-data
+/// from `local_id`. Emits `SSH_MSG_CHANNEL_WINDOW_ADJUST` only when consumed bytes reach
+/// `window_adjust_threshold` or the remaining local window is below `local_max_packet`.
+///
+/// This guarantees bounded memory even when the local reader/stdout is arbitrarily slow.
+pub fn ChannelManager.consume_rx(mut m: ChannelManager, local_id: u32, bytes: u32) fails { ChannelError } {
+    if (bytes == 0) {
+        return
+    }
+    let .Some(st) = m.channels.remove(local_id) else {
+        // Channel may already have closed and been removed; nothing to adjust.
+        return
+    }
+    let ack = if (bytes > st.unacked_rx) { st.unacked_rx } else { bytes }
+    st.unacked_rx -= ack
+    if (m.total_unacked_rx >= ack.to_u64()) {
+        m.total_unacked_rx -= ack.to_u64()
+    } else {
+        m.total_unacked_rx = 0
+    }
+
+    if (st.phase == .Open && !st.remote_eof && !st.remote_close_recv && !st.local_close_sent) {
+        let new_consumed = st.consumed_since_adjust.to_u64() + ack.to_u64()
+        let capped = if (new_consumed > MAX_SSH_WINDOW) { MAX_SSH_WINDOW } else { new_consumed }
+        st.consumed_since_adjust = capped.to_u32()
+
+        let should_send = st.consumed_since_adjust >= m.limits.window_adjust_threshold
+            || st.local_window < m.limits.local_max_packet
+        if (should_send && st.consumed_since_adjust > 0) {
+            let add = st.consumed_since_adjust
+            let sum = st.local_window.to_u64() + add.to_u64()
+            let max_allowed = m.limits.initial_local_window.to_u64()
+            let actual_add = if (sum > max_allowed) {
+                if (max_allowed > st.local_window.to_u64()) {
+                    (max_allowed - st.local_window.to_u64()).to_u32()
+                } else {
+                    0u32
+                }
+            } else {
+                add
+            }
+            if (actual_add > 0) {
+                let pkt = encode_window_adjust(st.remote_id, actual_add)
+                if ((try m.enqueue_control(move pkt)).is_ok()) {
+                    st.local_window += actual_add
+                    st.consumed_since_adjust -= actual_add
+                } else {
+                    m.channels.insert(local_id, move st)
+                    fail .ControlQueueFull
+                }
+            }
+        }
+    }
+    m.channels.insert(local_id, move st)
+}
+
+/// Processes one decoded upper-layer SSH payload from `Session.feed` (RFC 4254).
+pub fn ChannelManager.on_payload(mut m: ChannelManager, payload: [u8]) -> Vec<ChannelEvent>
+    fails { ChannelError }
+{
+    let msg = decode_message(payload)?
+    let events: Vec<ChannelEvent> = []
+
+    match (move msg) {
+        .GlobalRequest { request_type, want_reply } => {
+            if (want_reply) {
+                m.enqueue_control(encode_request_failure())?
+            }
+            events.push(.GlobalRequestRejected { request_type: move request_type })
+        }
+        .RequestSuccess { data: _ } | .RequestFailure => {
+            // Client does not issue global requests in S4; ignore cleanly.
+        }
+        .ChannelOpen { channel_type, sender_channel, initial_window: _, max_packet_size: _ } => {
+            // Client rejects all server-initiated channel opens (no agent/X11/port forwarding).
+            let rej = encode_channel_open_failure(
+                sender_channel,
+                OPEN_ADMINISTRATIVELY_PROHIBITED,
+                "incoming channels are not permitted",
+                "",
+            )?
+            m.enqueue_control(move rej)?
+            events.push(.IncomingChannelRejected {
+                sender_channel: sender_channel
+                channel_type: move channel_type
+            })
+        }
+        .ChannelOpenConfirmation { recipient_channel, sender_channel, initial_window, max_packet_size } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Opening) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            if (max_packet_size == 0) {
+                m.channels.insert(recipient_channel, move st)
+                fail .PacketTooLarge
+            }
+            let capped_pkt = if (max_packet_size.to_u64() > MAX_CHANNEL_DATA_LEN) {
+                MAX_CHANNEL_DATA_LEN.to_u32()
+            } else {
+                max_packet_size
+            }
+            st.remote_id = sender_channel
+            st.remote_window = initial_window
+            st.remote_max_packet = capped_pkt
+            st.phase = .Open
+            m.channels.insert(recipient_channel, move st)
+            events.push(.Opened { local_id: recipient_channel, remote_id: sender_channel })
+        }
+        .ChannelOpenFailure { recipient_channel, reason_code, description, language_tag: _ } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Opening) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            m.remove_channel_id(recipient_channel)
+            events.push(.OpenFailed {
+                local_id: recipient_channel
+                reason_code: reason_code
+                description: move description
+            })
+        }
+        .ChannelWindowAdjust { recipient_channel, bytes_to_add } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Open) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            let sum = st.remote_window.to_u64() + bytes_to_add.to_u64()
+            if (sum > MAX_SSH_WINDOW) {
+                m.channels.insert(recipient_channel, move st)
+                fail .WindowOverflow
+            }
+            st.remote_window = sum.to_u32()
+            m.channels.insert(recipient_channel, move st)
+        }
+        .ChannelData { recipient_channel, data } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Open || st.remote_eof || st.remote_close_recv) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            let dlen = data.len()
+            if (dlen > m.limits.local_max_packet.to_u64()) {
+                m.channels.insert(recipient_channel, move st)
+                fail .PacketTooLarge
+            }
+            if (dlen > st.local_window.to_u64()) {
+                m.channels.insert(recipient_channel, move st)
+                fail .WindowExceeded
+            }
+            st.local_window -= dlen.to_u32()
+            st.unacked_rx += dlen.to_u32()
+            m.total_unacked_rx += dlen
+            m.channels.insert(recipient_channel, move st)
+            events.push(.Data { local_id: recipient_channel, data: move data })
+        }
+        .ChannelExtendedData { recipient_channel, data_type, data } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Open || st.remote_eof || st.remote_close_recv) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            let dlen = data.len()
+            if (dlen > m.limits.local_max_packet.to_u64()) {
+                m.channels.insert(recipient_channel, move st)
+                fail .PacketTooLarge
+            }
+            if (dlen > st.local_window.to_u64()) {
+                m.channels.insert(recipient_channel, move st)
+                fail .WindowExceeded
+            }
+            st.local_window -= dlen.to_u32()
+            st.unacked_rx += dlen.to_u32()
+            m.total_unacked_rx += dlen
+            m.channels.insert(recipient_channel, move st)
+            events.push(.ExtendedData {
+                local_id: recipient_channel
+                data_type: data_type
+                data: move data
+            })
+        }
+        .ChannelEof { recipient_channel } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Open || st.remote_close_recv) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            st.remote_eof = true
+            m.channels.insert(recipient_channel, move st)
+            events.push(.Eof { local_id: recipient_channel })
+        }
+        .ChannelClose { recipient_channel } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                // Peer may race a CLOSE with our own final cleanup; unknown channel is an error.
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            let remote_id = st.remote_id
+            let already_sent_close = st.local_close_sent
+            let was_open = st.phase == .Open
+            let out_rem = st.outbound_len()
+            let rx_rem = st.unacked_rx.to_u64()
+            if (m.total_outbound_bytes >= out_rem) {
+                m.total_outbound_bytes -= out_rem
+            } else {
+                m.total_outbound_bytes = 0
+            }
+            if (m.total_unacked_rx >= rx_rem) {
+                m.total_unacked_rx -= rx_rem
+            } else {
+                m.total_unacked_rx = 0
+            }
+            m.remove_channel_id(recipient_channel)
+            if (was_open && !already_sent_close) {
+                // RFC 4254 §5.3: reply with SSH_MSG_CHANNEL_CLOSE if we have not sent one yet.
+                m.enqueue_control(encode_channel_close(remote_id))?
+            }
+            events.push(.Closed { local_id: recipient_channel })
+        }
+        .ChannelRequest { recipient_channel, want_reply, kind } => {
+            let .Some(st) = m.channels.remove(recipient_channel) else {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            if (st.phase != .Open) {
+                m.channels.insert(recipient_channel, move st)
+                fail .InvalidChannelState
+            }
+            let remote_id = st.remote_id
+            match (move kind) {
+                .ExitStatus { code } => {
+                    st.exit_status = .Some(code)
+                    m.channels.insert(recipient_channel, move st)
+                    if (want_reply) {
+                        m.enqueue_control(encode_channel_success(remote_id))?
+                    }
+                    events.push(.ExitStatus { local_id: recipient_channel, code: code })
+                }
+                .ExitSignal { signal_name, core_dumped, error_message, language_tag: _ } => {
+                    let info = ExitSignalInfo {
+                        signal_name: move signal_name
+                        core_dumped: core_dumped
+                        error_message: move error_message
+                    }
+                    st.exit_signal = .Some(ExitSignalInfo {
+                        signal_name: info.signal_name.clone()
+                        core_dumped: info.core_dumped
+                        error_message: info.error_message.clone()
+                    })
+                    m.channels.insert(recipient_channel, move st)
+                    if (want_reply) {
+                        m.enqueue_control(encode_channel_success(remote_id))?
+                    }
+                    events.push(.ExitSignal { local_id: recipient_channel, info: move info })
+                }
+                _ => {
+                    m.channels.insert(recipient_channel, move st)
+                    if (want_reply) {
+                        m.enqueue_control(encode_channel_failure(remote_id))?
+                    }
+                }
+            }
+        }
+        .ChannelSuccess { recipient_channel } => {
+            if (!m.channels.contains(recipient_channel)) {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            events.push(.RequestSuccess { local_id: recipient_channel })
+        }
+        .ChannelFailure { recipient_channel } => {
+            if (!m.channels.contains(recipient_channel)) {
+                fail .UnknownChannel { channel_id: recipient_channel }
+            }
+            events.push(.RequestFailure { local_id: recipient_channel })
+        }
+    }
+
+    events
+}
+
+/// Pops the next ready outbound SSH payload (control packet, window-bounded channel data,
+/// or deferred EOF/CLOSE). Returns `.None` if nothing can be sent right now.
+pub fn ChannelManager.pop_next_outbound(mut m: ChannelManager) -> Option<Vec<u8>> {
+    if (m.pop_control() is .Some(ctrl)) {
+        return .Some(move ctrl)
+    }
+
+    let i: u64 = 0
+    while (i < m.channel_ids.len()) {
+        let id = m.channel_ids[i]
+        let .Some(st) = m.channels.remove(id) else {
+            i += 1
+            continue
+        }
+        if (st.phase != .Open) {
+            m.channels.insert(id, move st)
+            i += 1
+            continue
+        }
+        let olen = st.outbound_len()
+        if (olen > 0 && st.remote_window > 0 && st.remote_max_packet > 0) {
+            let max_chunk = if (st.remote_window < st.remote_max_packet) {
+                st.remote_window.to_u64()
+            } else {
+                st.remote_max_packet.to_u64()
+            }
+            let send_len = if (olen < max_chunk) { olen } else { max_chunk }
+            let start = st.outbound_head
+            let end = start + send_len
+            let pkt = match (try encode_channel_data(st.remote_id, st.outbound.view_of()[start..end])) {
+                .Ok(p) => p
+                .Err(_) => {
+                    m.channels.insert(id, move st)
+                    return .None
+                }
+            }
+            st.outbound_head = end
+            st.remote_window -= send_len.to_u32()
+            if (m.total_outbound_bytes >= send_len) {
+                m.total_outbound_bytes -= send_len
+            } else {
+                m.total_outbound_bytes = 0
+            }
+            if (st.outbound_head >= st.outbound.len()) {
+                st.outbound.clear()
+                st.outbound_head = 0
+            } else if (st.outbound_head >= 65_536) {
+                let rem_len = st.outbound.len() - st.outbound_head
+                let compacted = Vec.with_capacity<u8>(rem_len)
+                for k in st.outbound_head..st.outbound.len() {
+                    compacted.push(st.outbound[k])
+                }
+                st.outbound = move compacted
+                st.outbound_head = 0
+            }
+            m.channels.insert(id, move st)
+            return .Some(move pkt)
+        }
+        if (olen == 0 && st.pending_eof && !st.local_eof) {
+            st.local_eof = true
+            st.pending_eof = false
+            let pkt = encode_channel_eof(st.remote_id)
+            m.channels.insert(id, move st)
+            return .Some(move pkt)
+        }
+        if (olen == 0 && st.pending_close && !st.local_close_sent) {
+            st.local_close_sent = true
+            st.pending_close = false
+            let pkt = encode_channel_close(st.remote_id)
+            if (st.remote_close_recv) {
+                m.remove_channel_id(id)
+            } else {
+                m.channels.insert(id, move st)
+            }
+            return .Some(move pkt)
+        }
+        m.channels.insert(id, move st)
+        i += 1
+    }
+    .None
+}
+
+/// Drains up to `max_packets` ready outbound payloads.
+pub fn ChannelManager.drain_outbound(mut m: ChannelManager, max_packets: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while (out.len() < max_packets) {
+        let .Some(pkt) = m.pop_next_outbound() else { break }
+        out.push(move pkt)
+    }
+    out
+}
+
+/// Flushes ready channel payloads into `session` while `session.is_established()`.
+/// If a soft rekey triggers mid-flush, `session.is_established()` becomes `false` and
+/// remaining packets stay buffered in `ChannelManager` until `RekeyComplete`.
+/// Returns the number of packets transmitted.
+pub fn ChannelManager.flush_to_session(
+    mut m: ChannelManager,
+    mut session: core.session.Session,
+    mut wire_out: std.bytes.Bytes,
+    max_packets: u64,
+) -> u64 needs { std.sys.Random } fails { core.session.Error } {
+    let sent: u64 = 0
+    while (sent < max_packets && session.is_established()) {
+        let .Some(pkt) = m.pop_next_outbound() else { break }
+        session.send_payload(pkt.view_of(), mut wire_out)?
+        sent += 1
+    }
+    sent
+}

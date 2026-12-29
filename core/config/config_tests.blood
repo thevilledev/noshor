@@ -1,0 +1,92 @@
+namespace core.config
+
+test "parses valid noshor config and resolves Host blocks with first-match-wins" {
+    let text = """
+# Global defaults
+Strict no
+TrustFile /tmp/known_hosts
+
+Host prod-*
+    HostName 10.0.0.10
+    User deploy
+    Port 2222
+    Strict yes
+    Agent yes
+
+Host prod-web
+    User webadmin
+    IdentityFile /tmp/id_mldsa
+
+Host *
+    User fallback
+    Port 22
+"""
+    let cfg = Config.parse(text)?
+    let r1 = cfg.resolve("prod-web")
+    assert r1.hostname == .Some("10.0.0.10")
+    assert r1.user == .Some("deploy")
+    assert r1.port == .Some(2222u16)
+    assert r1.strict == .Some(true)
+    assert r1.agent == .Some(true)
+    assert r1.identity_file == .Some("/tmp/id_mldsa")
+    assert r1.trust_file == .Some("/tmp/known_hosts")
+
+    let r2 = cfg.resolve("other")
+    assert r2.hostname == .None
+    assert r2.user == .Some("fallback")
+    assert r2.port == .Some(22u16)
+    assert r2.strict == .Some(false)
+}
+
+test "refuses OpenSSH security settings and explains them clearly" {
+    let openssh_cfg = """
+Host example
+    HostName 127.0.0.1
+    StrictHostKeyChecking no
+    ForwardAgent yes
+    PasswordAuthentication yes
+    ProxyJump bastion
+    KexAlgorithms curve25519-sha256
+    UnknownOption foo
+"""
+    let res = try Config.parse(openssh_cfg)
+    assert res.is_err()
+    match (res) {
+        .Err(.UnsupportedSettings { items }) => {
+            assert items.len() == 6
+            assert items[0].key == "StrictHostKeyChecking"
+            assert items[0].is_security_setting
+            assert items[1].key == "ForwardAgent"
+            assert items[1].is_security_setting
+            assert items[2].key == "PasswordAuthentication"
+            assert items[2].is_security_setting
+            assert items[3].key == "ProxyJump"
+            assert items[3].is_security_setting
+            assert items[4].key == "KexAlgorithms"
+            assert items[4].is_security_setting
+            assert items[5].key == "UnknownOption"
+            assert !items[5].is_security_setting
+            let msg = format_config_error("/home/u/.ssh/config", .UnsupportedSettings { items: move items })
+            assert msg.contains("StrictHostKeyChecking")
+            assert msg.contains("~/.ssh/config")
+        }
+        _ => assert false
+    }
+}
+
+test "rejects invalid port and invalid boolean values" {
+    let bad_port = try Config.parse("Port 0\n")
+    assert bad_port is .Err(.InvalidValue { .. })
+    let bad_port2 = try Config.parse("Port 70000\n")
+    assert bad_port2 is .Err(.InvalidValue { .. })
+    let bad_bool = try Config.parse("Strict maybe\n")
+    assert bad_bool is .Err(.InvalidValue { .. })
+}
+
+test "glob_match supports * and ? wildcards without recursion" {
+    assert glob_match("*", "anything")
+    assert glob_match("prod-?", "prod-1")
+    assert !glob_match("prod-?", "prod-12")
+    assert glob_match("*.example.com", "a.b.example.com")
+    assert !glob_match("*.example.com", "example.org")
+}

@@ -1,0 +1,1424 @@
+/// SSH client session command (`noshor [user@]host [command...]` and `noshor connect ...`).
+///
+/// Implements RFC 4254 interactive PTY shells and remote command execution (`exec`)
+/// on top of the sans-I/O `core.session`, `core.auth`, `core.channel`, and `core.config`
+/// modules:
+/// - Strict host-key verification via `core.trust` (never auto-trusts unknown/changed keys).
+/// - Public-key authentication only (`-i KEY` or `--agent`), wiping private keys on every exit.
+/// - Strict config parsing (`--config`, `$NOSHOR_CONFIG`, `$XDG_CONFIG_HOME/noshor/config`,
+///   `$HOME/.config/noshor/config`) refusing `~/.ssh/config` and any unsupported setting.
+/// - Seamless mid-session transport rekeys while channel data continues flowing.
+/// - Raw terminal mode with guaranteed restoration via `defer` on normal exit, errors,
+///   signals (`SIGINT`/`SIGTERM`/`SIGHUP`), escape disconnect (`~.`), and dropped connections.
+/// - `-v` diagnostics showing negotiated algorithms, fingerprints, rekeys, and PQ/classical
+///   labels without ever logging secrets or plaintext.
+namespace noshor
+
+/// Exit code for connection, transport, authentication, trust, config, or channel-open errors.
+pub const EXIT_SSH_ERROR: u8 = 255
+
+priv const TOK_SOCK: u64 = 1
+priv const TOK_STDIN: u64 = 2
+priv const TOK_SIGNAL: u64 = 3
+
+priv const PTY_POLL_TIMEOUT_NS: u64 = 50_000_000
+priv const EXEC_POLL_TIMEOUT_NS: u64 = 200_000_000
+
+/// Parsed CLI options for `noshor [options] [user@]host [command...]` / `noshor connect ...`.
+pub struct ConnectCliOptions {
+    pub host_spec: str
+    pub command: Option<str>
+    pub user: Option<str>
+    pub port: Option<u16>
+    pub identity_file: Option<str>
+    pub use_agent: Option<bool>
+    pub strict: Option<bool>
+    pub trust_file: Option<str>
+    pub config_file: Option<str>
+    pub verbose: bool
+    pub force_pty: bool
+    pub disable_pty: bool
+}
+
+/// Joins remote command arguments with single spaces (standard SSH exec convention).
+priv fn join_command_args(args: [str], start: u64) -> Option<str> {
+    if (start >= args.len()) {
+        return .None
+    }
+    let out = args[start].clone()
+    for i in (start + 1)..args.len() {
+        out.push(" ")
+        out.push(args[i])
+    }
+    .Some(move out)
+}
+
+/// Parses CLI flags and `[user@]host [command...]` for client connections.
+/// Supports `--` to disambiguate hosts named like flags or subcommands.
+pub fn parse_connect_args(args: [str]) -> Result<ConnectCliOptions, str> {
+    let user: Option<str> = .None
+    let port: Option<u16> = .None
+    let identity_file: Option<str> = .None
+    let use_agent: Option<bool> = .None
+    let strict: Option<bool> = .None
+    let trust_file: Option<str> = .None
+    let config_file: Option<str> = .None
+    let verbose = false
+    let force_pty = false
+    let disable_pty = false
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--") {
+            i += 1
+            break
+        }
+        if (a == "-v" || a == "--verbose") {
+            verbose = true
+            i += 1
+        } else if (a == "--strict") {
+            strict = .Some(true)
+            i += 1
+        } else if (a == "--agent") {
+            use_agent = .Some(true)
+            i += 1
+        } else if (a == "--no-agent") {
+            use_agent = .Some(false)
+            i += 1
+        } else if (a == "-t") {
+            force_pty = true
+            disable_pty = false
+            i += 1
+        } else if (a == "-T") {
+            disable_pty = true
+            force_pty = false
+            i += 1
+        } else if (a == "-p" || a == "--port") {
+            if (i + 1 >= args.len()) {
+                return .Err("option '$a' requires a port number")
+            }
+            let .Some(p) = parse_port(args[i + 1]) else {
+                return .Err("invalid port '${args[i + 1]}'")
+            }
+            port = .Some(p)
+            i += 2
+        } else if (a == "-l" || a == "--user") {
+            if (i + 1 >= args.len()) {
+                return .Err("option '$a' requires a username")
+            }
+            user = .Some(args[i + 1].clone())
+            i += 2
+        } else if (a == "-i" || a == "--identity") {
+            if (i + 1 >= args.len()) {
+                return .Err("option '$a' requires a key file path")
+            }
+            identity_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if (a == "--trust-file") {
+            if (i + 1 >= args.len()) {
+                return .Err("option '--trust-file' requires a file path")
+            }
+            trust_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if (a == "--config" || a == "-F") {
+            if (i + 1 >= args.len()) {
+                return .Err("option '$a' requires a config file path")
+            }
+            config_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if (a.starts_with("-")) {
+            return .Err("unknown option '$a'")
+        } else {
+            break
+        }
+    }
+
+    if (i >= args.len()) {
+        return .Err("missing target [user@]host")
+    }
+    let host_spec = args[i].clone()
+    let command = join_command_args(args, i + 1)
+
+    .Ok(ConnectCliOptions {
+        host_spec: move host_spec
+        command: move command
+        user: move user
+        port: port
+        identity_file: move identity_file
+        use_agent: use_agent
+        strict: strict
+        trust_file: move trust_file
+        config_file: move config_file
+        verbose: verbose
+        force_pty: force_pty
+        disable_pty: disable_pty
+    })
+}
+
+/// Returns true if `path` looks like an OpenSSH `~/.ssh/config` path.
+priv fn is_openssh_config_path(path: str) -> bool {
+    path.ends_with("/.ssh/config") || path == ".ssh/config"
+}
+
+/// Resolves and parses the optional `noshor` configuration file.
+/// Order: `--config FILE` > `$NOSHOR_CONFIG` > `$XDG_CONFIG_HOME/noshor/config` > `$HOME/.config/noshor/config`.
+priv fn load_client_config(explicit: Option<str>) -> Result<Option<core.config.Config>, str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let chosen: Option<(str, bool)> = .None
+    if (explicit is .Some(p)) {
+        chosen = .Some((p.clone(), true))
+    } else if (std.sys.Env.var("NOSHOR_CONFIG") is .Some(ep)) {
+        if (!ep.is_empty()) {
+            chosen = .Some((move ep, true))
+        }
+    } else {
+        if (std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg)) {
+            if (!xdg.is_empty()) {
+                let cand = "$xdg/noshor/config"
+                let ex = match (try std.sys.Fs.exists(cand)) { .Ok(b) => b, .Err(_) => false }
+                if (ex) {
+                    chosen = .Some((move cand, false))
+                }
+            }
+        }
+        if (chosen.is_none()) {
+            if (std.sys.Env.var("HOME") is .Some(home)) {
+                if (!home.is_empty()) {
+                    let cand = "$home/.config/noshor/config"
+                    let ex = match (try std.sys.Fs.exists(cand)) { .Ok(b) => b, .Err(_) => false }
+                    if (ex) {
+                        chosen = .Some((move cand, false))
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some((path, must_exist)) = chosen else {
+        return .Ok(.None)
+    }
+
+    let raw_bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(path, core.config.MAX_CONFIG_FILE_BYTES)) {
+        .Ok(b) => b
+        .Err(ioe) => {
+            if (!must_exist && ioe.kind == .NotFound) {
+                return .Ok(.None)
+            }
+            if (is_openssh_config_path(path)) {
+                return .Err("cannot read '$path' (note: noshor does not read ~/.ssh/config; use a noshor config with Host, HostName, User, Port, IdentityFile, Strict, TrustFile, Agent)")
+            }
+            return .Err("could not read config file '$path'")
+        }
+    }
+    let text = raw_bytes.to_str() catch {
+        _ => return .Err("config file '$path' is not valid UTF-8")
+    }
+    let parsed = core.config.Config.parse(text) catch {
+        e => return .Err(core.config.format_config_error(path, e))
+    }
+    if (is_openssh_config_path(path)) {
+        return .Err("refusing OpenSSH config '$path': noshor uses its own small config file (supported: Host, HostName, User, Port, IdentityFile, Strict, TrustFile, Agent)")
+    }
+    .Ok(.Some(move parsed))
+}
+
+/// Expands a leading `~/` in a config path using `$HOME`.
+priv fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if (path.starts_with("~/")) {
+        if (std.sys.Env.var("HOME") is .Some(home)) {
+            if (!home.is_empty()) {
+                return "$home${path[1..path.len()]}"
+            }
+        }
+    }
+    path.clone()
+}
+
+/// Prints a verbose diagnostic line to stderr when `verbose` is enabled.
+priv fn vlog(verbose: bool, msg: str) needs { std.sys.Stdio } {
+    if (verbose) {
+        std.sys.Stdio.eprintln("noshor: $msg")
+    }
+}
+
+/// Formats KEX algorithm security label (`post-quantum hybrid`).
+priv fn kex_security_label(kex: core.kex.KexAlg) -> str {
+    match (kex) {
+        .Mlkem1024Nistp384Sha384 => "post-quantum hybrid"
+        .Mlkem768X25519Sha256 => "post-quantum hybrid"
+    }
+}
+
+/// Formats host/user key security label (`post-quantum hybrid` vs `classical`).
+priv fn key_security_label(alg: core.kex.HostKeyAlg) -> str {
+    match (alg) {
+        .SshMldsa87P384 => "post-quantum hybrid"
+        .EcdsaSha2Nistp384 => "classical"
+    }
+}
+
+/// Safe non-owning `std.sys.Tty.winsize` wrapper for fd 0.
+priv fn query_stdin_winsize() -> std.sys.Winsize needs { std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let res = try std.sys.Tty.winsize(f)
+    let _ = std.os.into_raw(move f)
+    match (res) {
+        .Ok(ws) => {
+            if (ws.cols > 0 && ws.rows > 0) {
+                ws
+            } else {
+                std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+            }
+        }
+        .Err(_) => std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+    }
+}
+
+/// Safe non-owning `std.sys.Tty.raw_mode` wrapper for fd 0.
+priv fn enter_stdin_raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let res = try std.sys.Tty.raw_mode(f)
+    let _ = std.os.into_raw(move f)
+    match (res) {
+        .Ok(m) => .Some(m)
+        .Err(_) => .None
+    }
+}
+
+/// Safe non-owning `std.sys.Tty.restore` wrapper for fd 0.
+priv fn restore_stdin_mode(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let _restored = (try std.sys.Tty.restore(f, mode)).is_ok()
+    let _ = std.os.into_raw(move f)
+}
+
+/// Maps a local OS signal to its POSIX shell exit code (`128 + signo`).
+priv fn local_signal_exit_code(sig: std.sys.Signal) -> u8 {
+    match (sig) {
+        .Hup => 129
+        .Int => 130
+        .Quit => 131
+        .Term => 143
+        .Usr1 => 138
+        .Usr2 => 140
+    }
+}
+
+/// Flushes as many bytes as possible from `tx_wire` (starting at `tx_off`) to `raw_fd`
+/// without blocking. Returns `false` on fatal socket error.
+priv fn try_flush_socket(
+    raw_fd: i32,
+    mut tx_wire: std.bytes.Bytes,
+    mut tx_off: u64,
+) -> bool needs { std.sys.Net } {
+    while (tx_off < tx_wire.len()) {
+        let f = std.os.from_raw(raw_fd)
+        let res = try std.sys.Net.send_from(f, tx_wire, tx_off)
+        let _ = std.os.into_raw(move f)
+        match (res) {
+            .Ok(n) => {
+                if (n == 0) {
+                    return false
+                }
+                tx_off += n
+            }
+            .Err(err) => {
+                if (is_retryable(err)) {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    if (tx_off >= tx_wire.len()) {
+        tx_wire.clear()
+        tx_off = 0
+    }
+    true
+}
+
+/// Runs `noshor [options] [user@]host [command...]` or `noshor connect ...`.
+pub fn run_connect_cmd(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let cli = match (parse_connect_args(args)) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("noshor: $e")
+            std.sys.Stdio.eprintln("usage: noshor [options] [user@]host [command...]")
+            std.sys.Stdio.eprintln("       noshor connect [options] [user@]host [command...]")
+            return EXIT_SSH_ERROR
+        }
+    }
+
+    // Load optional config file (refusing ~/.ssh/config and unsupported settings).
+    let cfg_opt = match (load_client_config(cli.config_file)) {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("noshor: $e")
+            return EXIT_SSH_ERROR
+        }
+    }
+
+    // Split optional `user@alias` in host_spec.
+    let spec_user: Option<str> = .None
+    let alias = cli.host_spec.clone()
+    if (split_user_host(cli.host_spec) is .Some((u, h))) {
+        spec_user = .Some(move u)
+        alias = move h
+    }
+
+    // Resolve config block for `alias`.
+    let resolved = match (cfg_opt) {
+        .Some(cfg) => cfg.resolve(alias)
+        .None => core.config.ResolvedHostConfig.empty()
+    }
+
+    // Precedence: CLI flags > host_spec user > config > defaults.
+    let connect_host = match (resolved.hostname) {
+        .Some(h) => h.clone()
+        .None => alias.clone()
+    }
+    let port: u16 = match (cli.port) {
+        .Some(p) => p
+        .None => match (resolved.port) {
+            .Some(cp) => cp
+            .None => 22u16
+        }
+    }
+    let user = match (cli.user) {
+        .Some(u) => u.clone()
+        .None => match (spec_user) {
+            .Some(u) => u.clone()
+            .None => match (resolved.user) {
+                .Some(u) => u.clone()
+                .None => match (std.sys.Env.var("USER")) {
+                    .Some(u) => u
+                    .None => {
+                        std.sys.Stdio.eprintln("noshor: username not specified (use user@host, -l USER, or User in config)")
+                        return EXIT_SSH_ERROR
+                    }
+                }
+            }
+        }
+    }
+    let strict = match (cli.strict) {
+        .Some(b) => b
+        .None => match (resolved.strict) {
+            .Some(b) => b
+            .None => false
+        }
+    }
+    let trust_override: Option<str> = match (cli.trust_file) {
+        .Some(t) => .Some(t.clone())
+        .None => match (resolved.trust_file) {
+            .Some(t) => .Some(expand_tilde(t))
+            .None => .None
+        }
+    }
+    let identity_opt: Option<str> = match (cli.identity_file) {
+        .Some(f) => .Some(f.clone())
+        .None => match (resolved.identity_file) {
+            .Some(f) => .Some(expand_tilde(f))
+            .None => .None
+        }
+    }
+    let use_agent = match (cli.use_agent) {
+        .Some(b) => b
+        .None => match (resolved.agent) {
+            .Some(b) => b
+            .None => identity_opt.is_none()
+        }
+    }
+
+    let policy = if (strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
+
+    // Load trust store.
+    let trust_explicit = match (trust_override) {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let trust_path = match (resolve_trust_file_path(trust_explicit)) {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+    }
+    let store = match (load_trust_store_file(trust_path)) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+    }
+
+    // Load authentication credentials (file or ssh-agent; wiped on every exit path via defer).
+    let creds: LoginCreds = if (identity_opt is .Some(key_file) && !(cli.use_agent is .Some(true))) {
+        let loaded = match (load_private_key_file(key_file)) {
+            .Ok(lk) => lk
+            .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+        }
+        if (!policy.allows_host_key(loaded.alg())) {
+            let label = core.keyfile.format_key_type_label(loaded.alg())
+            loaded.wipe()
+            std.sys.Stdio.eprintln("noshor: key '$key_file' ($label) is not allowed under --strict policy (requires ssh-mldsa87-p384)")
+            return EXIT_SSH_ERROR
+        }
+        .File { key: move loaded }
+    } else if (use_agent) {
+        let id_res = match (agent_list_identities()) {
+            .Ok(r) => r
+            .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+        }
+        let akeys: Vec<core.kex.HostPublicKey> = []
+        for i in 0..id_res.keys.len() {
+            let pk = id_res.keys[i].key.clone()
+            if (policy.allows_host_key(pk.alg)) {
+                akeys.push(move pk)
+            }
+        }
+        if (akeys.len() == 0) {
+            std.sys.Stdio.eprintln("noshor: ssh-agent holds no keys allowed by policy (specify -i KEY or add a key to ssh-agent)")
+            return EXIT_SSH_ERROR
+        }
+        .Agent { keys: move akeys }
+    } else {
+        std.sys.Stdio.eprintln("noshor: no authentication method configured (specify -i KEY or --agent)")
+        return EXIT_SSH_ERROR
+    }
+    defer creds.wipe()
+
+    // Connect TCP socket, trying all resolved addresses within the handshake deadline.
+    vlog(cli.verbose, "connecting to $connect_host:$port (alias '$alias')")
+    let targets = resolve_targets(connect_host, port)
+    if (targets.len() == 0) {
+        std.sys.Stdio.eprintln("noshor: could not resolve host '$connect_host'")
+        return EXIT_SSH_ERROR
+    }
+    let timeout_ns = PROBE_TIMEOUT_NS
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let connected_raw: i32 = -1
+    for ti in 0..targets.len() {
+        let now = std.sys.Clock.now()
+        if (now >= deadline_ns) {
+            break
+        }
+        let rem = deadline_ns - now
+        let timeout = std.os.Timespec {
+            sec: (rem / 1_000_000_000).to_i64()
+            nsec: (rem % 1_000_000_000).to_i64()
+        }
+        match (try std.sys.Net.connect(targets[ti], .Some(timeout))) {
+            .Ok(f) => {
+                connected_raw = std.os.into_raw(move f)
+                break
+            }
+            .Err(_) => {}
+        }
+    }
+    if (connected_raw < 0) {
+        std.sys.Stdio.eprintln("noshor: failed to connect to $connect_host:$port")
+        return EXIT_SSH_ERROR
+    }
+    let fd = std.os.from_raw(connected_raw)
+    if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
+        let _closed = (try std.sys.Net.close(move fd)).is_ok()
+        std.sys.Stdio.eprintln("noshor: failed to configure non-blocking socket")
+        return EXIT_SSH_ERROR
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let closing = std.os.from_raw(raw_fd)
+        let _ = try std.sys.Net.close(move closing)
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to open poller"); return EXIT_SSH_ERROR }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    // Start SSH transport handshake.
+    let session = core.session.Session.new_client(VERSION, policy) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to initialize SSH session"); return EXIT_SSH_ERROR }
+    }
+    defer session.wipe()
+
+    let out = std.bytes.Bytes.new()
+    session.tick(std.sys.Clock.now() / 1_000_000_000, mut out) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to initialize SSH session clock"); return EXIT_SSH_ERROR }
+    }
+    session.start(mut out) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to start SSH handshake"); return EXIT_SSH_ERROR }
+    }
+    if (send_all_deadline(raw_fd, mut poller, out, deadline_ns) != .Sent) {
+        std.sys.Stdio.eprintln("noshor: failed sending SSH banner")
+        return EXIT_SSH_ERROR
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(32_768)
+    let rx_pos: u64 = 0
+    let pending: Vec<Vec<u8>> = []
+    let server_sig_algs: Option<Vec<core.kex.HostKeyAlg>> = .None
+
+    // Handshake loop until Established.
+    while (!session.is_established()) {
+        if (rx_pos >= rx.len()) {
+            rx.clear()
+            rx_pos = 0
+            match (recv_some_deadline(raw_fd, mut poller, mut rx, 32_768, deadline_ns)) {
+                .Data { n: _ } => {}
+                .Closed => { std.sys.Stdio.eprintln("noshor: server closed connection during handshake"); return EXIT_SSH_ERROR }
+                .TimedOut => { std.sys.Stdio.eprintln("noshor: handshake timed out"); return EXIT_SSH_ERROR }
+                .Failed => { std.sys.Stdio.eprintln("noshor: network read failed"); return EXIT_SSH_ERROR }
+            }
+        }
+        let tx = std.bytes.Bytes.new()
+        let feed_res = session.feed(rx.view_of()[rx_pos..rx.len()], mut tx) catch {
+            e => {
+                if (tx.len() > 0) {
+                    let _ = send_all_deadline(raw_fd, mut poller, tx, deadline_ns)
+                }
+                let (msg, _, _) = describe_session_error(e)
+                std.sys.Stdio.eprintln("noshor: $msg")
+                return EXIT_SSH_ERROR
+            }
+        }
+        rx_pos += feed_res.consumed
+        if (tx.len() > 0) {
+            if (send_all_deadline(raw_fd, mut poller, tx, deadline_ns) != .Sent) {
+                std.sys.Stdio.eprintln("noshor: failed sending handshake data")
+                return EXIT_SSH_ERROR
+            }
+        }
+
+        for ei in 0..feed_res.events.len() {
+            match (feed_res.events[ei]) {
+                .HostKeyVerify { info } => {
+                    let presented = core.kex.decode_host_public_key(info.host_key_alg, info.host_key_blob.view_of()) catch {
+                        _ => { std.sys.Stdio.eprintln("noshor: server presented invalid host key"); return EXIT_SSH_ERROR }
+                    }
+                    let decision = store.lookup(connect_host, port, presented) catch {
+                        _ => { std.sys.Stdio.eprintln("noshor: invalid host '$connect_host'"); return EXIT_SSH_ERROR }
+                    }
+                    match (decision) {
+                        .Trusted => {
+                            let fps = presented.fingerprints()
+                            let hk_label = key_security_label(info.host_key_alg)
+                            vlog(cli.verbose, "host key trusted: ${info.host_key_alg.wire_name()} [$hk_label] ${fps.sha256}")
+                            let app_tx = std.bytes.Bytes.new()
+                            session.approve_host_key(mut app_tx) catch {
+                                _ => { std.sys.Stdio.eprintln("noshor: failed approving host key"); return EXIT_SSH_ERROR }
+                            }
+                            if (app_tx.len() > 0) {
+                                if (send_all_deadline(raw_fd, mut poller, app_tx, deadline_ns) != .Sent) {
+                                    std.sys.Stdio.eprintln("noshor: failed sending NEWKEYS")
+                                    return EXIT_SSH_ERROR
+                                }
+                            }
+                        }
+                        .Unknown { host: chost, alg, fingerprints } => {
+                            let rej_tx = std.bytes.Bytes.new()
+                            let _rej = (try session.reject_host_key(.HostKeyNotVerifiable, "unknown host key", mut rej_tx)).is_ok()
+                            if (rej_tx.len() > 0) {
+                                let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
+                            }
+                            let msg = core.trust.format_unknown_host_message(chost, alg, fingerprints)
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
+                            return EXIT_SSH_ERROR
+                        }
+                        .Changed { host: chost, alg, fingerprints, expected } => {
+                            let rej_tx = std.bytes.Bytes.new()
+                            let _rej = (try session.reject_host_key(.HostKeyNotVerifiable, "host key changed", mut rej_tx)).is_ok()
+                            if (rej_tx.len() > 0) {
+                                let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns)
+                            }
+                            let msg = core.trust.format_changed_host_message(chost, alg, fingerprints, expected)
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
+                            return EXIT_SSH_ERROR
+                        }
+                    }
+                }
+                .Established { kex, host_key, key_generation: _ } => {
+                    let kex_name = kex.wire_name()
+                    let kex_lbl = kex_security_label(kex)
+                    let hk_name = host_key.wire_name()
+                    let hk_lbl = key_security_label(host_key)
+                    vlog(cli.verbose, "negotiated kex=$kex_name [$kex_lbl] host_key=$hk_name [$hk_lbl] cipher=aes256-gcm@openssh.com compression=none")
+                }
+                .ExtInfo { payload } => {
+                    match (try core.auth.parse_ext_info_server_sig_algs(payload.view_of())) {
+                        .Ok(.Some(algs)) => { server_sig_algs = .Some(move algs) }
+                        _ => {}
+                    }
+                }
+                .Payload { data } => {
+                    pending.push(data.clone())
+                }
+                .PeerBanner { .. } => {}
+                .RekeyComplete { .. } => {}
+                .PeerDisconnected { description, .. } => {
+                    std.sys.Stdio.eprintln("noshor: server disconnected: $description")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+    }
+
+    // Copy session_id for RFC 4252 §7 signature binding.
+    let sid_slice = session.session_id()
+    let sid: Vec<u8> = []
+    for si in 0..sid_slice.len() {
+        sid.push(sid_slice[si])
+    }
+    let svc_req = core.auth.encode_service_request(core.auth.SERVICE_USERAUTH) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed encoding service request"); return EXIT_SSH_ERROR }
+    }
+    let svc_tx = std.bytes.Bytes.new()
+    session.send_payload(svc_req.view_of(), mut svc_tx) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed sending service request"); return EXIT_SSH_ERROR }
+    }
+    if (send_all_deadline(raw_fd, mut poller, svc_tx, deadline_ns) != .Sent) {
+        std.sys.Stdio.eprintln("noshor: failed sending service request")
+        return EXIT_SSH_ERROR
+    }
+
+    let svc_reply = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+    }
+    let accepted_svc = core.auth.decode_service_accept(svc_reply.view_of()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noshor: server rejected ssh-userauth service")
+            return EXIT_SSH_ERROR
+        }
+    }
+    if (accepted_svc != core.auth.SERVICE_USERAUTH) {
+        std.sys.Stdio.eprintln("noshor: server accepted unexpected service")
+        return EXIT_SSH_ERROR
+    }
+
+    // Public-key authentication (never sends "none").
+    let authed = false
+    let nkeys = creds.count()
+    for ki in 0..nkeys {
+        let pk = match (creds.public_key(ki)) {
+            .Ok(k) => k
+            .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+        }
+        if (server_sig_algs is .Some(salgs)) {
+            if (!alg_in_list(pk.alg, salgs.view_of())) {
+                continue
+            }
+        }
+        let pk_fp = pk.fingerprints()
+        let pk_lbl = key_security_label(pk.alg)
+        vlog(cli.verbose, "authenticating user='$user' via ${creds.via_label()} key=${pk.alg.wire_name()} [$pk_lbl] ${pk_fp.sha256}")
+
+        let probe_pkt = core.auth.encode_publickey_probe(user, core.auth.SERVICE_CONNECTION, pk) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed encoding publickey probe"); return EXIT_SSH_ERROR }
+        }
+        let ptx = std.bytes.Bytes.new()
+        session.send_payload(probe_pkt.view_of(), mut ptx) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed sending publickey probe"); return EXIT_SSH_ERROR }
+        }
+        if (send_all_deadline(raw_fd, mut poller, ptx, deadline_ns) != .Sent) {
+            std.sys.Stdio.eprintln("noshor: failed sending publickey probe")
+            return EXIT_SSH_ERROR
+        }
+
+        let probe_ok = false
+        while (true) {
+            let reply = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+            }
+            let rep = core.auth.decode_server_auth_reply(reply.view_of()) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("noshor: unexpected response during publickey authentication")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            match (rep) {
+                .Banner { .. } => {}
+                .PkOk { alg, key_blob } => {
+                    if (alg != pk.alg || key_blob != pk.blob) {
+                        std.sys.Stdio.eprintln("noshor: server PK_OK did not match probed public key")
+                        return EXIT_SSH_ERROR
+                    }
+                    probe_ok = true
+                    break
+                }
+                .Failure { .. } => { break }
+                .Success => { authed = true; break }
+            }
+        }
+        if (authed) { break }
+        if (!probe_ok) { continue }
+
+        let sig_data = core.auth.build_publickey_sig_data(
+            sid.view_of(),
+            user,
+            core.auth.SERVICE_CONNECTION,
+            pk.alg,
+            pk.blob.view_of(),
+        ) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed building signature data"); return EXIT_SSH_ERROR }
+        }
+        let sig_blob = match (creds.sign(pk, sig_data.view_of())) {
+            .Ok(s) => s
+            .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+        }
+        let auth_pkt = core.auth.encode_publickey_auth(user, core.auth.SERVICE_CONNECTION, pk, sig_blob.view_of()) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed encoding publickey auth"); return EXIT_SSH_ERROR }
+        }
+        let atx = std.bytes.Bytes.new()
+        session.send_payload(auth_pkt.view_of(), mut atx) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed sending publickey auth"); return EXIT_SSH_ERROR }
+        }
+        if (send_all_deadline(raw_fd, mut poller, atx, deadline_ns) != .Sent) {
+            std.sys.Stdio.eprintln("noshor: failed sending publickey auth")
+            return EXIT_SSH_ERROR
+        }
+
+        while (true) {
+            let reply = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+                .Ok(p) => p
+                .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+            }
+            let rep2 = core.auth.decode_server_auth_reply(reply.view_of()) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("noshor: unexpected response during publickey authentication")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            match (rep2) {
+                .Banner { .. } => {}
+                .Success => { authed = true; break }
+                .Failure { partial_success, .. } => {
+                    if (partial_success) {
+                        std.sys.Stdio.eprintln("noshor: server requires additional authentication methods beyond publickey")
+                        return EXIT_SSH_ERROR
+                    }
+                    break
+                }
+                .PkOk { .. } => {
+                    std.sys.Stdio.eprintln("noshor: unexpected PK_OK after signed publickey request")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+        if (authed) { break }
+    }
+
+    if (!authed) {
+        std.sys.Stdio.eprintln("noshor: authentication failed for $user@$connect_host")
+        return EXIT_SSH_ERROR
+    }
+    vlog(cli.verbose, "authenticated user='$user'")
+
+    // Determine interactive PTY mode vs exec mode.
+    let is_exec = cli.command.is_some()
+    let stdin_is_tty = std.sys.Stdio.is_tty(0)
+    let want_pty = if (cli.disable_pty) {
+        false
+    } else if (cli.force_pty) {
+        true
+    } else {
+        !is_exec && stdin_is_tty
+    }
+
+    // Set up signal watcher so SIGTERM/SIGHUP (and SIGINT in non-PTY mode) always unwind cleanly.
+    let watch_sigs: Vec<std.sys.Signal> = if (want_pty && stdin_is_tty) {
+        [.Term, .Hup, .Int]
+    } else {
+        [.Term, .Hup, .Int]
+    }
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open(watch_sigs)) {
+        .Ok(w) => .Some(move w)
+        .Err(_) => .None
+    }
+    defer {
+        match (move sig_watcher_opt) {
+            .Some(w) => { let _ = try std.sys.Signals.close(move w) }
+            .None => {}
+        }
+    }
+
+    // Open RFC 4254 session channel via sans-I/O ChannelManager.
+    let channels = core.channel.ChannelManager.default() catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed initializing channel manager"); return EXIT_SSH_ERROR }
+    }
+    let ch_id = channels.open_session() catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed opening session channel"); return EXIT_SSH_ERROR }
+    }
+
+    let tx_wire = std.bytes.Bytes.new()
+    let tx_off: u64 = 0
+    let _ = channels.flush_to_session(mut session, mut tx_wire, 64) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed flushing channel open"); return EXIT_SSH_ERROR }
+    }
+
+    // Wait for CHANNEL_OPEN_CONFIRMATION (or OPEN_FAILURE).
+    // If a rekey started right after auth success, drive it to completion so CHANNEL_OPEN flushes.
+    let ch_opened = false
+    let rekey_count: u64 = 0
+    let start_deadline = std.sys.Clock.now() + timeout_ns
+    while (channels.has_pending_outbound() && !session.is_established()) {
+        if (rx_pos >= rx.len()) {
+            rx.clear()
+            rx_pos = 0
+            match (recv_some_deadline(raw_fd, mut poller, mut rx, 16_384, start_deadline)) {
+                .Data { n: _ } => {}
+                .Closed => { std.sys.Stdio.eprintln("noshor: server closed connection during rekey"); return EXIT_SSH_ERROR }
+                .TimedOut => { std.sys.Stdio.eprintln("noshor: timed out waiting for rekey before channel open"); return EXIT_SSH_ERROR }
+                .Failed => { std.sys.Stdio.eprintln("noshor: network read failed during rekey"); return EXIT_SSH_ERROR }
+            }
+        }
+        let rtx = std.bytes.Bytes.new()
+        let f_res = session.feed(rx.view_of()[rx_pos..rx.len()], mut rtx) catch {
+            e => {
+                let (emsg, _, _) = describe_session_error(e)
+                std.sys.Stdio.eprintln("noshor: $emsg")
+                return EXIT_SSH_ERROR
+            }
+        }
+        rx_pos += f_res.consumed
+        if (rtx.len() > 0) {
+            if (send_all_deadline(raw_fd, mut poller, rtx, start_deadline) != .Sent) {
+                std.sys.Stdio.eprintln("noshor: failed sending rekey packet")
+                return EXIT_SSH_ERROR
+            }
+        }
+        for fi in 0..f_res.events.len() {
+            match (f_res.events[fi]) {
+                .Payload { data } => pending.push(data.clone())
+                .RekeyComplete => { rekey_count += 1 }
+                .PeerDisconnected { reason: _, description } => {
+                    std.sys.Stdio.eprintln("noshor: server disconnected: $description")
+                    return EXIT_SSH_ERROR
+                }
+                _ => {}
+            }
+        }
+        let _ = channels.flush_to_session(mut session, mut tx_wire, 64) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed flushing channel open"); return EXIT_SSH_ERROR }
+        }
+    }
+    if (tx_wire.len() > 0) {
+        if (send_all_deadline(raw_fd, mut poller, tx_wire, start_deadline) != .Sent) {
+            std.sys.Stdio.eprintln("noshor: failed sending CHANNEL_OPEN")
+            return EXIT_SSH_ERROR
+        }
+        tx_wire.clear()
+        tx_off = 0
+    }
+
+    while (!ch_opened) {
+        let p = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, start_deadline)) {
+            .Ok(pl) => pl
+            .Err(e) => { std.sys.Stdio.eprintln("noshor: $e"); return EXIT_SSH_ERROR }
+        }
+        let evs = channels.on_payload(p.view_of()) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: protocol error opening session channel"); return EXIT_SSH_ERROR }
+        }
+        let _ = channels.flush_to_session(mut session, mut tx_wire, 64) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed flushing channel response"); return EXIT_SSH_ERROR }
+        }
+        if (tx_wire.len() > 0) {
+            if (send_all_deadline(raw_fd, mut poller, tx_wire, start_deadline) != .Sent) {
+                std.sys.Stdio.eprintln("noshor: failed sending channel response")
+                return EXIT_SSH_ERROR
+            }
+            tx_wire.clear()
+            tx_off = 0
+        }
+        for i in 0..evs.len() {
+            match (evs[i]) {
+                .Opened { local_id, remote_id } => {
+                    ch_opened = true
+                    vlog(cli.verbose, "session channel opened (local=$local_id remote=$remote_id)")
+                }
+                .OpenFailed { reason_code, description, .. } => {
+                    std.sys.Stdio.eprintln("noshor: channel open refused (code $reason_code): $description")
+                    return EXIT_SSH_ERROR
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Request PTY if interactive.
+    let last_ws = std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+    if (want_pty) {
+        let term = match (std.sys.Env.var("TERM")) {
+            .Some(t) => if (t.is_empty()) { "xterm-256color" } else { t }
+            .None => "xterm-256color"
+        }
+        if (stdin_is_tty) {
+            last_ws = query_stdin_winsize()
+        }
+        channels.send_request(ch_id, .PtyReq {
+            term: move term
+            width_chars: last_ws.cols.to_u32()
+            height_rows: last_ws.rows.to_u32()
+            width_px: last_ws.x_pixels.to_u32()
+            height_px: last_ws.y_pixels.to_u32()
+            modes: []
+        }, true) catch {
+            _ => { std.sys.Stdio.eprintln("noshor: failed queuing pty-req"); return EXIT_SSH_ERROR }
+        }
+    }
+
+    // Request `exec` or `shell`.
+    match (cli.command) {
+        .Some(cmd_str) => {
+            channels.send_request(ch_id, .Exec { command: cmd_str.clone() }, true) catch {
+                _ => { std.sys.Stdio.eprintln("noshor: failed queuing exec request"); return EXIT_SSH_ERROR }
+            }
+        }
+        .None => {
+            channels.send_request(ch_id, .Shell, true) catch {
+                _ => { std.sys.Stdio.eprintln("noshor: failed queuing shell request"); return EXIT_SSH_ERROR }
+            }
+        }
+    }
+
+    let _ = channels.flush_to_session(mut session, mut tx_wire, 64) catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed sending session requests"); return EXIT_SSH_ERROR }
+    }
+
+    // Enter raw terminal mode ONLY AFTER auth & channel open, with guaranteed defer restoration.
+    let saved_tty: Option<std.sys.TtyMode> = if (want_pty && stdin_is_tty) {
+        enter_stdin_raw_mode()
+    } else {
+        .None
+    }
+    defer {
+        if (saved_tty is .Some(m)) {
+            restore_stdin_mode(m)
+        }
+    }
+
+    // Re-create a fresh poller for the multiplexed session event loop (socket + stdin + signals).
+    let sess_poller = std.sys.Poll.open() catch {
+        _ => { std.sys.Stdio.eprintln("noshor: failed to open session poller"); return EXIT_SSH_ERROR }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut sess_poller)
+    }
+
+    // Register socket.
+    let sock_tok = std.sys.Token { raw: TOK_SOCK }
+    let sock_interest = if (tx_wire.len() > 0) {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if ((try std.sys.Poll.register(mut sess_poller, raw_fd, sock_tok, sock_interest)).is_err()) {
+        std.sys.Stdio.eprintln("noshor: failed registering socket in poller")
+        return EXIT_SSH_ERROR
+    }
+
+    // Register signal watcher fd if available.
+    if (sig_watcher_opt is .Some(w)) {
+        if (std.sys.Signals.poll_fd(w) is .Some(sfd)) {
+            let _reg_sig = (try std.sys.Poll.register(
+                mut sess_poller,
+                sfd.raw_fd(),
+                std.sys.Token { raw: TOK_SIGNAL },
+                std.sys.Interest.of(.Readable),
+            )).is_ok()
+        }
+    }
+
+    // Register stdin fd 0 if pollable (pipes/TTYs are pollable; regular files / /dev/null return EPERM).
+    let stdin_tok = std.sys.Token { raw: TOK_STDIN }
+    let stdin_pollable = (try std.sys.Poll.register(
+        mut sess_poller,
+        0,
+        stdin_tok,
+        std.sys.Interest.of(.Readable),
+    )).is_ok()
+    let stdin_registered = stdin_pollable
+
+    // Session state.
+    let stdin_eof = false
+    let stdout_closed = false
+    let stderr_closed = false
+    let remote_closed = false
+    let exit_status: Option<u32> = .None
+    let exit_signal: Option<core.channel.ExitSignalInfo> = .None
+    let escape = core.channel.EscapeFilter.new()
+    let stdin_buf = std.bytes.Bytes.with_capacity(16_384)
+    let poll_events: Vec<std.sys.PollEvent> = []
+    let got_replies: u64 = 0
+    let pty_req_failed = false
+    let exec_or_shell_failed = false
+
+    // Process any payloads that arrived piggybacked with auth/channel-open first.
+    let loop_err: Option<str> = .None
+    let disconnected_by_escape = false
+    let killed_by_signal: Option<std.sys.Signal> = .None
+
+    while (!remote_closed) {
+        let now_ns = std.sys.Clock.now()
+        if ((try session.tick(now_ns / 1_000_000_000, mut tx_wire)).is_err()) {
+            loop_err = .Some("rekey time limit exceeded")
+            break
+        }
+        // 1. Drain any pending payloads already buffered from handshake/auth.
+        while (pending.len() > 0 && !remote_closed) {
+            let first = pending[0].clone()
+            let rest: Vec<Vec<u8>> = []
+            for i in 1..pending.len() {
+                rest.push(pending[i].clone())
+            }
+            pending = move rest
+
+            let evs = match (try channels.on_payload(first.view_of())) {
+                .Ok(e) => e
+                .Err(_) => { loop_err = .Some("channel protocol error"); break }
+            }
+            for ei in 0..evs.len() {
+                match (evs[ei]) {
+                    .Data { local_id, data } => {
+                        if (!stdout_closed && data.len() > 0) {
+                            match (try std.sys.Stdio.write_out_no_sigpipe(data.view_of())) {
+                                .Ok(_) => {}
+                                .Err(ioe) => {
+                                    stdout_closed = true
+                                    let _closed = (try channels.close_channel(ch_id)).is_ok()
+                                    if (ioe.kind != .BrokenPipe) {
+                                        loop_err = .Some("failed writing to local stdout")
+                                    }
+                                }
+                            }
+                        }
+                        let _acked = (try channels.consume_rx(local_id, data.len().to_u32())).is_ok()
+                    }
+                    .ExtendedData { local_id, data_type, data } => {
+                        if (data_type == core.channel.EXTENDED_DATA_STDERR && !stderr_closed && data.len() > 0) {
+                            match (try std.sys.Stdio.write_err_bytes_no_sigpipe(data.view_of())) {
+                                .Ok(_) => {}
+                                .Err(ioe) => {
+                                    stderr_closed = true
+                                    if (ioe.kind != .BrokenPipe) {
+                                        loop_err = .Some("failed writing to local stderr")
+                                    }
+                                }
+                            }
+                        }
+                        let _acked = (try channels.consume_rx(local_id, data.len().to_u32())).is_ok()
+                    }
+                    .ExitStatus { code, .. } => {
+                        exit_status = .Some(code)
+                        vlog(cli.verbose, "remote exit-status $code")
+                    }
+                    .ExitSignal { info, .. } => {
+                        vlog(cli.verbose, "remote exit-signal ${info.signal_name}")
+                        exit_signal = .Some(info.clone())
+                    }
+                    .RequestSuccess { .. } => {
+                        got_replies += 1
+                    }
+                    .RequestFailure { .. } => {
+                        got_replies += 1
+                        if (want_pty && got_replies == 1) {
+                            pty_req_failed = true
+                        } else {
+                            exec_or_shell_failed = true
+                        }
+                    }
+                    .Closed { .. } => {
+                        remote_closed = true
+                    }
+                    _ => {}
+                }
+            }
+            if (loop_err.is_some()) { break }
+        }
+        if (exec_or_shell_failed) {
+            loop_err = .Some("server rejected shell/exec request")
+            break
+        }
+        if (loop_err.is_some() || remote_closed) { break }
+        if (pty_req_failed) {
+            pty_req_failed = false
+            want_pty = false
+            if (saved_tty is .Some(m)) {
+                restore_stdin_mode(m)
+                saved_tty = .None
+            }
+            vlog(cli.verbose, "server refused pty-req; restored local terminal and continuing without remote PTY")
+        }
+
+        // 2. Check signals.
+        if (sig_watcher_opt is .Some(w)) {
+            if ((try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig))) {
+                killed_by_signal = .Some(sig)
+                let _closed = (try channels.close_channel(ch_id)).is_ok()
+                break
+            }
+        }
+
+        // 3. Check terminal window size changes in interactive PTY mode.
+        if (want_pty && stdin_is_tty) {
+            let ws = query_stdin_winsize()
+            if (ws.cols != last_ws.cols || ws.rows != last_ws.rows || ws.x_pixels != last_ws.x_pixels || ws.y_pixels != last_ws.y_pixels) {
+                last_ws = ws
+                let _wc = (try channels.send_request(ch_id, .WindowChange {
+                    width_chars: ws.cols.to_u32()
+                    height_rows: ws.rows.to_u32()
+                    width_px: ws.x_pixels.to_u32()
+                    height_px: ws.y_pixels.to_u32()
+                }, false)).is_ok()
+            }
+        }
+
+        // 4. Flush ChannelManager outbound packets into Session -> tx_wire (respecting rekeys).
+        if (tx_wire.len() < 65_536 && channels.has_pending_outbound()) {
+            if ((try channels.flush_to_session(mut session, mut tx_wire, 64)).is_err()) {
+                loop_err = .Some("failed encrypting channel packet")
+                break
+            }
+        }
+
+        // 5. Try non-blocking socket write.
+        if (tx_wire.len() > 0) {
+            if (!try_flush_socket(raw_fd, mut tx_wire, mut tx_off)) {
+                loop_err = .Some("connection lost while writing")
+                break
+            }
+        }
+
+        // 6. If stdin is a regular file (not pollable) and has outbound space, read a bounded chunk now.
+        if (!stdin_pollable && !stdin_eof) {
+            let space = channels.outbound_space(ch_id)
+            if (space > 0) {
+                let want = if (space > 16_384) { 16_384 } else { space }
+                stdin_buf.clear()
+                let read_res = try std.sys.Stdio.read_in_max(mut stdin_buf, want)
+                match (read_res) {
+                    .Ok(n) => {
+                        if (n == 0) {
+                            stdin_eof = true
+                            let _eof = (try channels.send_eof(ch_id)).is_ok()
+                        } else {
+                            let _wd = (try channels.write_data(ch_id, stdin_buf.view_of())).is_ok()
+                        }
+                    }
+                    .Err(_) => {
+                        stdin_eof = true
+                        let _eof = (try channels.send_eof(ch_id)).is_ok()
+                    }
+                }
+                // Immediately flush newly queued data.
+                if (tx_wire.len() < 65_536 && channels.has_pending_outbound()) {
+                    if ((try channels.flush_to_session(mut session, mut tx_wire, 64)).is_err()) {
+                        loop_err = .Some("failed encrypting channel packet")
+                        break
+                    }
+                }
+                if (tx_wire.len() > 0) {
+                    if (!try_flush_socket(raw_fd, mut tx_wire, mut tx_off)) {
+                        loop_err = .Some("connection lost while writing")
+                        break
+                    }
+                }
+            }
+        }
+
+        // 7. Update socket & stdin poll interests for backpressure.
+        let want_write = tx_wire.len() > 0 || (session.is_established() && channels.has_pending_outbound())
+        let next_sock_int = if (want_write) {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let _mod = (try std.sys.Poll.modify(mut sess_poller, raw_fd, sock_tok, next_sock_int)).is_ok()
+
+        if (stdin_pollable) {
+            let want_stdin = !stdin_eof && channels.outbound_space(ch_id) > 0
+            if (want_stdin && !stdin_registered) {
+                if ((try std.sys.Poll.register(mut sess_poller, 0, stdin_tok, std.sys.Interest.of(.Readable))).is_ok()) {
+                    stdin_registered = true
+                }
+            } else if (!want_stdin && stdin_registered) {
+                let _dereg = (try std.sys.Poll.deregister(mut sess_poller, 0)).is_ok()
+                stdin_registered = false
+            }
+        }
+
+        // 8. Poll for readiness (zero timeout if unpollable stdin still has data & space).
+        let wait_ns: u64 = if (!stdin_pollable && !stdin_eof && channels.outbound_space(ch_id) > 0) {
+            1_000_000
+        } else if (want_pty) {
+            PTY_POLL_TIMEOUT_NS
+        } else {
+            EXEC_POLL_TIMEOUT_NS
+        }
+        poll_events.clear()
+        let n_evs = match (try std.sys.Poll.wait(mut sess_poller, mut poll_events, .Some(wait_ns))) {
+            .Ok(n) => n
+            .Err(_) => { loop_err = .Some("poll failed"); break }
+        }
+
+        let sock_readable = false
+        let sock_writable = false
+        let stdin_readable = false
+        for pi in 0..n_evs {
+            let ev = poll_events[pi]
+            if (ev.token.raw == TOK_SOCK) {
+                if (ev.readable || ev.hangup || ev.error) { sock_readable = true }
+                if (ev.writable) { sock_writable = true }
+            } else if (ev.token.raw == TOK_STDIN) {
+                if (ev.readable || ev.hangup || ev.error) { stdin_readable = true }
+            }
+        }
+
+        // 9. Handle readable stdin (pipe or TTY).
+        if (stdin_readable && !stdin_eof) {
+            let space = channels.outbound_space(ch_id)
+            if (space > 0) {
+                let want = if (space > 16_384) { 16_384 } else { space }
+                stdin_buf.clear()
+                let read_res = try std.sys.Stdio.read_in_max(mut stdin_buf, want)
+                match (read_res) {
+                    .Ok(n) => {
+                        if (n == 0) {
+                            stdin_eof = true
+                            let _eof = (try channels.send_eof(ch_id)).is_ok()
+                        } else if (want_pty) {
+                            let esc_out = escape.feed(stdin_buf.view_of())
+                            if (esc_out.forward.len() > 0) {
+                                let _wd = (try channels.write_data(ch_id, esc_out.forward.view_of())).is_ok()
+                            }
+                            if (esc_out.disconnect) {
+                                disconnected_by_escape = true
+                                let _cl = (try channels.close_channel(ch_id)).is_ok()
+                                break
+                            }
+                        } else {
+                            let _wd = (try channels.write_data(ch_id, stdin_buf.view_of())).is_ok()
+                        }
+                    }
+                    .Err(err) => {
+                        if (!is_retryable(err)) {
+                            stdin_eof = true
+                            let _eof = (try channels.send_eof(ch_id)).is_ok()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. Handle readable socket (decrypt SSH packets, process rekeys + channel payloads).
+        if (sock_readable || rx_pos < rx.len()) {
+            if (rx_pos >= rx.len()) {
+                rx.clear()
+                rx_pos = 0
+                let f = std.os.from_raw(raw_fd)
+                let r = try std.sys.Net.recv(f, mut rx)
+                let _ = std.os.into_raw(move f)
+                match (r) {
+                    .Ok(0) => {
+                        if (!remote_closed) {
+                            loop_err = .Some("connection closed by remote host")
+                        }
+                        break
+                    }
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        if (!is_retryable(err)) {
+                            loop_err = .Some("connection lost while reading")
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (rx_pos < rx.len()) {
+                let feed_tx = std.bytes.Bytes.new()
+                let feed_res = session.feed(rx.view_of()[rx_pos..rx.len()], mut feed_tx) catch {
+                    e => {
+                        if (feed_tx.len() > 0) {
+                            tx_wire.push_bytes(feed_tx.view_of())
+                            let _ = try_flush_socket(raw_fd, mut tx_wire, mut tx_off)
+                        }
+                        let (msg, _, _) = describe_session_error(e)
+                        loop_err = .Some(move msg)
+                        break
+                    }
+                }
+                rx_pos += feed_res.consumed
+                if (feed_tx.len() > 0) {
+                    tx_wire.push_bytes(feed_tx.view_of())
+                }
+                for fi in 0..feed_res.events.len() {
+                    match (feed_res.events[fi]) {
+                        .Payload { data } => {
+                            pending.push(data.clone())
+                        }
+                        .RekeyComplete { kex, host_key: _, key_generation } => {
+                            rekey_count += 1
+                            let kex_name = kex.wire_name()
+                            let kex_lbl = kex_security_label(kex)
+                            vlog(cli.verbose, "rekey #$rekey_count complete (gen=$key_generation): kex=$kex_name [$kex_lbl] cipher=aes256-gcm@openssh.com")
+                        }
+                        .PeerDisconnected { description, .. } => {
+                            loop_err = .Some("server disconnected: $description")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 11. Flush writable socket.
+        if (sock_writable && tx_wire.len() > 0) {
+            if (!try_flush_socket(raw_fd, mut tx_wire, mut tx_off)) {
+                loop_err = .Some("connection lost while writing")
+                break
+            }
+        }
+    }
+
+    // Best-effort final flush of any pending CHANNEL_CLOSE / DISCONNECT.
+    if (channels.has_pending_outbound() && session.is_established()) {
+        let _flushed = (try channels.flush_to_session(mut session, mut tx_wire, 64)).is_ok()
+    }
+    if (tx_wire.len() > 0) {
+        let _ = try_flush_socket(raw_fd, mut tx_wire, mut tx_off)
+    }
+
+    if (disconnected_by_escape) {
+        // Restore terminal explicitly before printing escape notice.
+        if (saved_tty is .Some(m)) {
+            restore_stdin_mode(m)
+            saved_tty = .None
+        }
+        std.sys.Stdio.eprintln("Connection to $connect_host closed by escape sequence.")
+        return 0
+    }
+
+    if (killed_by_signal is .Some(sig)) {
+        return local_signal_exit_code(sig)
+    }
+
+    if (loop_err is .Some(msg)) {
+        if (saved_tty is .Some(m)) {
+            restore_stdin_mode(m)
+            saved_tty = .None
+        }
+        std.sys.Stdio.eprintln("noshor: $msg")
+        return EXIT_SSH_ERROR
+    }
+
+    if (exit_status is .Some(code)) {
+        return (code % 256).to_u8()
+    }
+    if (exit_signal is .Some(info)) {
+        return core.channel.signal_name_to_exit_code(info.signal_name)
+    }
+    0
+}

@@ -1,0 +1,69 @@
+/// Pure sans-I/O interactive SSH escape sequence filter (`~.` disconnect, `~~` literal `~`).
+///
+/// Matches OpenSSH's line-start escape semantics: the escape character (`~` by default)
+/// is recognized only at the start of the session or immediately after `\r` or `\n`.
+namespace core.channel
+
+/// Default interactive escape character: `~` (ASCII 0x7e).
+pub const DEFAULT_ESCAPE_CHAR: u8 = 0x7e
+
+/// Output produced by feeding input bytes into `EscapeFilter`.
+@derive(Eq, Show)
+pub struct EscapeOutput {
+    /// Bytes to forward to the remote SSH channel.
+    pub forward: Vec<u8>
+    /// True if the disconnect escape sequence (`~.`) was triggered.
+    pub disconnect: bool
+}
+
+/// Stateful sans-I/O filter for interactive PTY escape sequences.
+@derive(Copy, Eq, Show)
+pub struct EscapeFilter {
+    escape_char: u8
+    at_line_start: bool
+    pending_escape: bool
+}
+
+/// Creates a new `EscapeFilter` with the default `~` escape character, starting at line start.
+pub fn EscapeFilter.new() -> EscapeFilter {
+    EscapeFilter {
+        escape_char: DEFAULT_ESCAPE_CHAR
+        at_line_start: true
+        pending_escape: false
+    }
+}
+
+/// Feeds a chunk of raw stdin bytes into the escape filter.
+///
+/// - `<start-or-newline> ~ .` -> stops processing and sets `disconnect = true`.
+/// - `<start-or-newline> ~ ~` -> forwards a single `~`.
+/// - `<start-or-newline> ~ <other>` -> forwards `~` followed by `<other>`.
+pub fn EscapeFilter.feed(mut f: EscapeFilter, input: [u8]) -> EscapeOutput {
+    let out = Vec.with_capacity<u8>(input.len() + 1)
+    for i in 0..input.len() {
+        let b = input[i]
+        if (f.pending_escape) {
+            f.pending_escape = false
+            if (b == 0x2e) {
+                // `~.` -> disconnect immediately without forwarding.
+                return EscapeOutput { forward: move out, disconnect: true }
+            } else if (b == f.escape_char) {
+                // `~~` -> forward a single literal `~`.
+                out.push(f.escape_char)
+                f.at_line_start = false
+            } else {
+                // `~<other>` -> forward both `~` and `<other>`.
+                out.push(f.escape_char)
+                out.push(b)
+                f.at_line_start = b == 0x0a || b == 0x0d
+            }
+        } else if (f.at_line_start && b == f.escape_char) {
+            f.pending_escape = true
+            f.at_line_start = false
+        } else {
+            out.push(b)
+            f.at_line_start = b == 0x0a || b == 0x0d
+        }
+    }
+    EscapeOutput { forward: move out, disconnect: false }
+}

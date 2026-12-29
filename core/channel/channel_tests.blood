@@ -1,0 +1,386 @@
+namespace core.channel
+
+test "codec round-trips all RFC 4254 channel and global messages" {
+    let msgs: Vec<ChannelMessage> = [
+        .GlobalRequest { request_type: "hostkeys-00@openssh.com", want_reply: true }
+        .RequestFailure
+        .ChannelOpen { channel_type: "session", sender_channel: 7, initial_window: 65_536, max_packet_size: 32_768 }
+        .ChannelOpenConfirmation { recipient_channel: 7, sender_channel: 42, initial_window: 131_072, max_packet_size: 32_768 }
+        .ChannelOpenFailure { recipient_channel: 7, reason_code: OPEN_ADMINISTRATIVELY_PROHIBITED, description: "denied", language_tag: "en" }
+        .ChannelWindowAdjust { recipient_channel: 42, bytes_to_add: 16_384 }
+        .ChannelData { recipient_channel: 42, data: [1u8, 2u8, 3u8, 4u8] }
+        .ChannelExtendedData { recipient_channel: 42, data_type: EXTENDED_DATA_STDERR, data: [9u8, 8u8] }
+        .ChannelEof { recipient_channel: 42 }
+        .ChannelClose { recipient_channel: 42 }
+        .ChannelSuccess { recipient_channel: 42 }
+        .ChannelFailure { recipient_channel: 42 }
+    ]
+
+    let encoded: Vec<Vec<u8>> = [
+        encode_global_request("hostkeys-00@openssh.com", true, [])?
+        encode_request_failure()
+        encode_channel_open_session(7, 65_536, 32_768)?
+        encode_channel_open_confirmation(7, 42, 131_072, 32_768)
+        encode_channel_open_failure(7, OPEN_ADMINISTRATIVELY_PROHIBITED, "denied", "en")?
+        encode_window_adjust(42, 16_384)
+        encode_channel_data(42, [1u8, 2u8, 3u8, 4u8])?
+        encode_channel_extended_data(42, EXTENDED_DATA_STDERR, [9u8, 8u8])?
+        encode_channel_eof(42)
+        encode_channel_close(42)
+        encode_channel_success(42)
+        encode_channel_failure(42)
+    ]
+
+    assert msgs.len() == encoded.len()
+    for i in 0..msgs.len() {
+        let dec = decode_message(encoded[i].view_of())?
+        assert dec == msgs[i]
+    }
+}
+
+test "codec round-trips all session channel request kinds" {
+    let kinds: Vec<(bool, ChannelRequestKind)> = [
+        (true, .PtyReq { term: "xterm-256color", width_chars: 120, height_rows: 40, width_px: 0, height_px: 0, modes: [0u8] })
+        (true, .Shell)
+        (true, .Exec { command: "echo hello && exit 42" })
+        (false, .WindowChange { width_chars: 100, height_rows: 30, width_px: 800, height_px: 600 })
+        (false, .ExitStatus { code: 42 })
+        (false, .ExitSignal { signal_name: "TERM", core_dumped: false, error_message: "terminated", language_tag: "" })
+        (false, .Signal { signal_name: "INT" })
+    ]
+    for i in 0..kinds.len() {
+        let (wr, kind) = kinds[i]
+        let raw = encode_channel_request(9, wr, kind)?
+        let dec = decode_message(raw.view_of())?
+        assert dec == .ChannelRequest { recipient_channel: 9, want_reply: wr, kind: kind.clone() }
+    }
+}
+
+test "signal_name_to_exit_code maps standard POSIX signals and fallback" {
+    assert signal_name_to_exit_code("HUP") == 129
+    assert signal_name_to_exit_code("INT") == 130
+    assert signal_name_to_exit_code("KILL") == 137
+    assert signal_name_to_exit_code("TERM") == 143
+    assert signal_name_to_exit_code("SIGTERM") == 143
+    assert signal_name_to_exit_code("UNKNOWN_SIG") == 128
+}
+
+test "window accounting chunks outbound data and rejects u32 window overflow" {
+    provide { std.sys.Random.Live } {
+        let lim = ChannelLimits {
+            max_open_channels: 4
+            initial_local_window: 1_024
+            local_max_packet: 512
+            window_adjust_threshold: 512
+            max_outbound_per_channel: 2_048
+            max_total_outbound: 4_096
+            max_pending_control: 32
+        }
+        let mgr = ChannelManager.new(lim)?
+        let ch = mgr.open_session()?
+        let open_pkts = mgr.drain_outbound(8)
+        assert open_pkts.len() == 1
+
+        // Peer confirms with tiny remote window (10 bytes) and max packet (6 bytes).
+        let conf = encode_channel_open_confirmation(ch, 99, 10, 6)
+        let evs = mgr.on_payload(conf.view_of())?
+        assert evs.len() == 1
+        assert evs[0] == .Opened { local_id: ch, remote_id: 99 }
+
+        // Queue 15 bytes: should send 6 + 4 = 10 bytes, leaving 5 bytes buffered.
+        let payload: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8]
+        let accepted = mgr.write_data(ch, payload.view_of())?
+        assert accepted == 15
+        let pkts = mgr.drain_outbound(10)
+        assert pkts.len() == 2
+        assert mgr.total_outbound_buffered() == 5
+
+        let m0 = decode_message(pkts[0].view_of())?
+        let m1 = decode_message(pkts[1].view_of())?
+        assert m0 == .ChannelData { recipient_channel: 99, data: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] }
+        assert m1 == .ChannelData { recipient_channel: 99, data: [6u8, 7u8, 8u8, 9u8] }
+
+        // WINDOW_ADJUST unblocks the remaining 5 bytes.
+        let adj = encode_window_adjust(ch, 100)
+        let _ = mgr.on_payload(adj.view_of())?
+        let pkts2 = mgr.drain_outbound(10)
+        assert pkts2.len() == 1
+        assert mgr.total_outbound_buffered() == 0
+        let m2 = decode_message(pkts2[0].view_of())?
+        assert m2 == .ChannelData { recipient_channel: 99, data: [10u8, 11u8, 12u8, 13u8, 14u8] }
+
+        // Hostile WINDOW_ADJUST overflowing u32 MUST fail with WindowOverflow, never trap.
+        let bad_adj = encode_window_adjust(ch, 0xffff_ffffu32)
+        let overflow_res = try mgr.on_payload(bad_adj.view_of())
+        assert overflow_res == .Err(.WindowOverflow)
+    }
+}
+
+test "slow reader keeps memory bounded and rejects peer exceeding local window" {
+    provide { std.sys.Random.Live } {
+        let lim = ChannelLimits {
+            max_open_channels: 2
+            initial_local_window: 100
+            local_max_packet: 60
+            window_adjust_threshold: 50
+            max_outbound_per_channel: 128
+            max_total_outbound: 256
+            max_pending_control: 16
+        }
+        let mgr = ChannelManager.new(lim)?
+        let ch = mgr.open_session()?
+        let _ = mgr.drain_outbound(4)
+        let _ = mgr.on_payload(encode_channel_open_confirmation(ch, 5, 1000, 500).view_of())?
+
+        let d60 = Vec.filled<u8>(60, 0x41u8)
+        let d40 = Vec.filled<u8>(40, 0x42u8)
+        let _ = mgr.on_payload(encode_channel_data(ch, d60.view_of())?.view_of())?
+        let _ = mgr.on_payload(encode_channel_data(ch, d40.view_of())?.view_of())?
+        assert mgr.total_unacked_rx() == 100
+        assert mgr.drain_outbound(4).len() == 0
+
+        let d1: [u8; 1] = [0x43u8]
+        let over = try mgr.on_payload(encode_channel_data(ch, d1)?.view_of())
+        assert over == .Err(.WindowExceeded)
+
+        mgr.consume_rx(ch, 60)?
+        assert mgr.total_unacked_rx() == 40
+        let adjs = mgr.drain_outbound(4)
+        assert adjs.len() == 1
+        let dec = decode_message(adjs[0].view_of())?
+        assert dec == .ChannelWindowAdjust { recipient_channel: 5, bytes_to_add: 60 }
+    }
+}
+
+test "channel count and per-channel/global outbound buffer limits are enforced" {
+    provide { std.sys.Random.Live } {
+        let lim = ChannelLimits {
+            max_open_channels: 2
+            initial_local_window: 1_024
+            local_max_packet: 512
+            window_adjust_threshold: 512
+            max_outbound_per_channel: 64
+            max_total_outbound: 80
+            max_pending_control: 8
+        }
+        let mgr = ChannelManager.new(lim)?
+        let c0 = mgr.open_session()?
+        let c1 = mgr.open_session()?
+        let c2 = try mgr.open_session()
+        assert c2 == .Err(.TooManyChannels)
+        let _ = mgr.drain_outbound(8)
+
+        let _ = mgr.on_payload(encode_channel_open_confirmation(c0, 10, 0, 512).view_of())?
+        let _ = mgr.on_payload(encode_channel_open_confirmation(c1, 11, 0, 512).view_of())?
+
+        let big = Vec.filled<u8>(100, 0x55u8)
+        let w0 = mgr.write_data(c0, big.view_of())?
+        assert w0 == 64
+        let w1 = mgr.write_data(c1, big.view_of())?
+        assert w1 == 16
+        assert mgr.total_outbound_buffered() == 80
+        assert mgr.outbound_space(c1) == 0
+    }
+}
+
+test "global requests and incoming channel opens are rejected cleanly" {
+    provide { std.sys.Random.Live } {
+        let mgr = ChannelManager.default()?
+
+        let greq = encode_global_request("hostkeys-00@openssh.com", true, [1u8, 2u8])?
+        let evs1 = mgr.on_payload(greq.view_of())?
+        assert evs1.len() == 1
+        assert evs1[0] == .GlobalRequestRejected { request_type: "hostkeys-00@openssh.com" }
+
+        let copen = encode_channel_open_session(77, 1024, 512)?
+        let evs2 = mgr.on_payload(copen.view_of())?
+        assert evs2.len() == 1
+        assert evs2[0] == .IncomingChannelRejected { sender_channel: 77, channel_type: "session" }
+
+        let pkts = mgr.drain_outbound(8)
+        assert pkts.len() == 2
+        assert decode_message(pkts[0].view_of())? == .RequestFailure
+        let m1 = decode_message(pkts[1].view_of())?
+        assert m1 is .ChannelOpenFailure { recipient_channel: 77, reason_code: 1, .. }
+    }
+}
+
+test "EOF waits for outbound drain and CLOSE sends symmetric CLOSE" {
+    provide { std.sys.Random.Live } {
+        let mgr = ChannelManager.default()?
+        let ch = mgr.open_session()?
+        let _ = mgr.drain_outbound(4)
+        let _ = mgr.on_payload(encode_channel_open_confirmation(ch, 3, 1024, 512).view_of())?
+
+        let _ = mgr.write_data(ch, [0x68u8, 0x69u8])?
+        mgr.send_eof(ch)?
+        let pkts = mgr.drain_outbound(8)
+        assert pkts.len() == 2
+        assert decode_message(pkts[0].view_of())? == .ChannelData { recipient_channel: 3, data: [0x68u8, 0x69u8] }
+        assert decode_message(pkts[1].view_of())? == .ChannelEof { recipient_channel: 3 }
+
+        let es = encode_channel_request(ch, false, .ExitStatus { code: 42 })?
+        let ev_es = mgr.on_payload(es.view_of())?
+        assert ev_es[0] == .ExitStatus { local_id: ch, code: 42 }
+
+        let ev_eof = mgr.on_payload(encode_channel_eof(ch).view_of())?
+        assert ev_eof[0] == .Eof { local_id: ch }
+
+        let ev_cls = mgr.on_payload(encode_channel_close(ch).view_of())?
+        assert ev_cls[0] == .Closed { local_id: ch }
+        assert mgr.open_channel_count() == 0
+
+        let close_reply = mgr.drain_outbound(4)
+        assert close_reply.len() == 1
+        assert decode_message(close_reply[0].view_of())? == .ChannelClose { recipient_channel: 3 }
+    }
+}
+
+test "escape filter handles ~. disconnect, ~~ literal, and split chunks" {
+    let f1 = EscapeFilter.new()
+    let r1 = f1.feed(std.bytes.of_str("~.").view_of())
+    assert r1.disconnect
+    assert r1.forward.len() == 0
+
+    let f2 = EscapeFilter.new()
+    let r2 = f2.feed(std.bytes.of_str("echo ~.").view_of())
+    assert !r2.disconnect
+    assert r2.forward == std.bytes.of_str("echo ~.")
+
+    let f3 = EscapeFilter.new()
+    let a = f3.feed(std.bytes.of_str("hi\n~~\n~x\r~").view_of())
+    assert !a.disconnect
+    assert a.forward == std.bytes.of_str("hi\n~\n~x\r")
+    let b = f3.feed(std.bytes.of_str(".").view_of())
+    assert b.disconnect
+    assert b.forward.len() == 0
+}
+
+test "channel data flows seamlessly across 3 interleaved transport rekeys" {
+    provide { std.sys.Random.Live } {
+        let policy = core.kex.Policy.default()
+        let cli = core.session.Session.new_client("0.1.0", policy)?
+        defer cli.wipe()
+        let host_kp = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        let srv_keys = core.session.ServerHostKeys.single(move host_kp)
+        let srv = core.session.Session.new_server("0.1.0", policy, move srv_keys)?
+        defer srv.wipe()
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        cli.start(mut c2s)?
+        srv.start(mut s2c)?
+
+        let rounds: u64 = 0
+        while ((!cli.is_established() || !srv.is_established()) && rounds < 20) {
+            rounds += 1
+            if (c2s.len() > 0) {
+                let next_s2c = std.bytes.Bytes.new()
+                let _ = srv.feed(c2s.view_of(), mut next_s2c)?
+                c2s.clear()
+                s2c.push_bytes(next_s2c.view_of())
+            }
+            if (s2c.len() > 0) {
+                let chunk = s2c.view_of()
+                let next_c2s = std.bytes.Bytes.new()
+                let res = cli.feed(chunk, mut next_c2s)?
+                let rem = Vec.with_capacity<u8>(chunk.len() - res.consumed)
+                for k in res.consumed..chunk.len() { rem.push(chunk[k]) }
+                s2c.clear()
+                s2c.push_bytes(rem.view_of())
+                c2s.push_bytes(next_c2s.view_of())
+                for i in 0..res.events.len() {
+                    if (res.events[i] is .HostKeyVerify { .. }) {
+                        cli.approve_host_key(mut c2s)?
+                    }
+                }
+            }
+        }
+        assert cli.is_established() && srv.is_established()
+
+        let cm = ChannelManager.default()?
+        let ch = cm.open_session()?
+        let _ = cm.flush_to_session(mut cli, mut c2s, 8)?
+        let _ = cm.on_payload(encode_channel_open_confirmation(ch, 1, 1_048_576, 4_096).view_of())?
+
+        let expected: Vec<u8> = []
+        let received: Vec<u8> = []
+        for r in 0u64..3u64 {
+            cli.initiate_rekey(mut c2s)?
+            let batch = Vec.filled<u8>(8_192, (0x30 + r).to_u8())
+            for bi in 0..batch.len() { expected.push(batch[bi]) }
+            let wrote = cm.write_data(ch, batch.view_of())?
+            assert wrote == 8_192
+            let sent_during = cm.flush_to_session(mut cli, mut c2s, 16)?
+            assert sent_during == 0
+
+            let step: u64 = 0
+            while ((c2s.len() > 0 || s2c.len() > 0 || cm.has_pending_outbound()) && step < 40) {
+                step += 1
+                if (cli.is_established() && cm.has_pending_outbound()) {
+                    let _ = cm.flush_to_session(mut cli, mut c2s, 16)?
+                }
+                if (c2s.len() > 0) {
+                    let next_s2c = std.bytes.Bytes.new()
+                    let sres = srv.feed(c2s.view_of(), mut next_s2c)?
+                    c2s.clear()
+                    s2c.push_bytes(next_s2c.view_of())
+                    for ei in 0..sres.events.len() {
+                        if (sres.events[ei] is .Payload { data }) {
+                            if (decode_message(data.view_of())? is .ChannelData { data: cdata, .. }) {
+                                for di in 0..cdata.len() { received.push(cdata[di]) }
+                            }
+                        }
+                    }
+                }
+                if (s2c.len() > 0) {
+                    let next_c2s = std.bytes.Bytes.new()
+                    let _ = cli.feed(s2c.view_of(), mut next_c2s)?
+                    s2c.clear()
+                    c2s.push_bytes(next_c2s.view_of())
+                }
+            }
+        }
+        assert cli.key_generation() == 4
+        assert srv.key_generation() == 4
+        assert received == expected
+    }
+}
+
+test "malformed and hostile RFC 4254 packets are rejected without trapping" {
+    let samples: Vec<Vec<u8>> = [
+        []
+        [0u8]
+        [255u8]
+        [MSG_CHANNEL_OPEN]
+        [MSG_CHANNEL_OPEN, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+        [MSG_CHANNEL_DATA, 0u8, 0u8, 0u8, 0u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8]
+        [MSG_CHANNEL_EXTENDED_DATA, 0u8, 0u8, 0u8, 0u8]
+        [MSG_CHANNEL_WINDOW_ADJUST, 0u8, 0u8, 0u8]
+        [MSG_CHANNEL_EOF, 0u8, 0u8, 0u8, 0u8, 0x99u8]
+        [MSG_CHANNEL_CLOSE, 0u8, 0u8, 0u8, 0u8, 0x99u8]
+        [MSG_CHANNEL_REQUEST, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0x65u8, 0x78u8, 0x65u8, 0x63u8, 1u8]
+        [MSG_REQUEST_FAILURE, 0x01u8]
+    ]
+    for i in 0..samples.len() {
+        let r = try decode_message(samples[i].view_of())
+        assert r.is_err()
+    }
+}
+
+test "channel decoder and manager property fuzzing never traps" {
+    provide { std.sys.Random.Live } {
+        let mgr = ChannelManager.default()?
+        let ch = mgr.open_session()?
+        let _ = mgr.drain_outbound(4)
+        let _ = mgr.on_payload(encode_channel_open_confirmation(ch, 1, 65_536, 16_384).view_of())?
+        let esc = EscapeFilter.new()
+        verify.property(verify.TrialOptions { seed: 808, trials: 400, name: "channel_fuzz" }) { mut t =>
+            let raw = t.bytes(256)
+            let _ = (try decode_message(raw)).is_ok()
+            let _ = (try mgr.on_payload(raw)).is_ok()
+            let _ = esc.feed(raw)
+            true
+        }
+    }
+}
