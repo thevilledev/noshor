@@ -1,0 +1,55 @@
+namespace noshor
+
+test "parse_probe_args handles flags, ports, IPv4, and bracketed IPv6" {
+    let o1 = parse_probe_args(["example.com"])
+    assert o1 is .Some(p) && p.host == "example.com" && p.port == 22 && !p.strict && !p.json
+
+    let o2 = parse_probe_args(["--strict", "--json", "-p", "2222", "127.0.0.1"])
+    assert o2 is .Some(p) && p.host == "127.0.0.1" && p.port == 2222 && p.strict && p.json
+
+    let o3 = parse_probe_args(["[::1]:2200"])
+    assert o3 is .Some(p) && p.host == "::1" && p.port == 2200
+
+    let o4 = parse_probe_args(["127.0.0.1:2221"])
+    assert o4 is .Some(p) && p.host == "127.0.0.1" && p.port == 2221
+
+    // Invalid args rejected cleanly.
+    assert parse_probe_args([]) is .None
+    assert parse_probe_args(["--unknown", "127.0.0.1"]) is .None
+    assert parse_probe_args(["-p", "0", "127.0.0.1"]) is .None
+    assert parse_probe_args(["-p", "70000", "127.0.0.1"]) is .None
+}
+
+test "format_probe_success labels classical ECDSA honestly and includes both fingerprints" {
+    let info = core.session.HostKeyInfo {
+        kex: .Mlkem768X25519Sha256
+        host_key_alg: .EcdsaSha2Nistp384
+        host_key_blob: []
+        fingerprints: core.kex.Fingerprints {
+            sha256: "SHA256:abc"
+            sha384: "SHA384:def"
+        }
+        server_banner: "SSH-2.0-OpenSSH_10.7"
+        server_kex_offered: ["mlkem768x25519-sha256"]
+        server_host_keys_offered: ["ecdsa-sha2-nistp384"]
+        strict_kex: true
+    }
+    let text = format_probe_success(
+        ProbeOptions { host: "127.0.0.1", port: 2222, strict: false, json: false },
+        info,
+    )
+    assert text.contains("mlkem768x25519-sha256")
+    assert text.contains("ecdsa-sha2-nistp384")
+    assert text.contains("classical")
+    assert text.contains("SHA256:abc")
+    assert text.contains("SHA384:def")
+    assert text.contains("host key is not trusted yet")
+
+    let js = format_probe_success(
+        ProbeOptions { host: "127.0.0.1", port: 2222, strict: false, json: true },
+        info,
+    )
+    assert js.contains("\"ok\":true")
+    assert js.contains("\"status\":\"classical\"")
+    assert js.contains("\"trusted\":false")
+}

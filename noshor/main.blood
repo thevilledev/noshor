@@ -3,7 +3,10 @@ namespace noshor
 pub const VERSION: str = "0.1.0"
 
 /// Entry point for the noshor SSH client, server, and key tool.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
     let args = std.os.args()
     if (args.len() == 0) {
         std.sys.Stdio.write_out(std.bytes.of_str("noshor $VERSION — SSH client, server, and key tool\n"))?
@@ -15,8 +18,30 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         return 0
     }
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
-        std.sys.Stdio.write_out(std.bytes.of_str("usage: noshor [--version | --help]\n"))?
+        std.sys.Stdio.write_out(std.bytes.of_str(
+            "usage: noshor <command> [options]\n\ncommands:\n  probe [--strict] [--json] [-p PORT] HOST   probe SSH server algorithms and host key\n  version                                    print version\n"
+        ))?
         return 0
+    }
+    if (cmd == "probe") {
+        let rest: Vec<str> = []
+        for i in 1..args.len() {
+            rest.push(args[i].clone())
+        }
+        if (rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h")) {
+            std.sys.Stdio.write_out(std.bytes.of_str(
+                "usage: noshor probe [--strict] [--json] [-p PORT | --port PORT] HOST[:PORT]\n"
+            ))?
+            return 0
+        }
+        let opts = match (parse_probe_args(rest.view_of())) {
+            .Some(o) => o
+            .None => {
+                std.sys.Stdio.eprintln("usage: noshor probe [--strict] [--json] [-p PORT | --port PORT] HOST[:PORT]")
+                return 2
+            }
+        }
+        return run_probe(opts)?
     }
     std.sys.Stdio.eprintln("noshor: unknown command: $cmd")
     return 2

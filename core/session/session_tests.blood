@@ -1,0 +1,851 @@
+namespace core.session
+
+/// Helper: drives two sessions until both have no outbound bytes to exchange, optionally
+/// auto-approving the client's host key.
+priv fn pump_pair(
+    mut client: Session,
+    mut server: Session,
+    mut c2s: std.bytes.Bytes,
+    mut s2c: std.bytes.Bytes,
+    auto_approve: bool,
+) -> (Vec<Event>, Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let c_events: Vec<Event> = []
+    let s_events: Vec<Event> = []
+    let rounds: u64 = 0
+    while ((c2s.len() > 0 || s2c.len() > 0) && rounds < 32) {
+        rounds += 1
+        if (c2s.len() > 0 && server.phase() != .Closed) {
+            let chunk = c2s.view_of().to_vec()
+            c2s.clear()
+            let res = server.feed(chunk.view_of(), mut s2c)?
+            if (res.consumed < chunk.len()) {
+                c2s.push_bytes(chunk.view_of()[res.consumed..chunk.len()])
+            }
+            for i in 0..res.events.len() {
+                s_events.push(res.events[i].clone())
+            }
+        }
+        if (s2c.len() > 0 && client.phase() != .Closed && client.phase() != .AwaitingHostKeyApproval) {
+            let chunk = s2c.view_of().to_vec()
+            s2c.clear()
+            let res = client.feed(chunk.view_of(), mut c2s)?
+            if (res.consumed < chunk.len()) {
+                s2c.push_bytes(chunk.view_of()[res.consumed..chunk.len()])
+            }
+            for i in 0..res.events.len() {
+                let ev = res.events[i].clone()
+                if (auto_approve && ev is .HostKeyVerify { .. }) {
+                    client.approve_host_key(mut c2s)?
+                }
+                c_events.push(move ev)
+            }
+        }
+        if (!auto_approve && client.phase() == .AwaitingHostKeyApproval && c2s.len() == 0) {
+            break
+        }
+    }
+    (move c_events, move s_events)
+}
+
+/// Helper: extracts the raw payload of the first plaintext SSH packet in `wire`,
+/// mutates it via callback, and re-frames it with fresh plaintext framing.
+priv fn tamper_first_plaintext_packet(wire: [u8], offset_in_payload: u64, xor_mask: u8) -> Vec<u8> {
+    // Plaintext packet: 4B packet_length | 1B pad_len | payload | padding
+    let out = wire.to_vec()
+    let idx = 5 + offset_in_payload
+    if (idx < out.len()) {
+        out[idx] = out[idx] ^ xor_mask
+    }
+    out
+}
+
+test "in-memory handshake: mlkem1024nistp384-sha384 + ssh-mldsa87-p384 + encrypted data + rekey" {
+    provide { std.sys.Random.Live } {
+    let hk = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+    let keys = ServerHostKeys { mldsa87: .Some(move hk), ecdsa384: .None }
+
+    let client = Session.new_client("0.1.0", core.kex.Policy.strict()) catch {
+        e => { keys.wipe(); fail e }
+    }
+    defer { client.wipe() }
+    let server = Session.new_server("0.1.0", core.kex.Policy.strict(), move keys)?
+    defer { server.wipe() }
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    client.start(mut c2s)?
+    server.start(mut s2c)?
+
+    // First pump WITHOUT auto-approval: client MUST pause in AwaitingHostKeyApproval
+    // and MUST NOT send NEWKEYS or allow payloads.
+    let (ce1, _se1) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.phase() == .AwaitingHostKeyApproval
+    assert !client.is_established()
+    assert !server.is_established()
+    assert c2s.len() == 0
+
+    // Attempting to send payload before approval MUST fail.
+    let dummy_out = std.bytes.Bytes.new()
+    assert (try client.send_payload(std.bytes.of_str("secret"), mut dummy_out)).is_err()
+
+    // Verify HostKeyVerify event was emitted with both fingerprints and PQ labels.
+    let saw_hk = false
+    for i in 0..ce1.len() {
+        if (ce1[i] is .HostKeyVerify { info }) {
+            assert info.kex == .Mlkem1024Nistp384Sha384
+            assert info.host_key_alg == .SshMldsa87P384
+            assert info.fingerprints.sha256.starts_with("SHA256:")
+            assert info.fingerprints.sha384.starts_with("SHA384:")
+            saw_hk = true
+        }
+    }
+    assert saw_hk
+
+    // Now approve host key -> client sends NEWKEYS -> both sides Established!
+    client.approve_host_key(mut c2s)?
+    let (_ce2, _se2) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.is_established()
+    assert server.is_established()
+    assert client.key_generation() == 1
+    assert server.key_generation() == 1
+
+    // Send encrypted payloads in both directions (msg type 5 = SERVICE_REQUEST / 6 = SERVICE_ACCEPT).
+    let req: [u8; 5] = [5, 0, 0, 0, 0]
+    let acc: [u8; 5] = [6, 0, 0, 0, 0]
+    client.send_payload(req, mut c2s)?
+    server.send_payload(acc, mut s2c)?
+    let (ce3, se3) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert ce3.len() == 1 && ce3[0] == .Payload { data: acc.to_vec() }
+    assert se3.len() == 1 && se3[0] == .Payload { data: req.to_vec() }
+
+    // Client-initiated rekey.
+    client.initiate_rekey(mut c2s)?
+    let (_ce4, _se4) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.is_established()
+    assert server.is_established()
+    assert client.key_generation() == 2
+    assert server.key_generation() == 2
+
+    // Server-initiated rekey.
+    server.initiate_rekey(mut s2c)?
+    let (_ce5, _se5) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.is_established()
+    assert server.is_established()
+    assert client.key_generation() == 3
+    assert server.key_generation() == 3
+
+    // Verify encrypted payload still works after rekeys.
+    client.send_payload(req, mut c2s)?
+    let (_ce6, se6) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert se6.len() == 1 && se6[0] == .Payload { data: req.to_vec() }
+    }
+}
+
+test "in-memory handshake: mlkem768x25519-sha256 + ecdsa-sha2-nistp384 + simultaneous rekey" {
+    provide { std.sys.Random.Live } {
+    let hk = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    let keys = ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move hk) }
+
+    // Server offers only mlkem768x25519-sha256 via custom policy, client uses default.
+    let server_policy = core.kex.Policy {
+        strict: false
+        require_strict_kex: true
+        only_kex: .Some(.Mlkem768X25519Sha256)
+    }
+    let client = Session.new_client("0.1.0", core.kex.Policy.default()) catch {
+        e => { keys.wipe(); fail e }
+    }
+    defer { client.wipe() }
+    let server = Session.new_server("0.1.0", server_policy, move keys)?
+    defer { server.wipe() }
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    client.start(mut c2s)?
+    server.start(mut s2c)?
+
+    let (_ce, _se) = pump_pair(mut client, mut server, mut c2s, mut s2c, true)?
+    assert client.is_established()
+    assert server.is_established()
+    assert client.key_generation() == 1
+    assert server.key_generation() == 1
+
+    // SIMULTANEOUS REKEY: both sides initiate rekey BEFORE receiving the peer's KEXINIT!
+    client.initiate_rekey(mut c2s)?
+    server.initiate_rekey(mut s2c)?
+    assert client.phase() == .RekeyWaitPeerKexInit
+    assert server.phase() == .RekeyWaitPeerKexInit
+
+    let (_ce2, _se2) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.is_established()
+    assert server.is_established()
+    assert client.key_generation() == 2
+    assert server.key_generation() == 2
+
+    // Encrypted data works under the new keys.
+    let msg: [u8; 4] = [5, 1, 2, 3]
+    client.send_payload(msg, mut c2s)?
+    let (_ce3, se3) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert se3.len() == 1 && se3[0] == .Payload { data: msg.to_vec() }
+    }
+}
+
+test "client rejecting host key closes cleanly without sending NEWKEYS" {
+    provide { std.sys.Random.Live } {
+    let hk = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    let keys = ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move hk) }
+    let client = Session.new_client("0.1.0", core.kex.Policy.default()) catch {
+        e => { keys.wipe(); fail e }
+    }
+    defer { client.wipe() }
+    let server = Session.new_server("0.1.0", core.kex.Policy.default(), move keys)?
+    defer { server.wipe() }
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    client.start(mut c2s)?
+    server.start(mut s2c)?
+
+    let (_ce, _se) = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+    assert client.phase() == .AwaitingHostKeyApproval
+
+    client.reject_host_key(.HostKeyNotVerifiable, "user rejected host key", mut c2s)?
+    assert client.phase() == .Closed
+    assert !client.is_established()
+
+    // Server receives DISCONNECT and closes cleanly with PeerDisconnected.
+    let res = try server.feed(c2s.view_of(), mut s2c)
+    assert server.phase() == .Closed
+    assert !server.is_established()
+    assert res is .Err(.PeerDisconnected { reason: .HostKeyNotVerifiable, .. })
+    }
+}
+
+test "tampered ML-KEM ciphertext, host key, signature, C_INIT, and stripped KEXINIT are all refused" {
+    provide { std.sys.Random.Live } {
+    // 1. Tampered ML-KEM ciphertext in S_REPLY -> silent ML-KEM implicit rejection
+    //    -> wrong K -> wrong H -> host signature verification MUST fail!
+    let hk1 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+    let keys1 = ServerHostKeys { mldsa87: .Some(move hk1), ecdsa384: .None }
+    let c1 = Session.new_client("0.1.0", core.kex.Policy.default()) catch {
+        e => { keys1.wipe(); fail e }
+    }
+    defer { c1.wipe() }
+    let s1 = Session.new_server("0.1.0", core.kex.Policy.default(), move keys1)?
+    defer { s1.wipe() }
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    c1.start(mut c2s)?
+    s1.start(mut s2c)?
+    // Exchange banners + KEXINITs.
+    let b_c = c2s.view_of().to_vec()
+    c2s.clear()
+    let _ = s1.feed(b_c.view_of(), mut s2c)?
+    let b_s = s2c.view_of().to_vec()
+    s2c.clear()
+    let _ = c1.feed(b_s.view_of(), mut c2s)?
+    // Client has now sent KEXINIT + HYBRID_INIT in c2s; feed to server so server sends HYBRID_REPLY + NEWKEYS.
+    let c_init_wire = c2s.view_of().to_vec()
+    c2s.clear()
+    let _ = s1.feed(c_init_wire.view_of(), mut s2c)?
+
+    // Server's s2c starts with SSH_MSG_KEX_HYBRID_REPLY:
+    // payload[0] = 31, payload[1..5] = len(K_S), payload[5..5+len(K_S)] = K_S,
+    // then 4B len(S_REPLY), then S_REPLY (starting with ML-KEM ciphertext!).
+    let s_reply_wire = s2c.view_of().to_vec()
+    let ks_len = (((s_reply_wire[6].to_u64()) << 24)
+        | ((s_reply_wire[7].to_u64()) << 16)
+        | ((s_reply_wire[8].to_u64()) << 8)
+        | (s_reply_wire[9].to_u64()))
+    let ct_offset_in_payload = 1 + 4 + ks_len + 4
+    let tampered_ct = tamper_first_plaintext_packet(s_reply_wire.view_of(), ct_offset_in_payload, 0x01)
+    let r_ct = try c1.feed(tampered_ct.view_of(), mut c2s)
+    assert r_ct.is_err()
+    assert !c1.is_established()
+
+    // 2. Tampered signature in S_REPLY -> refused.
+    let hk2 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    let keys2 = ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move hk2) }
+    let c2 = Session.new_client("0.1.0", core.kex.Policy.default()) catch {
+        e => { keys2.wipe(); fail e }
+    }
+    defer { c2.wipe() }
+    let s2 = Session.new_server("0.1.0", core.kex.Policy.default(), move keys2)?
+    defer { s2.wipe() }
+    let c2s2 = std.bytes.Bytes.new()
+    let s2c2 = std.bytes.Bytes.new()
+    c2.start(mut c2s2)?
+    s2.start(mut s2c2)?
+    let w1 = c2s2.view_of().to_vec()
+    c2s2.clear()
+    let _ = s2.feed(w1.view_of(), mut s2c2)?
+    let w2 = s2c2.view_of().to_vec()
+    s2c2.clear()
+    let _ = c2.feed(w2.view_of(), mut c2s2)?
+    let w3 = c2s2.view_of().to_vec()
+    c2s2.clear()
+    let _ = s2.feed(w3.view_of(), mut s2c2)?
+
+    let sr2 = s2c2.view_of().to_vec()
+    let ks_len2 = (((sr2[6].to_u64()) << 24) | ((sr2[7].to_u64()) << 16) | ((sr2[8].to_u64()) << 8) | (sr2[9].to_u64()))
+    let srep_len_off = 5 + 1 + 4 + ks_len2
+    let srep_len = (((sr2[srep_len_off].to_u64()) << 24)
+        | ((sr2[srep_len_off + 1].to_u64()) << 16)
+        | ((sr2[srep_len_off + 2].to_u64()) << 8)
+        | (sr2[srep_len_off + 3].to_u64()))
+    let sig_off_in_payload = 1 + 4 + ks_len2 + 4 + srep_len + 4 + 20
+    let tampered_sig = tamper_first_plaintext_packet(sr2.view_of(), sig_off_in_payload, 0x01)
+    let r_sig = try c2.feed(tampered_sig.view_of(), mut c2s2)
+    assert r_sig.is_err()
+    assert !c2.is_established()
+
+    // 3. Stripped/tampered KEXINIT (MITM alters cookie/algorithm list in transit) -> refused!
+    let hk3 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    let keys3 = ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move hk3) }
+    let c3 = Session.new_client("0.1.0", core.kex.Policy.default()) catch {
+        e => { keys3.wipe(); fail e }
+    }
+    defer { c3.wipe() }
+    let s3 = Session.new_server("0.1.0", core.kex.Policy.default(), move keys3)?
+    defer { s3.wipe() }
+    let c2s3 = std.bytes.Bytes.new()
+    let s2c3 = std.bytes.Bytes.new()
+    c3.start(mut c2s3)?
+    s3.start(mut s2c3)?
+    // Exchange banners only.
+    let cb = c2s3.view_of().to_vec()
+    c2s3.clear()
+    let _ = s3.feed(cb.view_of(), mut s2c3)?
+    // Server has sent banner + KEXINIT in s2c3. Flip a byte in server's KEXINIT cookie (after 22B banner + 5B hdr + 1B msg_type).
+    let sb_and_ki = s2c3.view_of().to_vec()
+    s2c3.clear()
+    sb_and_ki[22 + 5 + 1] = sb_and_ki[22 + 5 + 1] ^ 0xff
+    let _ = c3.feed(sb_and_ki.view_of(), mut c2s3)?
+    // Feed client's KEXINIT + HYBRID_INIT to server, then server's reply back to client.
+    let ck = c2s3.view_of().to_vec()
+    c2s3.clear()
+    let _ = s3.feed(ck.view_of(), mut s2c3)?
+    let r_ki = try c3.feed(s2c3.view_of(), mut c2s3)
+    assert r_ki.is_err()
+    assert !c3.is_established()
+
+    // 4. Strict KEX rejects SSH_MSG_IGNORE before initial NEWKEYS.
+    let hk4 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+    let keys4 = ServerHostKeys { mldsa87: .None, ecdsa384: .Some(move hk4) }
+    let s4 = Session.new_server("0.1.0", core.kex.Policy.default(), move keys4)?
+    defer { s4.wipe() }
+    let out4 = std.bytes.Bytes.new()
+    s4.start(mut out4)?
+    let ignore_buf = std.bytes.Bytes.new()
+    ignore_buf.push_bytes(std.bytes.of_str("SSH-2.0-attacker\r\n"))
+    let pw = core.packet.PacketWriter.new(false)
+    defer { pw.wipe() }
+    let ig_payload = std.bytes.Bytes.new()
+    core.transport.encode_ignore([1, 2, 3], mut ig_payload)?
+    pw.write_packet(ig_payload.view_of(), mut ignore_buf)?
+    let r_ig = try s4.feed(ignore_buf.view_of(), mut out4)
+    assert r_ig.is_err()
+    }
+}
+
+test "RekeyTracker wired into Session: counters, soft-trigger rekey, reset on NEWKEYS, and hard stall disconnect" {
+    provide { std.sys.Random.Live } {
+        let client = Session.new_client("0.1.0", core.kex.Policy.default())?
+        defer { client.wipe() }
+        let hk = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        let s_keys = ServerHostKeys.single(move hk)
+        let server = Session.new_server("0.1.0", core.kex.Policy.default(), move s_keys)?
+        defer { server.wipe() }
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        client.start(mut c2s)?
+        server.start(mut s2c)?
+        let _ = pump_pair(mut client, mut server, mut c2s, mut s2c, true)?
+        assert client.is_established() && server.is_established()
+
+        // Send encrypted payload and verify RekeyTracker records bytes & packets.
+        let msg = std.bytes.of_str("hello-rekey-tracker")
+        client.send_payload(msg.view_of(), mut c2s)?
+        assert client.rekey_tracker().send_packets() == 1
+        assert client.rekey_tracker().send_bytes() > msg.len()
+        let _ = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+        assert server.rekey_tracker().recv_packets() == 1
+        assert server.rekey_tracker().recv_bytes() > msg.len()
+
+        // Soft trigger at 1 hour (3600s) initiates rekey automatically.
+        client.tick(3600, mut c2s)?
+        assert client.phase() == .RekeyWaitPeerKexInit
+        assert c2s.len() > 0
+
+        // Complete the rekey and verify counters reset to 0 and key_generation increments.
+        let _ = pump_pair(mut client, mut server, mut c2s, mut s2c, false)?
+        assert client.is_established() && server.is_established()
+        assert client.key_generation() == 2
+        assert client.rekey_tracker().send_bytes() == 0
+        assert client.rekey_tracker().send_packets() == 0
+        assert server.rekey_tracker().recv_bytes() == 0
+        assert server.rekey_tracker().recv_packets() == 0
+
+        // Trigger a second soft rekey at 7200s, then stall for 60s -> hard ceiling disconnect.
+        client.tick(7200, mut c2s)?
+        assert client.phase() == .RekeyWaitPeerKexInit
+        c2s.clear()
+        let stall_res = try client.tick(7260, mut c2s)
+        assert stall_res is .Err(.RekeyLimitExceeded)
+        assert client.is_closed()
+        assert c2s.len() > 0
+    }
+}
+
+test "RekeyWaitPeerKexInit rejects unexpected KEX messages (21, 30, 31)" {
+    provide { std.sys.Random.Live } {
+        let bad_types: [u8; 3] = [core.kex.MSG_NEWKEYS, core.kex.MSG_KEX_HYBRID_INIT, core.kex.MSG_KEX_HYBRID_REPLY]
+        for idx in 0..bad_types.len() {
+            let client = Session.new_client("0.1.0", core.kex.Policy.default())?
+            defer { client.wipe() }
+            let hk = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+            let s_keys = ServerHostKeys.single(move hk)
+            let server = Session.new_server("0.1.0", core.kex.Policy.default(), move s_keys)?
+            defer { server.wipe() }
+
+            let c2s = std.bytes.Bytes.new()
+            let s2c = std.bytes.Bytes.new()
+            client.start(mut c2s)?
+            server.start(mut s2c)?
+            let _ = pump_pair(mut client, mut server, mut c2s, mut s2c, true)?
+            assert client.is_established() && server.is_established()
+
+            // Client initiates rekey -> now in RekeyWaitPeerKexInit.
+            client.initiate_rekey(mut c2s)?
+            assert client.phase() == .RekeyWaitPeerKexInit
+
+            // Server sends an encrypted packet with unexpected KEX message type (21/30/31) under old key.
+            let bad_payload: [u8; 1] = [bad_types[idx]]
+            let bad_wire = std.bytes.Bytes.new()
+            server.writer.write_packet(bad_payload, mut bad_wire)?
+
+            let out = std.bytes.Bytes.new()
+            let res = try client.feed(bad_wire.view_of(), mut out)
+            assert res is .Err(.UnexpectedMessage { msg_type }) && msg_type == bad_types[idx]
+            assert client.is_closed()
+            assert out.len() > 0
+        }
+    }
+}
+
+test "send_disconnect_and_close truncates long wire descriptions while preserving full local error" {
+    provide { std.sys.Random.Live } {
+        let client = Session.new_client("0.1.0", core.kex.Policy.default())?
+        defer { client.wipe() }
+
+        let c2s = std.bytes.Bytes.new()
+        client.start(mut c2s)?
+
+        // Feed a server banner + huge KEXINIT (>1024 bytes of unsupported KEX algorithm names).
+        let s2c = std.bytes.Bytes.new()
+        s2c.push_bytes(std.bytes.of_str("SSH-2.0-huge_peer\r\n"))
+        let big_kex: Vec<str> = []
+        for i in 0..45 {
+            big_kex.push("unsupported-kex-algorithm-name-number-$i@example.invalid")
+        }
+        big_kex.push("kex-strict-s-v00@openssh.com")
+        let huge_ki = core.kex.KexInit {
+            cookie: [7; 16]
+            kex_algorithms: move big_kex
+            server_host_key_algorithms: ["ecdsa-sha2-nistp384"]
+            encryption_c2s: ["aes256-gcm@openssh.com"]
+            encryption_s2c: ["aes256-gcm@openssh.com"]
+            mac_c2s: []
+            mac_s2c: []
+            compression_c2s: ["none"]
+            compression_s2c: ["none"]
+            languages_c2s: []
+            languages_s2c: []
+            first_kex_packet_follows: false
+            reserved: 0
+        }
+        let ki_bytes = huge_ki.to_bytes()?
+        let pw = core.packet.PacketWriter.new(false)
+        defer { pw.wipe() }
+        pw.write_packet(ki_bytes.view_of(), mut s2c)?
+
+        c2s.clear()
+        let res = try client.feed(s2c.view_of(), mut c2s)
+        assert res is .Err(.NegotiationFailed { err }) && err.message.len() > core.transport.MAX_DESCRIPTION_LEN
+        assert client.is_closed()
+
+        // Verify the client still emitted a valid SSH_MSG_DISCONNECT packet on the wire (after its KEXINIT).
+        let pr = core.packet.PacketReader.new(false)
+        defer { pr.wipe() }
+        let pos: u64 = 0
+        let found_disconnect = false
+        while (pos < c2s.len()) {
+            let step = pr.step(c2s.view_of()[pos..c2s.len()])?
+            pos += step.consumed
+            if (step.payload is .Some(p)) {
+                if (p.len() > 0 && p[0] == core.transport.MSG_DISCONNECT) {
+                    let tm = core.transport.decode_message(p.view_of())?
+                    assert tm is .Disconnect { msg } && msg.description.len() <= core.transport.MAX_DESCRIPTION_LEN
+                    found_disconnect = true
+                }
+            }
+        }
+        assert found_disconnect
+    }
+}
+
+test "server emits SSH_MSG_EXT_INFO with server-sig-algs after initial NEWKEYS and late EXT_INFO is rejected" {
+    provide { std.sys.Random.Live } {
+        let client = Session.new_client("0.1.0", core.kex.Policy.default())?
+        defer { client.wipe() }
+        let hk = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        let s_keys = ServerHostKeys.single(move hk)
+        let server = Session.new_server("0.1.0", core.kex.Policy.default(), move s_keys)?
+        defer { server.wipe() }
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        client.start(mut c2s)?
+        server.start(mut s2c)?
+        let (c_evs, _s_evs) = pump_pair(mut client, mut server, mut c2s, mut s2c, true)?
+        assert client.is_established() && server.is_established()
+
+        // Client MUST have received Event.ExtInfo containing "server-sig-algs" right after initial NEWKEYS.
+        let saw_ext_info = false
+        let needle = std.bytes.of_str("server-sig-algs")
+        for i in 0..c_evs.len() {
+            if (c_evs[i] is .ExtInfo { payload }) {
+                assert payload.len() > 0 && payload[0] == core.kex.MSG_EXT_INFO
+                // Check substring "server-sig-algs" in payload bytes.
+                for j in 0..(payload.len() - needle.len() + 1) {
+                    let matched = true
+                    for k in 0..needle.len() {
+                        if (payload[j + k] != needle[k]) {
+                            matched = false
+                            break
+                        }
+                    }
+                    if (matched) {
+                        saw_ext_info = true
+                        break
+                    }
+                }
+            }
+        }
+        assert saw_ext_info
+
+        // Sending a second / late SSH_MSG_EXT_INFO MUST be rejected with ProtocolError.
+        let late_ext = std.bytes.Bytes.new()
+        core.kex.encode_ext_info_server_sig_algs(core.kex.Policy.default(), mut late_ext)?
+        let wire = std.bytes.Bytes.new()
+        server.writer.write_packet(late_ext.view_of(), mut wire)?
+        let out = std.bytes.Bytes.new()
+        let res = try client.feed(wire.view_of(), mut out)
+        assert res is .Err(.UnexpectedMessage { msg_type }) && msg_type == core.kex.MSG_EXT_INFO
+        assert client.is_closed()
+    }
+}
+
+test "server changing its host key during rekey is rejected with HostKeyChangedOnRekey" {
+    provide { std.sys.Random.Live } {
+        let client = Session.new_client("0.1.0", core.kex.Policy.default())?
+        defer { client.wipe() }
+        let hk1 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        let s_keys1 = ServerHostKeys.single(move hk1)
+        let server = Session.new_server("0.1.0", core.kex.Policy.default(), move s_keys1)?
+        defer { server.wipe() }
+
+        let c2s = std.bytes.Bytes.new()
+        let s2c = std.bytes.Bytes.new()
+        client.start(mut c2s)?
+        server.start(mut s2c)?
+        let _ = pump_pair(mut client, mut server, mut c2s, mut s2c, true)?
+        assert client.is_established() && server.is_established()
+
+        // Swap the server's host key to a different ECDSA-P384 key before rekey.
+        let hk2 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        let old_keys = std.mem.replace(mut server.server_host_keys, ServerHostKeys.single(move hk2))
+        old_keys.wipe()
+
+        client.initiate_rekey(mut c2s)?
+        let res = try pump_pair(mut client, mut server, mut c2s, mut s2c, false)
+        assert res is .Err(.HostKeyChangedOnRekey)
+        assert client.is_closed()
+    }
+}
+
+// ============================================================================
+// Formal state-machine model checked exhaustively with Blood's `verify` package
+// ============================================================================
+//
+// Proves all 5 Task S2 properties across all reachable interleavings (including
+// host-key rejection, client-initiated rekey, server-initiated rekey, and
+// simultaneous rekey) with `deadlock: true`:
+//   1. No session without ML-KEM (`mlkem_used`)
+//   2. No data before both sides finish (`no_data_before_both_finished`)
+//   3. No session with an unapproved host key (`no_session_with_unapproved_host_key`)
+//   4. No old key after NEWKEYS (`no_old_key_after_newkeys`)
+//   5. No deadlock in simultaneous rekey (exhaustive BFS with `deadlock: true`)
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SidePhase {
+    Init
+    KexSent
+    HybridDone
+    AwaitHostApproval
+    NewKeysSent
+    Established
+    RekeySent
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ProtoState {
+    c_phase: SidePhase
+    s_phase: SidePhase
+    mlkem_used: bool
+    host_key_approved: bool
+    c_key_gen: u8
+    s_key_gen: u8
+    c_newkeys_sent: bool
+    s_newkeys_sent: bool
+    data_sent: bool
+    old_key_used_after_newkeys: bool
+    rekey_count: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ProtoAct {
+    ClientSendKexInit
+    ServerSendKexInit
+    ExchangeHybridMlkem
+    ClientApproveHostKey
+    ClientRejectHostKey
+    ClientSendNewKeys
+    ServerSendNewKeys
+    ClientRecvServerNewKeys
+    ServerRecvClientNewKeys
+    SendAppData
+    ClientInitiateRekey
+    ServerInitiateRekey
+    SimultaneousRekeyCompleteHybrid
+    DoneStutter
+}
+
+@derive(Copy, Eq)
+priv struct ProtoModel {
+    max_rekeys: u8
+}
+
+impl verify.Named<ProtoAct> for ProtoModel {
+    fn action_name(_m: ProtoModel, a: ProtoAct) -> str {
+        match (a) {
+            .ClientSendKexInit => "client_send_kexinit"
+            .ServerSendKexInit => "server_send_kexinit"
+            .ExchangeHybridMlkem => "exchange_hybrid_mlkem"
+            .ClientApproveHostKey => "client_approve_host_key"
+            .ClientRejectHostKey => "client_reject_host_key"
+            .ClientSendNewKeys => "client_send_newkeys"
+            .ServerSendNewKeys => "server_send_newkeys"
+            .ClientRecvServerNewKeys => "client_recv_server_newkeys"
+            .ServerRecvClientNewKeys => "server_recv_client_newkeys"
+            .SendAppData => "send_app_data"
+            .ClientInitiateRekey => "client_initiate_rekey"
+            .ServerInitiateRekey => "server_initiate_rekey"
+            .SimultaneousRekeyCompleteHybrid => "simultaneous_rekey_complete_hybrid"
+            .DoneStutter => "done_stutter"
+        }
+    }
+}
+
+impl verify.Model<ProtoState, ProtoAct> for ProtoModel {
+    fn init(_m: ProtoModel, mut out: Vec<ProtoState>) {
+        out.push(ProtoState {
+            c_phase: .Init
+            s_phase: .Init
+            mlkem_used: false
+            host_key_approved: false
+            c_key_gen: 0
+            s_key_gen: 0
+            c_newkeys_sent: false
+            s_newkeys_sent: false
+            data_sent: false
+            old_key_used_after_newkeys: false
+            rekey_count: 0
+        })
+    }
+
+    fn actions(m: ProtoModel, s: ProtoState, mut out: Vec<ProtoAct>) {
+        if (s.c_phase == .Closed || s.s_phase == .Closed) {
+            out.push(.DoneStutter)
+            return
+        }
+        if (s.c_phase == .Init) {
+            out.push(.ClientSendKexInit)
+        }
+        if (s.s_phase == .Init) {
+            out.push(.ServerSendKexInit)
+        }
+        if (s.c_phase == .KexSent && s.s_phase == .KexSent) {
+            out.push(.ExchangeHybridMlkem)
+        }
+        if (s.c_phase == .AwaitHostApproval) {
+            out.push(.ClientApproveHostKey)
+            out.push(.ClientRejectHostKey)
+        }
+        if (s.c_phase == .HybridDone && s.host_key_approved) {
+            out.push(.ClientSendNewKeys)
+        }
+        if (s.s_phase == .HybridDone) {
+            out.push(.ServerSendNewKeys)
+        }
+        if (s.c_phase == .NewKeysSent && s.s_newkeys_sent) {
+            out.push(.ClientRecvServerNewKeys)
+        }
+        if (s.s_phase == .NewKeysSent && s.c_newkeys_sent) {
+            out.push(.ServerRecvClientNewKeys)
+        }
+        if (s.c_phase == .Established && s.s_phase == .Established) {
+            out.push(.SendAppData)
+            if (s.rekey_count < m.max_rekeys) {
+                out.push(.ClientInitiateRekey)
+                out.push(.ServerInitiateRekey)
+            } else {
+                out.push(.DoneStutter)
+            }
+        }
+        // Single-sided or simultaneous rekey: peer responds with KEXINIT or both already sent KEXINIT.
+        if (s.c_phase == .RekeySent && s.s_phase == .Established) {
+            out.push(.ServerInitiateRekey)
+        }
+        if (s.s_phase == .RekeySent && s.c_phase == .Established) {
+            out.push(.ClientInitiateRekey)
+        }
+        if (s.c_phase == .RekeySent && s.s_phase == .RekeySent) {
+            out.push(.SimultaneousRekeyCompleteHybrid)
+        }
+    }
+
+    fn step(m: ProtoModel, s: ProtoState, a: ProtoAct) -> Option<ProtoState> {
+        let next = s
+        match (a) {
+            .ClientSendKexInit => {
+                if (s.c_phase != .Init) { return .None }
+                next.c_phase = .KexSent
+                .Some(next)
+            }
+            .ServerSendKexInit => {
+                if (s.s_phase != .Init) { return .None }
+                next.s_phase = .KexSent
+                .Some(next)
+            }
+            .ExchangeHybridMlkem => {
+                if (s.c_phase != .KexSent || s.s_phase != .KexSent) { return .None }
+                next.mlkem_used = true
+                // Initial KEX requires explicit host-key approval before client sends NEWKEYS.
+                next.c_phase = .AwaitHostApproval
+                next.s_phase = .HybridDone
+                .Some(next)
+            }
+            .ClientApproveHostKey => {
+                if (s.c_phase != .AwaitHostApproval) { return .None }
+                next.host_key_approved = true
+                next.c_phase = .HybridDone
+                .Some(next)
+            }
+            .ClientRejectHostKey => {
+                if (s.c_phase != .AwaitHostApproval) { return .None }
+                next.c_phase = .Closed
+                next.s_phase = .Closed
+                .Some(next)
+            }
+            .ClientSendNewKeys => {
+                if (s.c_phase != .HybridDone || !s.host_key_approved) { return .None }
+                next.c_newkeys_sent = true
+                next.c_key_gen += 1
+                next.c_phase = .NewKeysSent
+                .Some(next)
+            }
+            .ServerSendNewKeys => {
+                if (s.s_phase != .HybridDone) { return .None }
+                next.s_newkeys_sent = true
+                next.s_key_gen += 1
+                next.s_phase = .NewKeysSent
+                .Some(next)
+            }
+            .ClientRecvServerNewKeys => {
+                if (s.c_phase != .NewKeysSent || !s.s_newkeys_sent) { return .None }
+                next.c_phase = .Established
+                .Some(next)
+            }
+            .ServerRecvClientNewKeys => {
+                if (s.s_phase != .NewKeysSent || !s.c_newkeys_sent) { return .None }
+                next.s_phase = .Established
+                .Some(next)
+            }
+            .SendAppData => {
+                if (s.c_phase != .Established || s.s_phase != .Established) { return .None }
+                next.data_sent = true
+                if (s.c_key_gen != s.s_key_gen || s.c_key_gen == 0) {
+                    next.old_key_used_after_newkeys = true
+                }
+                .Some(next)
+            }
+            .ClientInitiateRekey => {
+                if (s.c_phase != .Established) { return .None }
+                if (s.s_phase == .Established && s.rekey_count >= m.max_rekeys) { return .None }
+                next.c_phase = .RekeySent
+                next.c_newkeys_sent = false
+                .Some(next)
+            }
+            .ServerInitiateRekey => {
+                if (s.s_phase != .Established) { return .None }
+                if (s.c_phase == .Established && s.rekey_count >= m.max_rekeys) { return .None }
+                next.s_phase = .RekeySent
+                next.s_newkeys_sent = false
+                .Some(next)
+            }
+            .SimultaneousRekeyCompleteHybrid => {
+                if (s.c_phase != .RekeySent || s.s_phase != .RekeySent) { return .None }
+                next.mlkem_used = true
+                next.rekey_count += 1
+                next.c_phase = .HybridDone
+                next.s_phase = .HybridDone
+                .Some(next)
+            }
+            .DoneStutter => .Some(next)
+        }
+    }
+
+    fn check(_m: ProtoModel, s: ProtoState, mut broken: Vec<verify.FailureId>) {
+        // 1. No session without ML-KEM.
+        if ((s.c_phase == .Established || s.s_phase == .Established) && !s.mlkem_used) {
+            broken.push(verify.FailureId.invariant("kex", .Custom("session_without_mlkem")))
+        }
+        // 2. No data before both sides finish.
+        if (s.data_sent && (s.c_key_gen == 0 || s.s_key_gen == 0)) {
+            broken.push(verify.FailureId.invariant("data", .Custom("data_before_both_finished")))
+        }
+        // 3. No session with an unapproved host key.
+        if ((s.c_phase == .Established || s.s_phase == .Established || s.c_newkeys_sent) && !s.host_key_approved) {
+            broken.push(verify.FailureId.invariant("hostkey", .Custom("session_with_unapproved_host_key")))
+        }
+        // 4. No old key after NEWKEYS.
+        if (s.old_key_used_after_newkeys) {
+            broken.push(verify.FailureId.invariant("newkeys", .Custom("old_key_after_newkeys")))
+        }
+    }
+}
+
+test "verify model proves all 5 Task S2 safety and deadlock-freedom properties" {
+    let sp = verify.spec<ProtoModel, ProtoState, ProtoAct>(ProtoModel { max_rekeys: 2 })
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "ssh_transport_s2"
+        deadlock: true
+        max_states: .Some(10000)
+        max_depth: .Some(64)
+    })
+    assert explored.verdict is .Proved { .. }
+}

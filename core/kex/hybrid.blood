@@ -1,0 +1,917 @@
+/// RFC 10042 hybrid post-quantum key exchange (`mlkem1024nistp384-sha384` and
+/// `mlkem768x25519-sha256`), exchange hash `H`, and RFC 4253 §7.2 / RFC 5647 §5.1
+/// session key derivation (`docs/spec.md` §3.1, §5.2, §9 KEX-1..8).
+namespace core.kex
+
+/// Maximum wire size accepted for `K_S` (server host public key blob).
+pub const MAX_HOST_KEY_BLOB_LEN: u64 = 4_096
+
+/// Maximum wire size accepted for `sig_H` (server host signature blob).
+pub const MAX_SIG_BLOB_LEN: u64 = 8_192
+
+/// Errors produced during RFC 10042 hybrid key exchange and key derivation.
+@derive(Copy, Eq, Show)
+pub enum HybridError {
+    WrongMessageType
+    InvalidLength
+    BadMlkemKey
+    BadClassicalKey
+    LowOrderPoint
+    WireError { err: core.wire.Error }
+    KeyDerivationFailed
+    RandomFailed
+}
+
+/// Decoded `SSH_MSG_KEX_HYBRID_REPLY` (message 31, RFC 10042 §2.2).
+@derive(Eq, Show)
+pub struct HybridReply {
+    pub host_key_blob: Vec<u8>
+    pub s_reply: Vec<u8>
+    pub sig_h: Vec<u8>
+}
+
+/// Encodes `SSH_MSG_KEX_HYBRID_INIT` (message 30, RFC 10042 §2.2).
+pub fn encode_hybrid_init(c_init: [u8], mut out: std.bytes.Bytes) fails { HybridError } {
+    core.wire.write_byte(mut out, MSG_KEX_HYBRID_INIT)
+    core.wire.write_string_bytes(mut out, c_init) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Decodes `SSH_MSG_KEX_HYBRID_INIT` (message 30), enforcing exact `C_INIT` length
+/// for `alg` and rejecting trailing bytes (RFC 10042 §2.1–2.2, KEX-3).
+pub fn decode_hybrid_init(alg: KexAlg, payload: [u8]) -> Vec<u8> fails { HybridError } {
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype != MSG_KEX_HYBRID_INIT) {
+        fail .WrongMessageType
+    }
+    let expected = alg.c_init_len()
+    let c_init = c.read_string_bytes(payload, expected) catch {
+        e => fail .WireError { err: e }
+    }
+    c.finish(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (c_init.len() != expected) {
+        fail .InvalidLength
+    }
+    c_init
+}
+
+/// Encodes `SSH_MSG_KEX_HYBRID_REPLY` (message 31, RFC 10042 §2.2).
+pub fn encode_hybrid_reply(
+    host_key_blob: [u8],
+    s_reply: [u8],
+    sig_h: [u8],
+    mut out: std.bytes.Bytes,
+) fails { HybridError } {
+    core.wire.write_byte(mut out, MSG_KEX_HYBRID_REPLY)
+    core.wire.write_string_bytes(mut out, host_key_blob) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_bytes(mut out, s_reply) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_bytes(mut out, sig_h) catch {
+        e => fail .WireError { err: e }
+    }
+}
+
+/// Decodes `SSH_MSG_KEX_HYBRID_REPLY` (message 31), enforcing exact `S_REPLY` length
+/// for `alg`, bounding `K_S` and `sig_H`, and rejecting trailing bytes (RFC 10042 §2.1–2.2, KEX-3).
+pub fn decode_hybrid_reply(alg: KexAlg, payload: [u8]) -> HybridReply fails { HybridError } {
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype != MSG_KEX_HYBRID_REPLY) {
+        fail .WrongMessageType
+    }
+    let host_key_blob = c.read_string_bytes(payload, MAX_HOST_KEY_BLOB_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    let expected = alg.s_reply_len()
+    let s_reply = c.read_string_bytes(payload, expected) catch {
+        e => fail .WireError { err: e }
+    }
+    let sig_h = c.read_string_bytes(payload, MAX_SIG_BLOB_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    c.finish(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (s_reply.len() != expected) {
+        fail .InvalidLength
+    }
+    HybridReply {
+        host_key_blob: move host_key_blob
+        s_reply: move s_reply
+        sig_h: move sig_h
+    }
+}
+
+/// Linear combined hybrid shared secret `K = HASH(K_PQ || K_CL)` (RFC 10042 §2.4).
+/// Must be explicitly consumed via `SharedSecret.wipe`.
+pub linear struct SharedSecret {
+    alg: KexAlg
+    secret: std.crypto.Secret<Vec<u8>>
+}
+
+impl std.Show for SharedSecret {
+    pub fn show(s: SharedSecret, mut out: str) {
+        let _ = s
+        out.push("<SharedSecret:REDACTED>")
+    }
+}
+
+/// Returns the algorithm used to derive `s`.
+pub fn SharedSecret.alg(s: SharedSecret) -> KexAlg {
+    s.alg
+}
+
+/// Exposes the raw bytes of `K` for hashing/derivation (`32B` for SHA-256, `48B` for SHA-384).
+pub fn SharedSecret.expose_bytes(s: SharedSecret) -> [u8] from { s } {
+    s.secret.expose_bytes()
+}
+
+/// Wipes `K` and consumes the linear `SharedSecret`.
+pub fn SharedSecret.wipe(move s: SharedSecret) {
+    let SharedSecret { alg: _, secret } = move s
+    secret.wipe()
+}
+
+/// Computes `K = HASH(K_PQ || K_CL)` per RFC 10042 §2.4 (`KEX-6`) and wipes temporary buffers.
+priv fn combine_shared_secret(alg: KexAlg, k_pq: [u8], k_cl: [u8]) -> SharedSecret {
+    match (alg) {
+        .Mlkem1024Nistp384Sha384 => {
+            let h = std.crypto.Sha384.new()
+            defer { h.wipe() }
+            h.update(k_pq)
+            h.update(k_cl)
+            let digest = h.finish()
+            defer { std.mem.volatile_zero(mut digest) }
+            let buf = Vec.with_capacity<u8>(48)
+            for i in 0..48 {
+                buf.push(digest[i])
+            }
+            SharedSecret {
+                alg: alg
+                secret: std.crypto.Secret.new(move buf)
+            }
+        }
+        .Mlkem768X25519Sha256 => {
+            let h = std.crypto.Sha256.new()
+            defer { h.wipe() }
+            h.update(k_pq)
+            h.update(k_cl)
+            let digest = h.finish()
+            defer { std.mem.volatile_zero(mut digest) }
+            let buf = Vec.with_capacity<u8>(32)
+            for i in 0..32 {
+                buf.push(digest[i])
+            }
+            SharedSecret {
+                alg: alg
+                secret: std.crypto.Secret.new(move buf)
+            }
+        }
+    }
+}
+
+/// Linear client ephemeral hybrid keypair (RFC 10042 §2.1, `KEX-7`).
+/// Fresh for every exchange and always wiped on completion or error.
+pub linear enum ClientEphemeral {
+    Mlkem1024P384 {
+        mlkem_dk: std.crypto.Secret<Vec<u8>>
+        p384_sk: p384.PrivateKey
+        c_init: Vec<u8>
+    }
+    Mlkem768X25519 {
+        mlkem_dk: std.crypto.Secret<Vec<u8>>
+        x25519_sk: std.crypto.Secret<[u8; 32]>
+        c_init: Vec<u8>
+    }
+}
+
+/// Returns the KEX algorithm of `eph`.
+pub fn ClientEphemeral.alg(eph: ClientEphemeral) -> KexAlg {
+    match (eph) {
+        .Mlkem1024P384 { mlkem_dk: _, p384_sk: _, c_init: _ } => .Mlkem1024Nistp384Sha384
+        .Mlkem768X25519 { mlkem_dk: _, x25519_sk: _, c_init: _ } => .Mlkem768X25519Sha256
+    }
+}
+
+/// Returns a view of the client's `C_INIT = C_PK2 || C_PK1` bytes.
+pub fn ClientEphemeral.c_init(eph: ClientEphemeral) -> [u8] from { eph } {
+    match (eph) {
+        .Mlkem1024P384 { mlkem_dk: _, p384_sk: _, c_init } => c_init.view_of()
+        .Mlkem768X25519 { mlkem_dk: _, x25519_sk: _, c_init } => c_init.view_of()
+    }
+}
+
+/// Wipes all ephemeral secret key material and consumes `eph`.
+pub fn ClientEphemeral.wipe(move eph: ClientEphemeral) {
+    match (move eph) {
+        .Mlkem1024P384 { mlkem_dk, p384_sk, c_init: _ } => {
+            mlkem_dk.wipe()
+            p384_sk.wipe()
+        }
+        .Mlkem768X25519 { mlkem_dk, x25519_sk, c_init: _ } => {
+            mlkem_dk.wipe()
+            x25519_sk.wipe()
+        }
+    }
+}
+
+/// Generates a fresh ephemeral hybrid keypair from `std.sys.Random` (RFC 10042 §2.1, §5, `KEX-7`).
+pub fn ClientEphemeral.generate(alg: KexAlg) -> ClientEphemeral
+    needs { std.sys.Random } fails { HybridError }
+{
+    match (alg) {
+        .Mlkem1024Nistp384Sha384 => {
+            let kp = mlkem.keygen(.Mlkem1024) catch {
+                _ => fail .RandomFailed
+            }
+            let mlkem_dk = std.crypto.Secret.new(move kp.decaps_key)
+            let p384_sk = match (try p384.generate_private_key()) {
+                .Ok(k) => k
+                .Err(_) => {
+                    mlkem_dk.wipe()
+                    fail .RandomFailed
+                }
+            }
+            let p384_pk = match (try p384.public_key(p384_sk)) {
+                .Ok(q) => q
+                .Err(_) => {
+                    mlkem_dk.wipe()
+                    p384_sk.wipe()
+                    fail .BadClassicalKey
+                }
+            }
+            let c_init = Vec.with_capacity<u8>(1665)
+            for i in 0..kp.encaps_key.len() {
+                c_init.push(kp.encaps_key[i])
+            }
+            for i in 0..97 {
+                c_init.push(p384_pk[i])
+            }
+            .Mlkem1024P384 {
+                mlkem_dk: move mlkem_dk
+                p384_sk: move p384_sk
+                c_init: move c_init
+            }
+        }
+        .Mlkem768X25519Sha256 => {
+            let kp = mlkem.keygen(.Mlkem768) catch {
+                _ => fail .RandomFailed
+            }
+            let mlkem_dk = std.crypto.Secret.new(move kp.decaps_key)
+            let raw_sk = match (try std.sys.Random.bytes(32)) {
+                .Ok(b) => b
+                .Err(_) => {
+                    mlkem_dk.wipe()
+                    fail .RandomFailed
+                }
+            }
+            defer { std.mem.volatile_zero(mut raw_sk) }
+            if (raw_sk.len() != 32) {
+                mlkem_dk.wipe()
+                fail .RandomFailed
+            }
+            let sk_arr: [u8; 32] = [0u8; 32]
+            for i in 0..32 {
+                sk_arr[i] = raw_sk[i]
+            }
+            let x25519_pk = std.crypto.x25519_public(sk_arr)
+            let x25519_sk = std.crypto.Secret.from_mut(mut sk_arr)
+            let c_init = Vec.with_capacity<u8>(1216)
+            for i in 0..kp.encaps_key.len() {
+                c_init.push(kp.encaps_key[i])
+            }
+            for i in 0..32 {
+                c_init.push(x25519_pk[i])
+            }
+            .Mlkem768X25519 {
+                mlkem_dk: move mlkem_dk
+                x25519_sk: move x25519_sk
+                c_init: move c_init
+            }
+        }
+    }
+}
+
+/// Deterministic `mlkem1024nistp384-sha384` client ephemeral keypair from fixed seeds (for KATs).
+pub fn ClientEphemeral.from_seeds_mlkem1024_p384(
+    mlkem_seed: [u8; 64],
+    p384_scalar: [u8; 48],
+) -> ClientEphemeral fails { HybridError } {
+    let kp = mlkem.keygen_from_seed(.Mlkem1024, mlkem_seed)
+    let mlkem_dk = std.crypto.Secret.new(move kp.decaps_key)
+    let p384_sk = match (try p384.private_key_from_bytes(p384_scalar)) {
+        .Ok(k) => k
+        .Err(_) => {
+            mlkem_dk.wipe()
+            fail .BadClassicalKey
+        }
+    }
+    let p384_pk = match (try p384.public_key(p384_sk)) {
+        .Ok(q) => q
+        .Err(_) => {
+            mlkem_dk.wipe()
+            p384_sk.wipe()
+            fail .BadClassicalKey
+        }
+    }
+    let c_init = Vec.with_capacity<u8>(1665)
+    for i in 0..kp.encaps_key.len() {
+        c_init.push(kp.encaps_key[i])
+    }
+    for i in 0..97 {
+        c_init.push(p384_pk[i])
+    }
+    .Mlkem1024P384 {
+        mlkem_dk: move mlkem_dk
+        p384_sk: move p384_sk
+        c_init: move c_init
+    }
+}
+
+/// Deterministic `mlkem768x25519-sha256` client ephemeral keypair from fixed seeds (for KATs).
+pub fn ClientEphemeral.from_seeds_mlkem768_x25519(
+    mlkem_seed: [u8; 64],
+    x25519_scalar: [u8; 32],
+) -> ClientEphemeral {
+    let kp = mlkem.keygen_from_seed(.Mlkem768, mlkem_seed)
+    let mlkem_dk = std.crypto.Secret.new(move kp.decaps_key)
+    let x25519_pk = std.crypto.x25519_public(x25519_scalar)
+    let sk_copy = x25519_scalar
+    let x25519_sk = std.crypto.Secret.from_mut(mut sk_copy)
+    let c_init = Vec.with_capacity<u8>(1216)
+    for i in 0..kp.encaps_key.len() {
+        c_init.push(kp.encaps_key[i])
+    }
+    for i in 0..32 {
+        c_init.push(x25519_pk[i])
+    }
+    .Mlkem768X25519 {
+        mlkem_dk: move mlkem_dk
+        x25519_sk: move x25519_sk
+        c_init: move c_init
+    }
+}
+
+/// Client step 2: validates `S_REPLY`, decapsulates `S_CT2`, computes classical ECDH `K_CL`,
+/// combines `K = HASH(K_PQ || K_CL)`, and ALWAYS wipes the ephemeral private keys (RFC 10042 §2.1, §2.4).
+pub fn ClientEphemeral.finish(move eph: ClientEphemeral, s_reply: [u8]) -> SharedSecret fails { HybridError } {
+    match (move eph) {
+        .Mlkem1024P384 { mlkem_dk, p384_sk, c_init: _ } => {
+            defer {
+                mlkem_dk.wipe()
+                p384_sk.wipe()
+            }
+            if (s_reply.len() != 1665) {
+                fail .InvalidLength
+            }
+            let s_ct2 = s_reply[0..1568]
+            let s_pk1 = s_reply[1568..1665]
+
+            // Validate P-384 uncompressed point & compute ECDH shared secret (KEX-5).
+            let p384_ss = p384.ecdh(p384_sk, s_pk1) catch {
+                _ => fail .BadClassicalKey
+            }
+            defer { p384_ss.wipe() }
+            let k_cl = p384_ss.expose()
+            defer { std.mem.volatile_zero(mut k_cl) }
+
+            // Decapsulate ML-KEM-1024 ciphertext (silent implicit rejection if tampered).
+            let k_pq = mlkem.decapsulate(.Mlkem1024, mlkem_dk.expose_bytes(), s_ct2) catch {
+                _ => fail .BadMlkemKey
+            }
+            defer { std.mem.volatile_zero(mut k_pq) }
+
+            combine_shared_secret(.Mlkem1024Nistp384Sha384, k_pq, k_cl)
+        }
+        .Mlkem768X25519 { mlkem_dk, x25519_sk, c_init: _ } => {
+            defer {
+                mlkem_dk.wipe()
+                x25519_sk.wipe()
+            }
+            if (s_reply.len() != 1120) {
+                fail .InvalidLength
+            }
+            let s_ct2 = s_reply[0..1088]
+            let s_pk1_slice = s_reply[1088..1120]
+            let s_pk1: [u8; 32] = [0u8; 32]
+            for i in 0..32 {
+                s_pk1[i] = s_pk1_slice[i]
+            }
+
+            let sk_bytes = x25519_sk.expose_bytes()
+            let sk_arr: [u8; 32] = [0u8; 32]
+            defer { std.mem.volatile_zero(mut sk_arr) }
+            for i in 0..32 {
+                sk_arr[i] = sk_bytes[i]
+            }
+            // RFC 8731 §3 / RFC 7748 §6.1: rejects all-zero X25519 shared secret (KEX-5).
+            let k_cl = std.crypto.x25519_shared(sk_arr, s_pk1) catch {
+                _ => fail .LowOrderPoint
+            }
+            defer { std.mem.volatile_zero(mut k_cl) }
+
+            // Decapsulate ML-KEM-768 ciphertext (silent implicit rejection if tampered).
+            let k_pq = mlkem.decapsulate(.Mlkem768, mlkem_dk.expose_bytes(), s_ct2) catch {
+                _ => fail .BadMlkemKey
+            }
+            defer { std.mem.volatile_zero(mut k_pq) }
+
+            combine_shared_secret(.Mlkem768X25519Sha256, k_pq, k_cl)
+        }
+    }
+}
+
+/// Linear output of the server's hybrid KEX step (`S_REPLY` and combined `K`).
+pub linear struct ServerKexOutput {
+    pub s_reply: Vec<u8>
+    pub shared_secret: SharedSecret
+}
+
+/// Wipes `shared_secret` and consumes `ServerKexOutput`.
+pub fn ServerKexOutput.wipe(move o: ServerKexOutput) {
+    let ServerKexOutput { s_reply: _, shared_secret } = move o
+    shared_secret.wipe()
+}
+
+/// Server step: validates `C_INIT` length, checks ML-KEM encapsulation key per FIPS 203 §7.2 (`KEX-4`),
+/// validates the classical public value (`KEX-5`), generates fresh ephemeral secrets, computes `S_REPLY`
+/// and `K = HASH(K_PQ || K_CL)`, and wipes all ephemeral secrets before returning (RFC 10042 §2.1, §2.4).
+pub fn server_respond(alg: KexAlg, c_init: [u8]) -> ServerKexOutput
+    needs { std.sys.Random } fails { HybridError }
+{
+    match (alg) {
+        .Mlkem1024Nistp384Sha384 => {
+            if (c_init.len() != 1665) {
+                fail .InvalidLength
+            }
+            let c_pk2 = c_init[0..1568]
+            let c_pk1 = c_init[1568..1665]
+
+            // FIPS 203 §7.2 ML-KEM-1024 encapsulation key validation (KEX-4).
+            mlkem.check_encaps_key(.Mlkem1024, c_pk2) catch {
+                _ => fail .BadMlkemKey
+            }
+            // Validate uncompressed P-384 point before generating keys (KEX-5).
+            if (!p384.point_valid(c_pk1)) {
+                fail .BadClassicalKey
+            }
+
+            let enc = mlkem.encapsulate(.Mlkem1024, c_pk2) catch {
+                mlkem.Error.BadEncapsKey
+                | mlkem.Error.BadDecapsKey
+                | mlkem.Error.BadCiphertext => fail .BadMlkemKey
+                std.os.Errno { .. } => fail .RandomFailed
+            }
+            defer { std.mem.volatile_zero(mut enc.shared_secret) }
+
+            let p384_sk = p384.generate_private_key() catch {
+                _ => fail .RandomFailed
+            }
+            defer { p384_sk.wipe() }
+            let p384_pk = p384.public_key(p384_sk) catch {
+                _ => fail .BadClassicalKey
+            }
+            let p384_ss = p384.ecdh(p384_sk, c_pk1) catch {
+                _ => fail .BadClassicalKey
+            }
+            defer { p384_ss.wipe() }
+            let k_cl = p384_ss.expose()
+            defer { std.mem.volatile_zero(mut k_cl) }
+
+            let s_reply = Vec.with_capacity<u8>(1665)
+            for i in 0..enc.ciphertext.len() {
+                s_reply.push(enc.ciphertext[i])
+            }
+            for i in 0..97 {
+                s_reply.push(p384_pk[i])
+            }
+            let shared_secret = combine_shared_secret(alg, enc.shared_secret, k_cl)
+            ServerKexOutput {
+                s_reply: move s_reply
+                shared_secret: move shared_secret
+            }
+        }
+        .Mlkem768X25519Sha256 => {
+            if (c_init.len() != 1216) {
+                fail .InvalidLength
+            }
+            let c_pk2 = c_init[0..1184]
+            let c_pk1_slice = c_init[1184..1216]
+            let c_pk1: [u8; 32] = [0u8; 32]
+            for i in 0..32 {
+                c_pk1[i] = c_pk1_slice[i]
+            }
+
+            // FIPS 203 §7.2 ML-KEM-768 encapsulation key validation (KEX-4).
+            mlkem.check_encaps_key(.Mlkem768, c_pk2) catch {
+                _ => fail .BadMlkemKey
+            }
+
+            let raw_sk = std.sys.Random.bytes(32) catch {
+                _ => fail .RandomFailed
+            }
+            defer { std.mem.volatile_zero(mut raw_sk) }
+            if (raw_sk.len() != 32) {
+                fail .RandomFailed
+            }
+            let sk_arr: [u8; 32] = [0u8; 32]
+            defer { std.mem.volatile_zero(mut sk_arr) }
+            for i in 0..32 {
+                sk_arr[i] = raw_sk[i]
+            }
+            let x25519_pk = std.crypto.x25519_public(sk_arr)
+            // RFC 8731 §3 / RFC 7748 §6.1: rejects all-zero X25519 shared secret (KEX-5).
+            let k_cl = std.crypto.x25519_shared(sk_arr, c_pk1) catch {
+                _ => fail .LowOrderPoint
+            }
+            defer { std.mem.volatile_zero(mut k_cl) }
+
+            let enc = mlkem.encapsulate(.Mlkem768, c_pk2) catch {
+                mlkem.Error.BadEncapsKey
+                | mlkem.Error.BadDecapsKey
+                | mlkem.Error.BadCiphertext => fail .BadMlkemKey
+                std.os.Errno { .. } => fail .RandomFailed
+            }
+            defer { std.mem.volatile_zero(mut enc.shared_secret) }
+
+            let s_reply = Vec.with_capacity<u8>(1120)
+            for i in 0..enc.ciphertext.len() {
+                s_reply.push(enc.ciphertext[i])
+            }
+            for i in 0..32 {
+                s_reply.push(x25519_pk[i])
+            }
+            let shared_secret = combine_shared_secret(alg, enc.shared_secret, k_cl)
+            ServerKexOutput {
+                s_reply: move s_reply
+                shared_secret: move shared_secret
+            }
+        }
+    }
+}
+
+/// Deterministic `mlkem1024nistp384-sha384` server responder (for fixed-transcript KATs).
+pub fn server_respond_deterministic_mlkem1024_p384(
+    c_init: [u8],
+    mlkem_m: [u8; 32],
+    p384_scalar: [u8; 48],
+) -> ServerKexOutput fails { HybridError } {
+    if (c_init.len() != 1665) {
+        fail .InvalidLength
+    }
+    let c_pk2 = c_init[0..1568]
+    let c_pk1 = c_init[1568..1665]
+
+    mlkem.check_encaps_key(.Mlkem1024, c_pk2) catch {
+        _ => fail .BadMlkemKey
+    }
+    if (!p384.point_valid(c_pk1)) {
+        fail .BadClassicalKey
+    }
+
+    let enc = mlkem.encapsulate_deterministic(.Mlkem1024, c_pk2, mlkem_m) catch {
+        _ => fail .BadMlkemKey
+    }
+    defer { std.mem.volatile_zero(mut enc.shared_secret) }
+
+    let p384_sk = p384.private_key_from_bytes(p384_scalar) catch {
+        _ => fail .BadClassicalKey
+    }
+    defer { p384_sk.wipe() }
+    let p384_pk = p384.public_key(p384_sk) catch {
+        _ => fail .BadClassicalKey
+    }
+    let p384_ss = p384.ecdh(p384_sk, c_pk1) catch {
+        _ => fail .BadClassicalKey
+    }
+    defer { p384_ss.wipe() }
+    let k_cl = p384_ss.expose()
+    defer { std.mem.volatile_zero(mut k_cl) }
+
+    let s_reply = Vec.with_capacity<u8>(1665)
+    for i in 0..enc.ciphertext.len() {
+        s_reply.push(enc.ciphertext[i])
+    }
+    for i in 0..97 {
+        s_reply.push(p384_pk[i])
+    }
+    let shared_secret = combine_shared_secret(.Mlkem1024Nistp384Sha384, enc.shared_secret, k_cl)
+    ServerKexOutput {
+        s_reply: move s_reply
+        shared_secret: move shared_secret
+    }
+}
+
+/// Deterministic `mlkem768x25519-sha256` server responder (for fixed-transcript KATs).
+pub fn server_respond_deterministic_mlkem768_x25519(
+    c_init: [u8],
+    mlkem_m: [u8; 32],
+    x25519_scalar: [u8; 32],
+) -> ServerKexOutput fails { HybridError } {
+    if (c_init.len() != 1216) {
+        fail .InvalidLength
+    }
+    let c_pk2 = c_init[0..1184]
+    let c_pk1_slice = c_init[1184..1216]
+    let c_pk1: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        c_pk1[i] = c_pk1_slice[i]
+    }
+
+    mlkem.check_encaps_key(.Mlkem768, c_pk2) catch {
+        _ => fail .BadMlkemKey
+    }
+
+    let x25519_pk = std.crypto.x25519_public(x25519_scalar)
+    let k_cl = std.crypto.x25519_shared(x25519_scalar, c_pk1) catch {
+        _ => fail .LowOrderPoint
+    }
+    defer { std.mem.volatile_zero(mut k_cl) }
+
+    let enc = mlkem.encapsulate_deterministic(.Mlkem768, c_pk2, mlkem_m) catch {
+        _ => fail .BadMlkemKey
+    }
+    defer { std.mem.volatile_zero(mut enc.shared_secret) }
+
+    let s_reply = Vec.with_capacity<u8>(1120)
+    for i in 0..enc.ciphertext.len() {
+        s_reply.push(enc.ciphertext[i])
+    }
+    for i in 0..32 {
+        s_reply.push(x25519_pk[i])
+    }
+    let shared_secret = combine_shared_secret(.Mlkem768X25519Sha256, enc.shared_secret, k_cl)
+    ServerKexOutput {
+        s_reply: move s_reply
+        shared_secret: move shared_secret
+    }
+}
+
+/// Encodes a 4-byte big-endian SSH length prefix.
+priv fn be_u32(v: u64) -> [u8; 4] {
+    [
+        ((v >> 24) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        (v & 0xff).to_u8(),
+    ]
+}
+
+/// Feeds an SSH `string` (`uint32 len || bytes`) into a SHA-384 hasher.
+priv fn update_sha384_string(mut h: std.crypto.Sha384, data: [u8]) {
+    let hdr = be_u32(data.len())
+    h.update(hdr)
+    h.update(data)
+}
+
+/// Feeds an SSH `string` (`uint32 len || bytes`) into a SHA-256 hasher.
+priv fn update_sha256_string(mut h: std.crypto.Sha256, data: [u8]) {
+    let hdr = be_u32(data.len())
+    h.update(hdr)
+    h.update(data)
+}
+
+/// Computes the RFC 10042 §2.5 exchange hash `H`:
+/// `H = HASH(string V_C || string V_S || string I_C || string I_S || string K_S || string C_INIT || string S_REPLY || string K)`.
+///
+/// `K` is encoded as an SSH `string`, NEVER `mpint` (`KEX-6`).
+/// Hash state is wiped before returning because `K` is secret.
+pub fn compute_exchange_hash(
+    alg: KexAlg,
+    v_c: [u8],
+    v_s: [u8],
+    i_c: [u8],
+    i_s: [u8],
+    k_s: [u8],
+    c_init: [u8],
+    s_reply: [u8],
+    shared_secret: SharedSecret,
+) -> Vec<u8> {
+    let k_bytes = shared_secret.expose_bytes()
+    match (alg) {
+        .Mlkem1024Nistp384Sha384 => {
+            let h = std.crypto.Sha384.new()
+            defer { h.wipe() }
+            update_sha384_string(mut h, v_c)
+            update_sha384_string(mut h, v_s)
+            update_sha384_string(mut h, i_c)
+            update_sha384_string(mut h, i_s)
+            update_sha384_string(mut h, k_s)
+            update_sha384_string(mut h, c_init)
+            update_sha384_string(mut h, s_reply)
+            update_sha384_string(mut h, k_bytes)
+            let digest = h.finish()
+            let out = Vec.with_capacity<u8>(48)
+            for i in 0..48 {
+                out.push(digest[i])
+            }
+            out
+        }
+        .Mlkem768X25519Sha256 => {
+            let h = std.crypto.Sha256.new()
+            defer { h.wipe() }
+            update_sha256_string(mut h, v_c)
+            update_sha256_string(mut h, v_s)
+            update_sha256_string(mut h, i_c)
+            update_sha256_string(mut h, i_s)
+            update_sha256_string(mut h, k_s)
+            update_sha256_string(mut h, c_init)
+            update_sha256_string(mut h, s_reply)
+            update_sha256_string(mut h, k_bytes)
+            let digest = h.finish()
+            let out = Vec.with_capacity<u8>(32)
+            for i in 0..32 {
+                out.push(digest[i])
+            }
+            out
+        }
+    }
+}
+
+/// Linear derived `aes256-gcm@openssh.com` session keys and IVs (RFC 4253 §7.2; RFC 5647 §5.1).
+/// Must be explicitly consumed via `SessionKeys.into_ciphers` or `SessionKeys.wipe`.
+pub linear struct SessionKeys {
+    pub iv_c2s: std.crypto.Secret<[u8; 12]>
+    pub iv_s2c: std.crypto.Secret<[u8; 12]>
+    pub key_c2s: std.crypto.Secret<[u8; 32]>
+    pub key_s2c: std.crypto.Secret<[u8; 32]>
+}
+
+impl std.Show for SessionKeys {
+    pub fn show(k: SessionKeys, mut out: str) {
+        let _ = k
+        out.push("<SessionKeys:REDACTED>")
+    }
+}
+
+/// Wipes all derived IVs and encryption keys.
+pub fn SessionKeys.wipe(move k: SessionKeys) {
+    let SessionKeys { iv_c2s, iv_s2c, key_c2s, key_s2c } = move k
+    iv_c2s.wipe()
+    iv_s2c.wipe()
+    key_c2s.wipe()
+    key_s2c.wipe()
+}
+
+/// Linear pair of outbound `SealState` and inbound `OpenState` for one endpoint role.
+pub linear struct CipherPair {
+    pub seal: core.seal.SealState
+    pub open: core.seal.OpenState
+}
+
+/// Wipes both cipher states.
+pub fn CipherPair.wipe(move cp: CipherPair) {
+    let CipherPair { seal, open } = move cp
+    seal.wipe()
+    open.wipe()
+}
+
+/// Unpacks a linear `CipherPair` into its `(SealState, OpenState)` parts.
+pub fn CipherPair.into_parts(move cp: CipherPair) -> (core.seal.SealState, core.seal.OpenState) {
+    let CipherPair { seal, open } = move cp
+    (move seal, move open)
+}
+
+/// Converts derived `SessionKeys` into outbound `SealState` and inbound `OpenState` for `role`,
+/// wiping the raw key material before returning.
+pub fn SessionKeys.into_ciphers(move keys: SessionKeys, role: Role) -> CipherPair fails { HybridError } {
+    defer { keys.wipe() }
+    let (send_key, send_iv, recv_key, recv_iv) = match (role) {
+        .Client => (
+            keys.key_c2s.expose_bytes(),
+            keys.iv_c2s.expose_bytes(),
+            keys.key_s2c.expose_bytes(),
+            keys.iv_s2c.expose_bytes(),
+        )
+        .Server => (
+            keys.key_s2c.expose_bytes(),
+            keys.iv_s2c.expose_bytes(),
+            keys.key_c2s.expose_bytes(),
+            keys.iv_c2s.expose_bytes(),
+        )
+    }
+    let seal = core.seal.SealState.new(send_key, send_iv) catch {
+        _ => fail .KeyDerivationFailed
+    }
+    let open = match (try core.seal.OpenState.new(recv_key, recv_iv)) {
+        .Ok(o) => o
+        .Err(_) => {
+            seal.wipe()
+            fail .KeyDerivationFailed
+        }
+    }
+    CipherPair {
+        seal: move seal
+        open: move open
+    }
+}
+
+/// Derives `out.len()` bytes of key material per RFC 4253 §7.2:
+/// `K1 = HASH(string K || H || X || session_id)`, extending if needed with
+/// `Kn = HASH(string K || H || K1 || ... || K_{n-1})`.
+priv fn derive_key_bytes(
+    alg: KexAlg,
+    k_bytes: [u8],
+    exchange_hash: [u8],
+    label: u8,
+    session_id: [u8],
+    mut out: [u8],
+) {
+    let label_arr: [u8; 1] = [label]
+    let produced: u64 = 0
+    let acc = std.bytes.Bytes.with_capacity(out.len() + 48)
+    defer { acc.zeroize() }
+
+    while (produced < out.len()) {
+        match (alg) {
+            .Mlkem1024Nistp384Sha384 => {
+                let h = std.crypto.Sha384.new()
+                defer { h.wipe() }
+                update_sha384_string(mut h, k_bytes)
+                h.update(exchange_hash)
+                if (produced == 0) {
+                    h.update(label_arr)
+                    h.update(session_id)
+                } else {
+                    h.update(acc.view_of())
+                }
+                let block = h.finish()
+                defer { std.mem.volatile_zero(mut block) }
+                acc.push_bytes(block)
+                let i: u64 = 0
+                while (i < 48 && produced < out.len()) {
+                    out[produced] = block[i]
+                    produced += 1
+                    i += 1
+                }
+            }
+            .Mlkem768X25519Sha256 => {
+                let h = std.crypto.Sha256.new()
+                defer { h.wipe() }
+                update_sha256_string(mut h, k_bytes)
+                h.update(exchange_hash)
+                if (produced == 0) {
+                    h.update(label_arr)
+                    h.update(session_id)
+                } else {
+                    h.update(acc.view_of())
+                }
+                let block = h.finish()
+                defer { std.mem.volatile_zero(mut block) }
+                acc.push_bytes(block)
+                let i: u64 = 0
+                while (i < 32 && produced < out.len()) {
+                    out[produced] = block[i]
+                    produced += 1
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+/// Derives `aes256-gcm@openssh.com` IVs (`"A"`, `"B"`, 12B each) and keys (`"C"`, `"D"`, 32B each)
+/// per RFC 4253 §7.2 and RFC 5647 §5.1 (`docs/spec.md` §5.2).
+/// Integrity keys `"E"` / `"F"` are unused for AEAD `aes256-gcm@openssh.com`.
+pub fn derive_session_keys(
+    alg: KexAlg,
+    shared_secret: SharedSecret,
+    exchange_hash: [u8],
+    session_id: [u8],
+) -> SessionKeys {
+    let k_bytes = shared_secret.expose_bytes()
+
+    let iv_c2s_raw: [u8; 12] = [0u8; 12]
+    derive_key_bytes(alg, k_bytes, exchange_hash, 0x41, session_id, mut iv_c2s_raw)
+    let iv_c2s = std.crypto.Secret.from_mut(mut iv_c2s_raw)
+
+    let iv_s2c_raw: [u8; 12] = [0u8; 12]
+    derive_key_bytes(alg, k_bytes, exchange_hash, 0x42, session_id, mut iv_s2c_raw)
+    let iv_s2c = std.crypto.Secret.from_mut(mut iv_s2c_raw)
+
+    let key_c2s_raw: [u8; 32] = [0u8; 32]
+    derive_key_bytes(alg, k_bytes, exchange_hash, 0x43, session_id, mut key_c2s_raw)
+    let key_c2s = std.crypto.Secret.from_mut(mut key_c2s_raw)
+
+    let key_s2c_raw: [u8; 32] = [0u8; 32]
+    derive_key_bytes(alg, k_bytes, exchange_hash, 0x44, session_id, mut key_s2c_raw)
+    let key_s2c = std.crypto.Secret.from_mut(mut key_s2c_raw)
+
+    SessionKeys {
+        iv_c2s: move iv_c2s
+        iv_s2c: move iv_s2c
+        key_c2s: move key_c2s
+        key_s2c: move key_s2c
+    }
+}

@@ -6,7 +6,7 @@ No independent review has been done.
 
 ## Workspace
 
-- `core` — sans-I/O SSH protocol library (`core.wire`, `core.seal`, `core.packet`, `core.transport`)
+- `core` — sans-I/O SSH protocol library (`core.wire`, `core.seal`, `core.packet`, `core.transport`, `core.kex`, `core.session`)
 - `noshor` — CLI binary
 - `docs/spec.md` — technical specification locked against primary RFCs/drafts and OpenSSH 10.7
 
