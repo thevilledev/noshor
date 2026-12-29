@@ -1174,11 +1174,12 @@ priv fn SftpConn.download_dir_recursive(
         if (e.code != std.os.EEXIST) {
             return .Err("failed creating local directory '$local_dir': ${e.message()}")
         }
-        let check_dir = local_dir
-        while (check_dir.len() > 1 && check_dir.ends_with("/")) {
-            check_dir = check_dir[0..(check_dir.len() - 1)]
+        let trim_len = local_dir.len()
+        while (trim_len > 1 && local_dir.byte(trim_len - 1) == 0x2f) {
+            trim_len -= 1
         }
-        let lst = std.os.lstat(check_dir) catch {
+        let trimmed_dir = local_dir[0..trim_len].clone()
+        let lst = std.os.lstat(trimmed_dir) catch {
             le => return .Err("failed inspecting existing local path '$local_dir': ${le.message()}")
         }
         let lmode = std.sys.stat_mode(lst).to_u32()
