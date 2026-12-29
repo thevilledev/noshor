@@ -35,25 +35,26 @@ Build `noshor`, start a local server on `127.0.0.1:2222`, trust its host key, an
 ```sh
 blood build noshor.main -o ./noshor-bin --release --frozen
 
-mkdir -p /tmp/noshor-demo
-./noshor-bin serve init --host-key /tmp/noshor-demo/host_key
-./noshor-bin key new -f /tmp/noshor-demo/id_mldsa -C demo
-cp /tmp/noshor-demo/id_mldsa.pub /tmp/noshor-demo/authorized_keys
-chmod 600 /tmp/noshor-demo/authorized_keys
+DEMO=$(mktemp -d)
+./noshor-bin serve init --host-key "$DEMO/host_key"
+./noshor-bin key new -f "$DEMO/id_mldsa" -C demo
+cp "$DEMO/id_mldsa.pub" "$DEMO/authorized_keys"
+chmod 600 "$DEMO/authorized_keys"
 
 ./noshor-bin serve --listen 127.0.0.1 -p 2222 \
-  --host-key /tmp/noshor-demo/host_key \
-  --authorized-keys /tmp/noshor-demo/authorized_keys &
+  --host-key "$DEMO/host_key" \
+  --authorized-keys "$DEMO/authorized_keys" &
 SERVER_PID=$!
 sleep 1
 
 FP=$(./noshor-bin probe -p 2222 127.0.0.1 | awk '/^fingerprint[[:space:]]+SHA256:/ {print $2; exit}')
-./noshor-bin trust add --trust-file /tmp/noshor-demo/known_hosts -p 2222 127.0.0.1 --fingerprint "$FP"
+./noshor-bin trust add --trust-file "$DEMO/known_hosts" -p 2222 127.0.0.1 --fingerprint "$FP"
 
-./noshor-bin --strict -v --trust-file /tmp/noshor-demo/known_hosts \
-  -p 2222 -i /tmp/noshor-demo/id_mldsa "$USER@127.0.0.1" uname -srm
+./noshor-bin --strict -v --trust-file "$DEMO/known_hosts" \
+  -p 2222 -i "$DEMO/id_mldsa" "$USER@127.0.0.1" uname -srm
 
 kill "$SERVER_PID"
+rm -rf "$DEMO"
 ```
 
 ## Server compatibility
