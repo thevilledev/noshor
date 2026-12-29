@@ -2,7 +2,7 @@
 
 > **Review status:** No independent external cryptographic or security review of `noshor` or `blood-pq` has been performed yet. Do not deploy this software to protect high-value production infrastructure without an independent audit.
 
-> **Not a drop-in replacement for OpenSSH `sshd`:** `noshor serve` is **not** a drop-in replacement for OpenSSH `sshd`. It refuses to start as `root` (`uid == 0` or `euid == 0`), does **not** switch users, serves **only** the invoking ordinary user, and intentionally omits PAM, password authentication, keyboard-interactive authentication, port forwarding, agent forwarding, X11 forwarding, SFTP, and `~/.ssh/config` or `/etc/ssh/sshd_config` parsing.
+> **Not a drop-in replacement for OpenSSH `sshd`:** `noshor serve` is **not** a drop-in replacement for OpenSSH `sshd`. It refuses to start as `root` (`uid == 0` or `euid == 0`), does **not** switch users, serves **only** the invoking ordinary user, disables SFTP by default (opt-in confined `--sftp-root DIR`), and intentionally omits PAM, password authentication, keyboard-interactive authentication, port forwarding, agent forwarding, X11 forwarding, and `~/.ssh/config` or `/etc/ssh/sshd_config` parsing.
 
 ---
 
