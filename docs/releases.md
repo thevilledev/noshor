@@ -1,6 +1,6 @@
 # Linux releases
 
-The [release workflow](../.github/workflows/release.yml) builds for `amd64` (x86-64) and `arm64` (AArch64) on Ubuntu 24.04. Releases before this workflow, including `v0.1.0-rc1`, are source-only.
+The [release workflow](../.github/workflows/release.yml) builds for `amd64` (x86-64) and `arm64` (AArch64) on native Avrea Ubuntu 24.04 runners. Releases before this workflow, including `v0.1.0-rc1`, are source-only.
 
 ## Download a binary
 
