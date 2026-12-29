@@ -10,6 +10,7 @@ on:
       - .github/actions/build/**
       - Dockerfile
       - scripts/package*.sh
+      - scripts/scan-image.sh
 
 permissions:
   contents: read
@@ -33,7 +34,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: ./.github/actions/build
+      - uses: $/.github/actions/build
 
       - name: Package release archive
         run: |
@@ -53,6 +54,9 @@ jobs:
             noshor serve init --host-key "$HOME/host"
             noshor key check "$HOME/host"
           '
+
+      - name: Scan the native image with Grype
+        run: scripts/scan-image.sh noshor:test
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

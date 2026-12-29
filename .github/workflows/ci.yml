@@ -8,10 +8,31 @@ permissions:
   contents: read
 
 jobs:
+  zizmor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: '1.33.1'
+          strict-collection: true
+          advanced-security: false
+          annotations: true
+
   check-lint-test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: ./.github/actions/build
+      - uses: $/.github/actions/build
+      - name: Scan the noshor image with Grype
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 10
+        run: |
+          scripts/package-image.sh
+          docker build -f Dockerfile -t noshor:test dist
+          scripts/scan-image.sh noshor:test
