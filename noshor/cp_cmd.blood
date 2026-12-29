@@ -841,6 +841,7 @@ priv fn SftpConn.download_file(
     let bytes_received: u64 = 0
     let max_end_written: u64 = 0
     let saw_eof = false
+    let eof_offset: Option<u64> = .None
     let in_flight: Vec<InFlightRead> = []
     let retry_queue: Vec<(u64, u32)> = []
     let last_progress_ns = std.sys.Clock.now()
@@ -917,6 +918,10 @@ priv fn SftpConn.download_file(
                     .Data { id: _, data } => {
                         if (data.is_empty()) {
                             saw_eof = true
+                            eof_offset = match (eof_offset) {
+                                .Some(cur) => if (req_info.offset < cur) { .Some(req_info.offset) } else { .Some(cur) }
+                                .None => .Some(req_info.offset)
+                            }
                             continue
                         }
                         if (expected_size is .Some(exp)) {
@@ -946,29 +951,43 @@ priv fn SftpConn.download_file(
                         if (end_pos > max_end_written) {
                             max_end_written = end_pos
                         }
-                        // If server returned a short read before expected EOF, re-queue the tail.
-                        if (data.len() < req_info.len.to_u64() && !saw_eof) {
+                        // If server returned a short read before expected EOF (or below observed eof_offset), re-queue the tail.
+                        if (data.len() < req_info.len.to_u64()) {
                             let tail_off = req_info.offset + data.len()
                             let tail_len = (req_info.len.to_u64() - data.len()).to_u32()
-                            if (expected_size is .Some(exp)) {
-                                if (tail_off < exp) {
-                                    let clamped = if (tail_off + tail_len.to_u64() > exp) {
-                                        (exp - tail_off).to_u32()
-                                    } else {
-                                        tail_len
-                                    }
-                                    if (clamped > 0) {
-                                        retry_queue.push((tail_off, clamped))
+                            let limit_opt: Option<u64> = match (expected_size) {
+                                .Some(exp) => match (eof_offset) {
+                                    .Some(eo) => if (eo < exp) { .Some(eo) } else { .Some(exp) }
+                                    .None => .Some(exp)
+                                }
+                                .None => eof_offset
+                            }
+                            match (limit_opt) {
+                                .Some(lim) => {
+                                    if (tail_off < lim) {
+                                        let clamped = if (tail_off + tail_len.to_u64() > lim) {
+                                            (lim - tail_off).to_u32()
+                                        } else {
+                                            tail_len
+                                        }
+                                        if (clamped > 0) {
+                                            retry_queue.push((tail_off, clamped))
+                                        }
                                     }
                                 }
-                            } else {
-                                retry_queue.push((tail_off, tail_len))
+                                .None => {
+                                    retry_queue.push((tail_off, tail_len))
+                                }
                             }
                         }
                     }
                     .Status { id: _, code, message, language: _ } => {
                         if (code == core.sftp.SSH_FX_EOF) {
                             saw_eof = true
+                            eof_offset = match (eof_offset) {
+                                .Some(cur) => if (req_info.offset < cur) { .Some(req_info.offset) } else { .Some(cur) }
+                                .None => .Some(req_info.offset)
+                            }
                         } else {
                             xfer_err = .Some(format_sftp_status_err("read", remote_path, code, message))
                             break
@@ -1154,6 +1173,13 @@ priv fn SftpConn.download_dir_recursive(
     if ((try std.os.mkdir(local_dir, 0o755)) is .Err(e)) {
         if (e.code != std.os.EEXIST) {
             return .Err("failed creating local directory '$local_dir': ${e.message()}")
+        }
+        let lst = std.os.lstat(local_dir) catch {
+            le => return .Err("failed inspecting existing local path '$local_dir': ${le.message()}")
+        }
+        let lmode = std.sys.stat_mode(lst).to_u32()
+        if ((lmode & core.sftp.S_IFMT) != core.sftp.S_IFDIR) {
+            return .Err("refusing to download directory into non-directory or symlink '$local_dir'")
         }
     }
     let entries = c.sftp_readdir_all(remote_dir)?
@@ -1960,11 +1986,15 @@ pub fn run_cp_cmd(args: [str]) -> u8
                     } else {
                         let target_dir = match (local_path_stat(local_path)) {
                             .Some((true, _)) => {
-                                let (_d, base) = split_path_dir_base(remote_path)
-                                if ((try core.sftp.validate_untrusted_entry_name(base)) is .Err(verr)) {
-                                    return_err_str("refusing untrusted remote basename '$base': $verr")
+                                if (remote_path == "." || remote_path == "./") {
+                                    local_path.clone()
                                 } else {
-                                    join_path(local_path, base)
+                                    let (_d, base) = split_path_dir_base(remote_path)
+                                    if ((try core.sftp.validate_untrusted_entry_name(base)) is .Err(verr)) {
+                                        return_err_str("refusing untrusted remote basename '$base': $verr")
+                                    } else {
+                                        join_path(local_path, base)
+                                    }
                                 }
                             }
                             _ => local_path.clone()

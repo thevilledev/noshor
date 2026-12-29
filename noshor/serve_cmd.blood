@@ -572,7 +572,17 @@ priv fn pump_sftp_session(
             break
         }
         let rem = asftp.in_buf.len() - asftp.in_off
-        let take = if (rem > 65_536) { 65_536 } else { rem }
+        // Feed at most one SFTP packet per iteration so response bursts cannot bypass SFTP_OUT_HIGH_WATER.
+        let take = if (rem >= 4) {
+            let b0 = asftp.in_buf[asftp.in_off].to_u64()
+            let b1 = asftp.in_buf[asftp.in_off + 1].to_u64()
+            let b2 = asftp.in_buf[asftp.in_off + 2].to_u64()
+            let b3 = asftp.in_buf[asftp.in_off + 3].to_u64()
+            let pkt_total = 4 + ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            if (pkt_total > rem) { rem } else if (pkt_total > 65_536) { 65_536 } else { pkt_total }
+        } else {
+            rem
+        }
         let slice = asftp.in_buf.view_of()[asftp.in_off..(asftp.in_off + take)]
         let ok = asftp.session.feed(slice, mut asftp.out_buf)
         asftp.in_off += take

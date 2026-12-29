@@ -683,6 +683,13 @@ priv fn SftpSession.handle_request(
                     return
                 }
             }
+            // SFTP v3 requires RENAME to fail if the destination already exists.
+            if ((try new_cd.borrow_with(s.root.borrow_dir()).fstatat_bytes(std.bytes.of_str(new_leaf), std.os.AT_SYMLINK_NOFOLLOW)).is_ok()) {
+                old_cd.close_quiet()
+                new_cd.close_quiet()
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "destination already exists")
+                return
+            }
             let res = try old_cd.borrow_with(s.root.borrow_dir()).rename_at_bytes(
                 std.bytes.of_str(old_leaf),
                 new_cd.borrow_with(s.root.borrow_dir()),
@@ -757,6 +764,10 @@ priv fn SftpSession.handle_open(
             return
         }
     }
+    if (filename.ends_with("/")) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "cannot open directory path as file")
+        return
+    }
     if (parts.is_empty()) {
         push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "cannot open root as file")
         return
@@ -775,11 +786,11 @@ priv fn SftpSession.handle_open(
     if ((pflags & core.sftp.SSH_FXF_CREAT) != 0) { os_flags = os_flags | std.os.O_CREAT }
     if ((pflags & core.sftp.SSH_FXF_TRUNC) != 0) { os_flags = os_flags | std.os.O_TRUNC }
     if ((pflags & core.sftp.SSH_FXF_EXCL) != 0) { os_flags = os_flags | std.os.O_EXCL }
-    // Always enforce O_NOFOLLOW and O_CLOEXEC.
-    os_flags = os_flags | std.os.o_nofollow() | std.os.O_CLOEXEC
+    // Always enforce O_NOFOLLOW, O_CLOEXEC, and O_NONBLOCK (prevents FIFO open stalls).
+    os_flags = os_flags | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
 
     let mode = match (attrs.permissions) {
-        .Some(p) => (p & 0o666)
+        .Some(p) => (p & 0o777)
         .None => 0o644u32
     }
     let parent_parts = parts.view_of()[0..(parts.len() - 1)]
@@ -877,7 +888,9 @@ priv fn SftpSession.handle_opendir(
         }
     }
     if (entries.len() > SFTP_SERVER_MAX_DIR_ENTRIES) {
-        entries.truncate(SFTP_SERVER_MAX_DIR_ENTRIES)
+        owned_dir.close_quiet()
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "directory exceeds maximum entry limit")
+        return
     }
     let slot_id = s.alloc_slot_id()
     let handle = match (try s.proto.alloc_handle(slot_id, .Dir)) {
@@ -991,6 +1004,11 @@ priv fn SftpSession.handle_setstat(
         push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "symlinks not permitted")
         return
     }
+    if (attrs.uid_gid.is_some()) {
+        cd.close_quiet()
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_OP_UNSUPPORTED, "changing ownership is not supported")
+        return
+    }
     if (attrs.acmodtime is .Some((atime, mtime))) {
         let times = std.os.FileTimes {
             access: std.os.Timespec { sec: atime.to_i64(), nsec: 0 }
@@ -1004,9 +1022,9 @@ priv fn SftpSession.handle_setstat(
     }
     if (attrs.permissions.is_some() || attrs.size.is_some()) {
         let open_flags = if (attrs.size.is_some()) {
-            std.os.O_WRONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+            std.os.O_WRONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
         } else {
-            std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+            std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
         }
         let fd_res = try dir_b.open_at_bytes(std.bytes.of_str(leaf), open_flags, 0)
         match (move fd_res) {
@@ -1061,6 +1079,10 @@ priv fn SftpSession.handle_fsetstat(
     }
     let .Some(idx) = s.find_file_idx(info.slot_id) else {
         push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+        return
+    }
+    if (attrs.uid_gid.is_some()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_OP_UNSUPPORTED, "changing ownership is not supported")
         return
     }
     let raw = s.files[idx].fd.borrow().raw_fd()
