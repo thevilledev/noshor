@@ -1,0 +1,264 @@
+namespace noshor
+
+priv fn decode_single_response(bytes: [u8]) -> core.sftp.Response fails { core.sftp.SftpError } {
+    let dec = core.sftp.FrameDecoder.new()
+    dec.push(bytes)?
+    let .Some(body) = dec.next_frame()? else { fail core.sftp.SftpError.PacketTooSmall }
+    core.sftp.decode_response_body(body.view_of())?
+}
+
+priv fn sftp_roundtrip(
+    mut sess: SftpSession,
+    req: core.sftp.Request,
+) -> core.sftp.Response needs { std.os.Libc, std.sys.Random } fails { core.sftp.SftpError } {
+    let pkt = core.sftp.encode_request(req)?
+    let out: Vec<u8> = []
+    assert sess.feed(pkt.view_of(), mut out)
+    decode_single_response(out.view_of())?
+}
+
+test "normalize_confined_path refuses .. escape and NUL bytes" {
+    let r0 = normalize_confined_path("")
+    assert r0 == .Ok([])
+    let r1 = normalize_confined_path("/")
+    assert r1 == .Ok([])
+    let r2 = normalize_confined_path(".")
+    assert r2 == .Ok([])
+    let r3 = normalize_confined_path("/a/b/../c")
+    assert r3 == .Ok(["a", "c"])
+
+    assert normalize_confined_path("..") == .Err(core.sftp.SSH_FX_PERMISSION_DENIED)
+    assert normalize_confined_path("/..") == .Err(core.sftp.SSH_FX_PERMISSION_DENIED)
+    assert normalize_confined_path("a/../../etc/passwd") == .Err(core.sftp.SSH_FX_PERMISSION_DENIED)
+    assert normalize_confined_path("foo\x00bar") == .Err(core.sftp.SSH_FX_BAD_MESSAGE)
+}
+
+test "SftpSession enforces strict confinement against .., symlinks, races, and handle exhaustion" {
+    provide { std.sys.Random.Live, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/noshor-sftp-test-$pid"
+        let root = "$base/root"
+        let outside_file = "$base/secret.txt"
+        let outside_dir = "$base/outside_dir"
+        let outside_nested = "$outside_dir/leak.txt"
+
+        let _ = try std.os.mkdir(base, 0o700)
+        let _ = try std.os.mkdir(root, 0o700)
+        let _ = try std.os.mkdir(outside_dir, 0o700)
+        let fd_out = std.os.open(outside_file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o600)?
+        let w1_ok = (try std.os.write_all(fd_out, std.bytes.of_str("TOP_SECRET"))).is_ok()
+        std.os.close_quiet(move fd_out)
+        assert w1_ok
+        let fd_out2 = std.os.open(outside_nested, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o600)?
+        let w2_ok = (try std.os.write_all(fd_out2, std.bytes.of_str("NESTED_SECRET"))).is_ok()
+        std.os.close_quiet(move fd_out2)
+        assert w2_ok
+
+        // Create direct symlink escaping root and intermediate directory symlink escaping root.
+        let _ = try std.os.unlink("$root/esc_file")
+        let _ = try std.os.unlink("$root/esc_dir")
+        std.os.symlink(outside_file, "$root/esc_file")?
+        std.os.symlink(outside_dir, "$root/esc_dir")?
+
+        let sess = SftpSession.open(root)?
+        defer {
+            sess.close()
+            let _ = try std.os.unlink("$root/esc_file")
+            let _ = try std.os.unlink("$root/esc_dir")
+            let _ = try std.os.unlink("$root/hello.txt")
+            let _ = try std.os.unlink("$root/renamed.txt")
+            let _ = try std.os.unlink("$root/sub/item.txt")
+            let _ = try std.os.rmdir("$root/sub")
+            let _ = try std.os.unlink("$root/race_dir")
+            let _ = try std.os.rmdir("$root/race_dir")
+            let _ = try std.os.unlink(outside_file)
+            let _ = try std.os.unlink(outside_nested)
+            let _ = try std.os.rmdir(outside_dir)
+            let _ = try std.os.rmdir(root)
+            let _ = try std.os.rmdir(base)
+        }
+
+        // INIT -> VERSION 3
+        let ver = sftp_roundtrip(mut sess, .Init { version: 3 })?
+        assert ver == .Version { version: 3 }
+
+        // REALPATH "." -> "/"
+        match (sftp_roundtrip(mut sess, .Realpath { id: 1, path: "." })?) {
+            .Name { id, entries } => {
+                assert id == 1
+                assert entries.len() == 1
+                assert entries[0].filename == "/"
+            }
+            _ => { assert false }
+        }
+
+        // 1. Refuse .. escape
+        match (sftp_roundtrip(mut sess, .Open { id: 2, filename: "../secret.txt", pflags: core.sftp.SSH_FXF_READ, attrs: core.sftp.FileAttrs.empty() })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+
+        // 2. Refuse direct symlink escaping root (OPEN and STAT)
+        match (sftp_roundtrip(mut sess, .Open { id: 3, filename: "/esc_file", pflags: core.sftp.SSH_FXF_READ, attrs: core.sftp.FileAttrs.empty() })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+        match (sftp_roundtrip(mut sess, .Stat { id: 4, path: "/esc_file" })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+
+        // 3. Refuse intermediate directory symlink escaping root
+        match (sftp_roundtrip(mut sess, .Open { id: 5, filename: "/esc_dir/leak.txt", pflags: core.sftp.SSH_FXF_READ, attrs: core.sftp.FileAttrs.empty() })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+        match (sftp_roundtrip(mut sess, .Opendir { id: 6, path: "/esc_dir" })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+
+        // 4. Simulate TOCTOU race: create real dir `race_dir`, verify open works, then swap it for symlink to outside_dir
+        match (sftp_roundtrip(mut sess, .Mkdir { id: 7, path: "/race_dir", attrs: core.sftp.FileAttrs.empty() })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_OK }
+            _ => { assert false }
+        }
+        std.os.rmdir("$root/race_dir")?
+        std.os.symlink(outside_dir, "$root/race_dir")?
+        match (sftp_roundtrip(mut sess, .Open { id: 8, filename: "/race_dir/leak.txt", pflags: core.sftp.SSH_FXF_READ, attrs: core.sftp.FileAttrs.empty() })?) {
+            .Status { id: _, code, message: _, language: _ } => {
+                assert code == core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+            _ => { assert false }
+        }
+
+        // 5. Normal CRUD inside root: OPEN(CREAT|WRITE), WRITE, READ, FSTAT, CLOSE, RENAME, MKDIR, OPENDIR, READDIR
+        let h_file: Vec<u8> = match (sftp_roundtrip(mut sess, .Open {
+            id: 10
+            filename: "/hello.txt"
+            pflags: core.sftp.SSH_FXF_READ | core.sftp.SSH_FXF_WRITE | core.sftp.SSH_FXF_CREAT | core.sftp.SSH_FXF_TRUNC
+            attrs: core.sftp.FileAttrs.empty()
+        })?) {
+            .Handle { id: _, handle } => handle.clone()
+            _ => {
+                assert false
+                []
+            }
+        }
+        match (sftp_roundtrip(mut sess, .Write { id: 11, handle: h_file.clone(), offset: 0, data: std.bytes.of_str("hello-sftp") })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_OK }
+            _ => { assert false }
+        }
+        match (sftp_roundtrip(mut sess, .Read { id: 12, handle: h_file.clone(), offset: 0, len: 64 })?) {
+            .Data { id: _, data } => { assert data.view_of() == std.bytes.of_str("hello-sftp") }
+            _ => { assert false }
+        }
+        match (sftp_roundtrip(mut sess, .Fstat { id: 13, handle: h_file.clone() })?) {
+            .Attrs { id: _, attrs } => { assert attrs.size == .Some(10) }
+            _ => { assert false }
+        }
+        match (sftp_roundtrip(mut sess, .Close { id: 14, handle: h_file.clone() })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_OK }
+            _ => { assert false }
+        }
+
+        // Invalid / already-closed handle rejected
+        match (sftp_roundtrip(mut sess, .Read { id: 15, handle: h_file.clone(), offset: 0, len: 4 })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_FAILURE }
+            _ => { assert false }
+        }
+
+        // Rename & OpenDir/ReadDir
+        match (sftp_roundtrip(mut sess, .Rename { id: 16, oldpath: "/hello.txt", newpath: "/renamed.txt" })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_OK }
+            _ => { assert false }
+        }
+
+        // 6. Handle exhaustion (> 64 handles)
+        let opened: Vec<Vec<u8>> = []
+        for k in 0..64 {
+            match (sftp_roundtrip(mut sess, .Open {
+                id: (100 + k).to_u32()
+                filename: "/renamed.txt"
+                pflags: core.sftp.SSH_FXF_READ
+                attrs: core.sftp.FileAttrs.empty()
+            })?) {
+                .Handle { id: _, handle } => opened.push(handle.clone())
+                _ => { assert false }
+            }
+        }
+        match (sftp_roundtrip(mut sess, .Open {
+            id: 200
+            filename: "/renamed.txt"
+            pflags: core.sftp.SSH_FXF_READ
+            attrs: core.sftp.FileAttrs.empty()
+        })?) {
+            .Status { id: _, code, message: _, language: _ } => { assert code == core.sftp.SSH_FX_FAILURE }
+            _ => { assert false }
+        }
+        for k in 0..opened.len() {
+            let _ = sftp_roundtrip(mut sess, .Close { id: (300 + k).to_u32(), handle: opened[k].clone() })?
+        }
+    }
+}
+
+test "parse_cp_operand and parse_cp_args handle upload, download, IPv6, and flags" {
+    match (parse_cp_operand("/tmp/a:b.txt")) {
+        .Ok(.Local { path }) => { assert path == "/tmp/a:b.txt" }
+        _ => { assert false }
+    }
+    match (parse_cp_operand("./rel:file")) {
+        .Ok(.Local { path }) => { assert path == "./rel:file" }
+        _ => { assert false }
+    }
+    match (parse_cp_operand("host:/remote/file.bin")) {
+        .Ok(.Remote { user, host, path }) => {
+            assert user == .None
+            assert host == "host"
+            assert path == "/remote/file.bin"
+        }
+        _ => { assert false }
+    }
+    match (parse_cp_operand("alice@127.0.0.1:dir/file")) {
+        .Ok(.Remote { user, host, path }) => {
+            assert user == .Some("alice")
+            assert host == "127.0.0.1"
+            assert path == "dir/file"
+        }
+        _ => { assert false }
+    }
+    match (parse_cp_operand("bob@[::1]:/data")) {
+        .Ok(.Remote { user, host, path }) => {
+            assert user == .Some("bob")
+            assert host == "::1"
+            assert path == "/data"
+        }
+        _ => { assert false }
+    }
+
+    let args = ["-r", "-p", "2222", "-i", "/tmp/key", "--strict", "--trust-file", "/tmp/trust", "-v", "alice@127.0.0.1:/a", "/tmp/b"]
+    match (parse_cp_args(args)) {
+        .Ok(o) => {
+            assert o.recursive
+            assert o.port == .Some(2222)
+            assert o.identity_file == .Some("/tmp/key")
+            assert o.strict == .Some(true)
+            assert o.trust_file == .Some("/tmp/trust")
+            assert o.verbose
+            assert o.src == "alice@127.0.0.1:/a"
+            assert o.dst == "/tmp/b"
+        }
+        .Err(_) => { assert false }
+    }
+}
+

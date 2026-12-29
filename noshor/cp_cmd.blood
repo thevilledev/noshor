@@ -1,0 +1,2056 @@
+namespace noshor
+
+pub const CP_CHUNK_SIZE: u32 = 32_768
+pub const CP_PIPELINE_DEPTH: u64 = 24
+pub const CP_MAX_RECURSION_DEPTH: u64 = 64
+pub const CP_MAX_DIR_ENTRIES: u64 = 10_000
+priv const CP_PROGRESS_INTERVAL_NS: u64 = 200_000_000
+
+/// Parsed `noshor cp` operand: either a local filesystem path or `[user@]host:path`.
+pub enum CpOperand {
+    Local { path: str }
+    Remote { user: Option<str>, host: str, path: str }
+}
+
+/// Parsed CLI options for `noshor cp`.
+pub struct CpOpts {
+    pub recursive: bool
+    pub port: Option<u16>
+    pub identity_file: Option<str>
+    pub use_agent: Option<bool>
+    pub strict: Option<bool>
+    pub trust_file: Option<str>
+    pub config_file: Option<str>
+    pub verbose: bool
+    pub show_help: bool
+    pub src: str
+    pub dst: str
+}
+
+priv fn print_cp_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+usage: noshor cp [options] SRC DST
+
+Copy files or directories over SFTP v3.
+Either SRC or DST must be remote (`[user@]host:path`); the other must be local.
+
+options:
+  -r, --recursive        copy directories recursively
+  -p, --port PORT        remote SSH port (default: 22)
+  -i, --identity FILE    private key file (0600, unencrypted)
+  --agent / --no-agent   use or disable ssh-agent (SSH_AUTH_SOCK)
+  --strict               require ML-KEM-1024 + ssh-mldsa87-p384 only
+  --trust-file FILE      override host key trust store path
+  -F, --config FILE      noshor config file (refuses ~/.ssh/config & unsupported keys)
+  -v, --verbose          show negotiated algorithms, fingerprints, rekeys
+  -h, --help             show this help
+"""
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+}
+
+/// Parses a `noshor cp` operand into `.Local` or `.Remote`.
+/// Paths starting with `/`, `./`, or `../` are always local.
+/// Otherwise, `[user@]host:path` (including `[user@][ipv6]:path`) is remote if `:` appears before any `/`.
+pub fn parse_cp_operand(s: str) -> Result<CpOperand, str> {
+    if (s.is_empty()) {
+        return .Err("empty operand")
+    }
+    if (s.starts_with("/") || s.starts_with("./") || s.starts_with("../")) {
+        return .Ok(.Local { path: s.clone() })
+    }
+    // Check bracketed IPv6 form: [user@][addr]:path
+    let colon_pos: Option<u64> = .None
+    let in_brackets = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == 0x5b) { // '['
+            in_brackets = true
+        } else if (b == 0x5d) { // ']'
+            in_brackets = false
+        } else if (b == 0x2f && !in_brackets) { // '/'
+            break
+        } else if (b == 0x3a && !in_brackets) { // ':'
+            colon_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(cpos) = colon_pos else {
+        return .Ok(.Local { path: s.clone() })
+    }
+    if (cpos == 0) {
+        return .Err("missing host before ':' in '$s'")
+    }
+    let host_part = s[0..cpos]
+    let remote_path = s[(cpos + 1)..s.len()]
+    let user_opt: Option<str> = .None
+    let host_raw = host_part.clone()
+    if (split_user_host(host_part) is .Some((u, h))) {
+        user_opt = .Some(move u)
+        host_raw = move h
+    }
+    let host_clean = if (host_raw.len() >= 2 && host_raw.byte(0) == 0x5b && host_raw.byte(host_raw.len() - 1) == 0x5d) {
+        host_raw[1..(host_raw.len() - 1)].clone()
+    } else {
+        host_raw.clone()
+    }
+    if (host_clean.is_empty()) {
+        return .Err("empty host in '$s'")
+    }
+    let final_remote = if (remote_path.is_empty()) { "." } else { remote_path.clone() }
+    .Ok(.Remote { user: move user_opt, host: move host_clean, path: move final_remote })
+}
+
+/// Parses CLI arguments for `noshor cp`.
+pub fn parse_cp_args(args: [str]) -> Result<CpOpts, str> {
+    let opts = CpOpts {
+        recursive: false
+        port: .None
+        identity_file: .None
+        use_agent: .None
+        strict: .None
+        trust_file: .None
+        config_file: .None
+        verbose: false
+        show_help: false
+        src: ""
+        dst: ""
+    }
+    let positionals: Vec<str> = []
+    let end_of_flags = false
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (!end_of_flags && a == "--") {
+            end_of_flags = true
+            i += 1
+            continue
+        }
+        if (!end_of_flags && (a == "-h" || a == "--help")) {
+            opts.show_help = true
+            return .Ok(move opts)
+        }
+        if (!end_of_flags && (a == "-r" || a == "--recursive")) {
+            opts.recursive = true
+            i += 1
+            continue
+        }
+        if (!end_of_flags && (a == "-v" || a == "--verbose")) {
+            opts.verbose = true
+            i += 1
+            continue
+        }
+        if (!end_of_flags && a == "--strict") {
+            opts.strict = .Some(true)
+            i += 1
+            continue
+        }
+        if (!end_of_flags && a == "--agent") {
+            opts.use_agent = .Some(true)
+            i += 1
+            continue
+        }
+        if (!end_of_flags && a == "--no-agent") {
+            opts.use_agent = .Some(false)
+            i += 1
+            continue
+        }
+        if (!end_of_flags && (a == "-p" || a == "--port")) {
+            if (i + 1 >= args.len()) { return .Err("missing port after $a") }
+            let .Some(p) = parse_port_u16(args[i + 1]) else { return .Err("invalid port '${args[i + 1]}'") }
+            if (p == 0) { return .Err("port must be 1..65535") }
+            opts.port = .Some(p)
+            i += 2
+            continue
+        }
+        if (!end_of_flags && (a == "-i" || a == "--identity")) {
+            if (i + 1 >= args.len()) { return .Err("missing key file after $a") }
+            opts.identity_file = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (!end_of_flags && a == "--trust-file") {
+            if (i + 1 >= args.len()) { return .Err("missing path after --trust-file") }
+            opts.trust_file = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (!end_of_flags && (a == "-F" || a == "--config")) {
+            if (i + 1 >= args.len()) { return .Err("missing path after $a") }
+            opts.config_file = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (!end_of_flags && a.starts_with("-")) {
+            return .Err("unknown option '$a'")
+        }
+        positionals.push(a.clone())
+        i += 1
+    }
+    if (positionals.len() != 2) {
+        return .Err("expected exactly 2 operands: SRC DST")
+    }
+    opts.src = positionals[0].clone()
+    opts.dst = positionals[1].clone()
+    .Ok(move opts)
+}
+
+/// Splits a local or remote path into `(parent_dir, basename)`, trimming trailing `/`.
+priv fn split_path_dir_base(path: str) -> (str, str) {
+    let end = path.len()
+    while (end > 1 && path.byte(end - 1) == 0x2f) {
+        end -= 1
+    }
+    let trimmed = path[0..end]
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if (trimmed.byte(i) == 0x2f) {
+            last_slash = .Some(i)
+        }
+    }
+    match (last_slash) {
+        .Some(pos) => {
+            let dir = if (pos == 0) { "/" } else { trimmed[0..pos].clone() }
+            let base = trimmed[(pos + 1)..trimmed.len()].clone()
+            (dir, base)
+        }
+        .None => (".", trimmed.clone())
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if (dir.is_empty() || dir == ".") {
+        return name.clone()
+    }
+    if (dir.byte(dir.len() - 1) == 0x2f) {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn format_progress_line(label: str, done: u64, total: u64) -> str {
+    let safe_name = core.transport.sanitize_peer_text(label)
+    let pct: u64 = if (total == 0) {
+        100
+    } else if (done >= total) {
+        100
+    } else {
+        (done * 100) / total
+    }
+    "$safe_name  $done/$total bytes ($pct%)"
+}
+
+priv fn emit_progress(label: str, done: u64, total: u64, finished: bool) needs { std.sys.Stdio } {
+    let line = format_progress_line(label, done, total)
+    if (finished) {
+        let _w = (try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r$line\n"))).is_ok()
+    } else {
+        let _w = (try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r$line"))).is_ok()
+    }
+}
+
+/// Live SFTP v3 client connection running over an authenticated SSH session channel.
+priv struct SftpConn {
+    raw_fd: i32
+    poller: std.sys.Poller
+    session: core.session.Session
+    channels: core.channel.ChannelManager
+    ch_id: u32
+    sftp: core.sftp.SftpClient
+    rx: std.bytes.Bytes
+    rx_pos: u64
+    tx_wire: std.bytes.Bytes
+    tx_off: u64
+    sftp_tx: Vec<u8>
+    sftp_tx_off: u64
+    rekey_count: u64
+    channel_closed: bool
+    verbose: bool
+}
+
+priv fn SftpConn.queue_sftp_bytes(mut c: SftpConn, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        c.sftp_tx.push(bytes[i])
+    }
+}
+
+/// Pumps outbound SFTP bytes -> channel -> SSH transport -> TCP socket,
+/// and polls/receives inbound TCP bytes -> SSH transport -> channel -> SFTP client events.
+priv fn SftpConn.pump(
+    mut c: SftpConn,
+    mut out_events: Vec<core.sftp.ClientEvent>,
+    wait_ms: i32,
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // 1. Feed queued SFTP bytes into SSH channel up to outbound window.
+    while (c.sftp_tx_off < c.sftp_tx.len() && !c.channel_closed) {
+        let space = c.channels.outbound_space(c.ch_id)
+        if (space == 0) {
+            break
+        }
+        let rem = c.sftp_tx.len() - c.sftp_tx_off
+        let take = if (rem > space) { space } else { rem }
+        let slice = c.sftp_tx.view_of()[c.sftp_tx_off..(c.sftp_tx_off + take)]
+        let wrote = c.channels.write_data(c.ch_id, slice) catch {
+            e => return .Err("channel write failed: $e")
+        }
+        if (wrote == 0) {
+            break
+        }
+        c.sftp_tx_off += wrote
+    }
+    if (c.sftp_tx_off >= c.sftp_tx.len()) {
+        c.sftp_tx.clear()
+        c.sftp_tx_off = 0
+    } else if (c.sftp_tx_off >= 65_536) {
+        let compacted = c.sftp_tx.view_of()[c.sftp_tx_off..c.sftp_tx.len()].to_vec()
+        c.sftp_tx = move compacted
+        c.sftp_tx_off = 0
+    }
+
+    // 2. Periodic session tick (rekey timers) + flush channel packets into SSH transport.
+    let now_secs = std.sys.Clock.now() / 1_000_000_000
+    c.session.tick(now_secs, mut c.tx_wire) catch {
+        e => {
+            let (msg, _, _) = describe_session_error(e)
+            return .Err(msg)
+        }
+    }
+    let _flushed = c.channels.flush_to_session(mut c.session, mut c.tx_wire, 64) catch {
+        e => return .Err("channel flush failed: $e")
+    }
+
+    // 3. Non-blocking flush of encrypted wire bytes to socket.
+    if (c.tx_off < c.tx_wire.len()) {
+        if (!try_flush_socket(c.raw_fd, mut c.tx_wire, mut c.tx_off)) {
+            return .Err("network send failed")
+        }
+    }
+
+    // 4. If we still have unread bytes in `rx`, process them before polling.
+    if (c.rx_pos < c.rx.len()) {
+        c.process_rx(mut out_events)?
+        return .Ok(())
+    }
+
+    // 5. Poll socket for readability (and writability if tx_wire still has unsent bytes).
+    let want_write = c.tx_off < c.tx_wire.len()
+    let interest = if (want_write) {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = std.sys.Token { raw: 1 }
+    if ((try std.sys.Poll.modify(mut c.poller, c.raw_fd, tok, interest)).is_err()) {
+        return .Err("poll modify failed")
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    let wait_ns: u64 = wait_ms.to_u64() * 1_000_000
+    let n_evs = match (try std.sys.Poll.wait(mut c.poller, mut evs, .Some(wait_ns))) {
+        .Ok(n) => n
+        .Err(_) => return .Err("poll wait failed")
+    }
+
+    // Flush outbound if writable.
+    if (c.tx_off < c.tx_wire.len()) {
+        if (!try_flush_socket(c.raw_fd, mut c.tx_wire, mut c.tx_off)) {
+            return .Err("network send failed")
+        }
+    }
+
+    // Read inbound if readable.
+    let can_read = for i in 0..n_evs {
+        if (evs[i].readable || evs[i].hangup || evs[i].error) {
+            break true
+        }
+    } else { false }
+
+    if (can_read) {
+        c.rx.clear()
+        c.rx_pos = 0
+        let rf = std.os.from_raw(c.raw_fd)
+        let rres = try std.sys.Net.recv_upto(rf, mut c.rx, 65_536)
+        let _ = std.os.into_raw(move rf)
+        match (rres) {
+            .Ok(n) => {
+                if (n == 0) {
+                    c.channel_closed = true
+                    return .Err("connection closed by peer")
+                }
+                c.process_rx(mut out_events)?
+            }
+            .Err(err) => {
+                if (!is_retryable(err)) {
+                    return .Err("network read failed")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn SftpConn.process_rx(
+    mut c: SftpConn,
+    mut out_events: Vec<core.sftp.ClientEvent>,
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio }
+{
+    while (c.rx_pos < c.rx.len()) {
+        let f_res = c.session.feed(c.rx.view_of()[c.rx_pos..c.rx.len()], mut c.tx_wire) catch {
+            e => {
+                let (msg, _, _) = describe_session_error(e)
+                return .Err(msg)
+            }
+        }
+        c.rx_pos += f_res.consumed
+        for fi in 0..f_res.events.len() {
+            match (f_res.events[fi]) {
+                .Payload { data } => {
+                    let ch_evs = c.channels.on_payload(data.view_of()) catch {
+                        e => return .Err("channel protocol error: $e")
+                    }
+                    for ci in 0..ch_evs.len() {
+                        match (ch_evs[ci]) {
+                            .Data { local_id, data: cdata } => {
+                                if (local_id == c.ch_id) {
+                                    let sevs = c.sftp.feed(cdata.view_of()) catch {
+                                        e => return .Err("sftp protocol error: $e")
+                                    }
+                                    let _ack = (try c.channels.consume_rx(c.ch_id, cdata.len().to_u32())).is_ok()
+                                    for si in 0..sevs.len() {
+                                        out_events.push(sevs[si].clone())
+                                    }
+                                }
+                            }
+                            .ExtendedData { local_id, data_type: _, data: edata } => {
+                                if (local_id == c.ch_id) {
+                                    let _ack = (try c.channels.consume_rx(c.ch_id, edata.len().to_u32())).is_ok()
+                                }
+                            }
+                            .Eof { local_id } => {
+                                if (local_id == c.ch_id) {
+                                    c.channel_closed = true
+                                }
+                            }
+                            .Closed { local_id } => {
+                                if (local_id == c.ch_id) {
+                                    c.channel_closed = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .RekeyComplete => {
+                    c.rekey_count += 1
+                    vlog(c.verbose, "rekey complete (total=${c.rekey_count})")
+                }
+                .PeerDisconnected { reason: _, description } => {
+                    let safe = core.transport.sanitize_peer_text(description)
+                    return .Err("server disconnected: $safe")
+                }
+                _ => {}
+            }
+        }
+        if (f_res.consumed == 0) {
+            break
+        }
+    }
+    if (c.rx_pos >= c.rx.len()) {
+        c.rx.clear()
+        c.rx_pos = 0
+    }
+    if (c.tx_off < c.tx_wire.len()) {
+        let _ = try_flush_socket(c.raw_fd, mut c.tx_wire, mut c.tx_off)
+    }
+    .Ok(())
+}
+
+/// Sends a single SFTP request and waits for its matching response.
+priv fn SftpConn.wait_for_response(
+    mut c: SftpConn,
+    expected_id: u32,
+) -> Result<core.sftp.Response, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let evs: Vec<core.sftp.ClientEvent> = []
+    loop {
+        if (c.channel_closed) {
+            return .Err("SFTP channel closed before response arrived")
+        }
+        c.pump(mut evs, 25)?
+        for i in 0..evs.len() {
+            match (evs[i]) {
+                .Response { resp } => {
+                    let rid = response_id(resp)
+                    if (rid == expected_id) {
+                        return .Ok(resp.clone())
+                    }
+                    return .Err("unexpected out-of-order response id=$rid (expected $expected_id)")
+                }
+                .Ready { .. } => {}
+            }
+        }
+        evs.clear()
+    }
+}
+
+priv fn response_id(resp: core.sftp.Response) -> u32 {
+    match (resp) {
+        .Version { version: _ } => 0
+        .Status { id, code: _, message: _, language: _ } => id
+        .Handle { id, handle: _ } => id
+        .Data { id, data: _ } => id
+        .Name { id, entries: _ } => id
+        .Attrs { id, attrs: _ } => id
+    }
+}
+
+priv fn format_sftp_status_err(op: str, path: str, code: u32, message: str) -> str {
+    let safe_path = core.transport.sanitize_peer_text(path)
+    let safe_msg = core.transport.sanitize_peer_text(message)
+    let cname = core.sftp.status_code_name(code)
+    if (safe_msg.is_empty()) {
+        "$op '$safe_path': $cname (code $code)"
+    } else {
+        "$op '$safe_path': $cname: $safe_msg"
+    }
+}
+
+priv fn SftpConn.sftp_init(mut c: SftpConn) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let pkt = c.sftp.start_init() catch { e => return .Err("sftp init failed: $e") }
+    c.queue_sftp_bytes(pkt.view_of())
+    let evs: Vec<core.sftp.ClientEvent> = []
+    loop {
+        if (c.channel_closed) {
+            return .Err("SFTP channel closed during INIT handshake")
+        }
+        c.pump(mut evs, 25)?
+        for i in 0..evs.len() {
+            if (evs[i] is .Ready { version }) {
+                vlog(c.verbose, "SFTP v$version ready")
+                return .Ok(())
+            }
+        }
+        evs.clear()
+    }
+}
+
+priv fn SftpConn.sftp_stat(mut c: SftpConn, path: str, follow_links: bool) -> Result<core.sftp.FileAttrs, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let (id, pkt) = if (follow_links) {
+        c.sftp.send_stat(path) catch { e => return .Err("sftp stat encode failed: $e") }
+    } else {
+        c.sftp.send_lstat(path) catch { e => return .Err("sftp lstat encode failed: $e") }
+    }
+    c.queue_sftp_bytes(pkt.view_of())
+    let resp = c.wait_for_response(id)?
+    match (resp) {
+        .Attrs { id: _, attrs } => .Ok(attrs)
+        .Status { id: _, code, message, language: _ } => .Err(format_sftp_status_err("stat", path, code, message))
+        _ => .Err("unexpected response to STAT")
+    }
+}
+
+priv fn SftpConn.sftp_open(
+    mut c: SftpConn,
+    path: str,
+    pflags: u32,
+    attrs: core.sftp.FileAttrs,
+) -> Result<Vec<u8>, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let (id, pkt) = c.sftp.send_open(path, pflags, attrs) catch { e => return .Err("sftp open encode failed: $e") }
+    c.queue_sftp_bytes(pkt.view_of())
+    let resp = c.wait_for_response(id)?
+    match (resp) {
+        .Handle { id: _, handle } => .Ok(handle.clone())
+        .Status { id: _, code, message, language: _ } => .Err(format_sftp_status_err("open", path, code, message))
+        _ => .Err("unexpected response to OPEN")
+    }
+}
+
+priv fn SftpConn.sftp_close(mut c: SftpConn, handle: [u8]) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let (id, pkt) = c.sftp.send_close(handle) catch { e => return .Err("sftp close encode failed: $e") }
+    c.queue_sftp_bytes(pkt.view_of())
+    let resp = c.wait_for_response(id)?
+    match (resp) {
+        .Status { id: _, code, message, language: _ } => {
+            if (code == core.sftp.SSH_FX_OK) {
+                .Ok(())
+            } else {
+                .Err(format_sftp_status_err("close", "", code, message))
+            }
+        }
+        _ => .Err("unexpected response to CLOSE")
+    }
+}
+
+priv fn SftpConn.sftp_mkdir(mut c: SftpConn, path: str) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let attrs = core.sftp.FileAttrs {
+        size: .None
+        uid_gid: .None
+        permissions: .Some(0o755)
+        acmodtime: .None
+    }
+    let (id, pkt) = c.sftp.send_mkdir(path, attrs) catch { e => return .Err("sftp mkdir encode failed: $e") }
+    c.queue_sftp_bytes(pkt.view_of())
+    let resp = c.wait_for_response(id)?
+    match (resp) {
+        .Status { id: _, code, message, language: _ } => {
+            if (code == core.sftp.SSH_FX_OK) {
+                return .Ok(())
+            }
+            // If directory already exists, verify via STAT that it is a directory.
+            if (code == core.sftp.SSH_FX_FAILURE) {
+                if (c.sftp_stat(path, false) is .Ok(st)) {
+                    if (attrs_is_dir(st)) {
+                        return .Ok(())
+                    }
+                }
+            }
+            .Err(format_sftp_status_err("mkdir", path, code, message))
+        }
+        _ => .Err("unexpected response to MKDIR")
+    }
+}
+
+/// Lists all entries in a remote directory, strictly validating every untrusted entry name
+/// and enforcing `CP_MAX_DIR_ENTRIES` against endless directory listings.
+priv fn SftpConn.sftp_readdir_all(mut c: SftpConn, path: str) -> Result<Vec<core.sftp.NameEntry>, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let (oid, opkt) = c.sftp.send_opendir(path) catch { e => return .Err("sftp opendir encode failed: $e") }
+    c.queue_sftp_bytes(opkt.view_of())
+    let handle: Vec<u8> = match (c.wait_for_response(oid)?) {
+        .Handle { id: _, handle: h } => h.clone()
+        .Status { id: _, code, message, language: _ } => return .Err(format_sftp_status_err("opendir", path, code, message))
+        _ => return .Err("unexpected response to OPENDIR")
+    }
+
+    let collected: Vec<core.sftp.NameEntry> = []
+    let read_err: Option<str> = .None
+    loop {
+        let (rid, rpkt) = c.sftp.send_readdir(handle.view_of()) catch {
+            e => { read_err = .Some("sftp readdir encode failed: $e"); break }
+        }
+        c.queue_sftp_bytes(rpkt.view_of())
+        let resp = match (c.wait_for_response(rid)) {
+            .Ok(r) => r
+            .Err(e) => { read_err = .Some(e); break }
+        }
+        match (resp) {
+            .Status { id: _, code, message, language: _ } => {
+                if (code == core.sftp.SSH_FX_EOF) {
+                    break
+                }
+                read_err = .Some(format_sftp_status_err("readdir", path, code, message))
+                break
+            }
+            .Name { id: _, entries } => {
+                if (entries.is_empty()) {
+                    read_err = .Some("hostile server sent empty SSH_FXP_NAME batch")
+                    break
+                }
+                for i in 0..entries.len() {
+                    let ename = entries[i].filename
+                    // Standard SFTP servers (including OpenSSH sftp-server) emit "." and ".." in READDIR.
+                    // Never join or descend into them.
+                    if (ename == "." || ename == "..") {
+                        continue
+                    }
+                    // Strictly reject any hostile entry name (/, \, NUL, control chars, empty, >255 bytes).
+                    if ((try core.sftp.validate_untrusted_entry_name(ename)) is .Err(verr)) {
+                        read_err = .Some("refusing untrusted remote entry name in '$path': $verr")
+                        break
+                    }
+                    if (collected.len() >= CP_MAX_DIR_ENTRIES) {
+                        read_err = .Some("remote directory '$path' exceeds maximum entry limit ($CP_MAX_DIR_ENTRIES)")
+                        break
+                    }
+                    collected.push(entries[i].clone())
+                }
+                if (read_err.is_some()) {
+                    break
+                }
+            }
+            _ => {
+                read_err = .Some("unexpected response to READDIR")
+                break
+            }
+        }
+    }
+
+    let _closed = c.sftp_close(handle.view_of())
+    if (read_err is .Some(err)) {
+        return .Err(err)
+    }
+    .Ok(move collected)
+}
+
+priv fn attrs_is_dir(attrs: core.sftp.FileAttrs) -> bool {
+    match (attrs.permissions) {
+        .Some(p) => (p & core.sftp.S_IFMT) == core.sftp.S_IFDIR
+        .None => false
+    }
+}
+
+priv fn attrs_is_symlink(attrs: core.sftp.FileAttrs) -> bool {
+    match (attrs.permissions) {
+        .Some(p) => (p & core.sftp.S_IFMT) == core.sftp.S_IFLNK
+        .None => false
+    }
+}
+
+priv fn attrs_is_regular(attrs: core.sftp.FileAttrs) -> bool {
+    match (attrs.permissions) {
+        .Some(p) => (p & core.sftp.S_IFMT) == core.sftp.S_IFREG || (p & core.sftp.S_IFMT) == 0
+        .None => true
+    }
+}
+
+/// Tracks one in-flight pipelined READ request.
+@derive(Copy)
+priv struct InFlightRead {
+    id: u32
+    offset: u64
+    len: u32
+}
+
+/// Tracks one in-flight pipelined WRITE request.
+@derive(Copy)
+priv struct InFlightWrite {
+    id: u32
+    len: u64
+}
+
+priv fn find_in_flight_read(list: [InFlightRead], id: u32) -> Option<u64> {
+    for i in 0..list.len() {
+        if (list[i].id == id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_in_flight_write(list: [InFlightWrite], id: u32) -> Option<u64> {
+    for i in 0..list.len() {
+        if (list[i].id == id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble_char(n: u8) -> str {
+    match (n & 0x0f) {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn bytes_to_hex_lower(data: [u8]) -> str {
+    let out: str = ""
+    for i in 0..data.len() {
+        let hi = hex_nibble_char(data[i] >> 4)
+        let lo = hex_nibble_char(data[i] & 0x0f)
+        out = "$out$hi$lo"
+    }
+    out
+}
+
+priv fn generate_temp_path(dst_path: str) -> Result<str, str> needs { std.sys.Random, std.os.Libc } {
+    let (dir, _base) = split_path_dir_base(dst_path)
+    let pid = std.os.current_pid()
+    let rnd = std.sys.Random.bytes(8) catch { _ => return .Err("randomness unavailable for temp file") }
+    let hex = bytes_to_hex_lower(rnd.view_of())
+    .Ok(join_path(dir, ".noshor-cp-$pid-$hex.tmp"))
+}
+
+/// Pipelined atomic download of a single regular file from `remote_path` to `local_dst`.
+/// Writes to a temp file in `local_dst`'s parent directory, verifies size, and renames into place.
+priv fn SftpConn.download_file(
+    mut c: SftpConn,
+    remote_path: str,
+    local_dst: str,
+    expected_attrs: core.sftp.FileAttrs,
+) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if (attrs_is_symlink(expected_attrs)) {
+        return .Err("refusing to download remote symlink '$remote_path'")
+    }
+    if (!attrs_is_regular(expected_attrs)) {
+        return .Err("remote path '$remote_path' is not a regular file")
+    }
+    let expected_size = expected_attrs.size
+    let mode_u32: u32 = match (expected_attrs.permissions) {
+        .Some(p) => {
+            let m = p & 0o777
+            if (m == 0) { 0o644 } else { m }
+        }
+        .None => 0o644
+    }
+
+    let handle = c.sftp_open(remote_path, core.sftp.SSH_FXF_READ, core.sftp.FileAttrs.empty())?
+    let tmp_path = match (generate_temp_path(local_dst)) {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = c.sftp_close(handle.view_of())
+            return .Err(e)
+        }
+    }
+
+    let fd = std.os.open(
+        tmp_path,
+        std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC,
+        0o600,
+    ) catch {
+        e => {
+            let _ = c.sftp_close(handle.view_of())
+            return .Err("failed creating temp file '$tmp_path': ${e.message()}")
+        }
+    }
+
+    let total_for_progress = match (expected_size) {
+        .Some(sz) => sz
+        .None => 0
+    }
+    let next_offset: u64 = 0
+    let bytes_received: u64 = 0
+    let max_end_written: u64 = 0
+    let saw_eof = false
+    let eof_offset: Option<u64> = .None
+    let in_flight: Vec<InFlightRead> = []
+    let retry_queue: Vec<(u64, u32)> = []
+    let last_progress_ns = std.sys.Clock.now()
+    let xfer_err: Option<str> = .None
+
+    while (xfer_err.is_none()) {
+        // Fill pipeline up to CP_PIPELINE_DEPTH.
+        while (in_flight.len() < CP_PIPELINE_DEPTH && xfer_err.is_none()) {
+            if (!retry_queue.is_empty()) {
+                let (roff, rlen) = match (try retry_queue.pop()) {
+                    .Ok(pair) => pair
+                    .Err(_) => break
+                }
+                let (rid, rpkt) = c.sftp.send_read(handle.view_of(), roff, rlen) catch {
+                    e => { xfer_err = .Some("sftp read encode failed: $e"); break }
+                }
+                c.queue_sftp_bytes(rpkt.view_of())
+                in_flight.push(InFlightRead { id: rid, offset: roff, len: rlen })
+                continue
+            }
+            if (saw_eof) {
+                break
+            }
+            if (expected_size is .Some(exp)) {
+                if (next_offset >= exp) {
+                    // For 0-byte files or exact end, stop scheduling once we've covered expected_size.
+                    // We still do one probe read at `exp` to confirm EOF (detecting unexpected extra bytes).
+                    if (next_offset > exp) {
+                        break
+                    }
+                    let (rid, rpkt) = c.sftp.send_read(handle.view_of(), next_offset, CP_CHUNK_SIZE) catch {
+                        e => { xfer_err = .Some("sftp read encode failed: $e"); break }
+                    }
+                    c.queue_sftp_bytes(rpkt.view_of())
+                    in_flight.push(InFlightRead { id: rid, offset: next_offset, len: CP_CHUNK_SIZE })
+                    next_offset = exp + 1
+                    break
+                }
+            }
+            let chunk_len: u32 = match (expected_size) {
+                .Some(exp) => {
+                    let rem = exp - next_offset
+                    if (rem < CP_CHUNK_SIZE.to_u64()) { rem.to_u32() } else { CP_CHUNK_SIZE }
+                }
+                .None => CP_CHUNK_SIZE
+            }
+            let (rid, rpkt) = c.sftp.send_read(handle.view_of(), next_offset, chunk_len) catch {
+                e => { xfer_err = .Some("sftp read encode failed: $e"); break }
+            }
+            c.queue_sftp_bytes(rpkt.view_of())
+            in_flight.push(InFlightRead { id: rid, offset: next_offset, len: chunk_len })
+            next_offset += chunk_len.to_u64()
+        }
+
+        if (in_flight.is_empty() && retry_queue.is_empty()) {
+            break
+        }
+
+        let evs: Vec<core.sftp.ClientEvent> = []
+        if (c.pump(mut evs, 20) is .Err(e)) {
+            xfer_err = .Some(e)
+            break
+        }
+        for i in 0..evs.len() {
+            if (evs[i] is .Response { resp }) {
+                let rid = response_id(resp)
+                let .Some(idx) = find_in_flight_read(in_flight.view_of(), rid) else {
+                    xfer_err = .Some("unexpected SFTP read response id=$rid")
+                    break
+                }
+                let req_info = in_flight[idx]
+                let _rm = (try in_flight.swap_remove(idx)).is_ok()
+                match (resp) {
+                    .Data { id: _, data } => {
+                        if (data.is_empty()) {
+                            saw_eof = true
+                            eof_offset = match (eof_offset) {
+                                .Some(cur) => if (req_info.offset < cur) { .Some(req_info.offset) } else { .Some(cur) }
+                                .None => .Some(req_info.offset)
+                            }
+                            continue
+                        }
+                        if (expected_size is .Some(exp)) {
+                            if (req_info.offset + data.len() > exp) {
+                                xfer_err = .Some("size mismatch downloading '$remote_path': server sent data beyond expected $exp bytes")
+                                break
+                            }
+                        }
+                        let off_w = req_info.offset
+                        let written: u64 = 0
+                        while (written < data.len()) {
+                            let n = fd.pwrite(data.view_of()[written..data.len()], off_w + written) catch {
+                                e => {
+                                    xfer_err = .Some("local write failed: ${e.message()}")
+                                    break
+                                }
+                            }
+                            if (n == 0) {
+                                xfer_err = .Some("short local write (0 bytes)")
+                                break
+                            }
+                            written += n
+                        }
+                        if (xfer_err.is_some()) { break }
+                        bytes_received += data.len()
+                        let end_pos = req_info.offset + data.len()
+                        if (end_pos > max_end_written) {
+                            max_end_written = end_pos
+                        }
+                        // If server returned a short read before expected EOF (or below observed eof_offset), re-queue the tail.
+                        if (data.len() < req_info.len.to_u64()) {
+                            let tail_off = req_info.offset + data.len()
+                            let tail_len = (req_info.len.to_u64() - data.len()).to_u32()
+                            let limit_opt: Option<u64> = match (expected_size) {
+                                .Some(exp) => match (eof_offset) {
+                                    .Some(eo) => if (eo < exp) { .Some(eo) } else { .Some(exp) }
+                                    .None => .Some(exp)
+                                }
+                                .None => eof_offset
+                            }
+                            match (limit_opt) {
+                                .Some(lim) => {
+                                    if (tail_off < lim) {
+                                        let clamped = if (tail_off + tail_len.to_u64() > lim) {
+                                            (lim - tail_off).to_u32()
+                                        } else {
+                                            tail_len
+                                        }
+                                        if (clamped > 0) {
+                                            retry_queue.push((tail_off, clamped))
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    retry_queue.push((tail_off, tail_len))
+                                }
+                            }
+                        }
+                    }
+                    .Status { id: _, code, message, language: _ } => {
+                        if (code == core.sftp.SSH_FX_EOF) {
+                            saw_eof = true
+                            eof_offset = match (eof_offset) {
+                                .Some(cur) => if (req_info.offset < cur) { .Some(req_info.offset) } else { .Some(cur) }
+                                .None => .Some(req_info.offset)
+                            }
+                        } else {
+                            xfer_err = .Some(format_sftp_status_err("read", remote_path, code, message))
+                            break
+                        }
+                    }
+                    _ => {
+                        xfer_err = .Some("unexpected response to READ")
+                        break
+                    }
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if (now - last_progress_ns >= CP_PROGRESS_INTERVAL_NS) {
+            emit_progress(remote_path, bytes_received, total_for_progress, false)
+            last_progress_ns = now
+        }
+    }
+
+    // Verify expected size before finalizing.
+    if (xfer_err.is_none()) {
+        if (expected_size is .Some(exp)) {
+            if (bytes_received != exp || max_end_written != exp) {
+                xfer_err = .Some("truncated download for '$remote_path': received $bytes_received bytes, expected $exp bytes")
+            }
+        }
+    }
+
+    if (xfer_err.is_none()) {
+        let _chm = (try std.os.fchmod(fd.borrow().raw_fd(), mode_u32)).is_ok()
+    }
+    std.os.close_quiet(move fd)
+    let _cl = c.sftp_close(handle.view_of())
+
+    if (xfer_err is .Some(err)) {
+        let _rm = (try std.os.unlink(tmp_path)).is_ok()
+        return .Err(err)
+    }
+
+    std.os.rename(tmp_path, local_dst) catch {
+        e => {
+            let _rm = (try std.os.unlink(tmp_path)).is_ok()
+            return .Err("failed moving temp file into '$local_dst': ${e.message()}")
+        }
+    }
+    emit_progress(remote_path, bytes_received, bytes_received, true)
+    .Ok(())
+}
+
+/// Pipelined upload of a single regular file from `local_src` to `remote_dst`.
+priv fn SftpConn.upload_file(
+    mut c: SftpConn,
+    local_src: str,
+    remote_dst: str,
+) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let fd = std.os.open(local_src, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch {
+        e => return .Err("failed opening local file '$local_src': ${e.message()}")
+    }
+    let st = fd.fstat() catch {
+        e => {
+            std.os.close_quiet(move fd)
+            return .Err("failed stat on '$local_src': ${e.message()}")
+        }
+    }
+    let mode = std.sys.stat_mode(st).to_u32()
+    if ((mode & core.sftp.S_IFMT) != core.sftp.S_IFREG) {
+        std.os.close_quiet(move fd)
+        return .Err("local path '$local_src' is not a regular file")
+    }
+    let raw_sz = std.sys.stat_size(st)
+    let total_size: u64 = if (raw_sz < 0) { 0 } else { raw_sz.to_u64() }
+
+    let open_attrs = core.sftp.FileAttrs {
+        size: .None
+        uid_gid: .None
+        permissions: .Some(mode & 0o777)
+        acmodtime: .None
+    }
+    let handle = match (c.sftp_open(
+        remote_dst,
+        core.sftp.SSH_FXF_WRITE | core.sftp.SSH_FXF_CREAT | core.sftp.SSH_FXF_TRUNC,
+        open_attrs,
+    )) {
+        .Ok(h) => move h
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+
+    let offset: u64 = 0
+    let bytes_acked: u64 = 0
+    let eof_local = false
+    let in_flight: Vec<InFlightWrite> = []
+    let last_progress_ns = std.sys.Clock.now()
+    let xfer_err: Option<str> = .None
+    let chunk_buf = Vec.filled<u8>(CP_CHUNK_SIZE.to_u64(), 0u8)
+
+    while (xfer_err.is_none()) {
+        while (!eof_local && in_flight.len() < CP_PIPELINE_DEPTH) {
+            let n = fd.pread(mut chunk_buf[0..CP_CHUNK_SIZE.to_u64()], offset) catch {
+                e => { xfer_err = .Some("local read failed on '$local_src': ${e.message()}"); break }
+            }
+            if (n == 0) {
+                eof_local = true
+                break
+            }
+            let (wid, wpkt) = c.sftp.send_write(handle.view_of(), offset, chunk_buf.view_of()[0..n]) catch {
+                e => { xfer_err = .Some("sftp write encode failed: $e"); break }
+            }
+            c.queue_sftp_bytes(wpkt.view_of())
+            in_flight.push(InFlightWrite { id: wid, len: n })
+            offset += n
+        }
+
+        if (xfer_err.is_some()) { break }
+        if (eof_local && in_flight.is_empty()) { break }
+
+        let evs: Vec<core.sftp.ClientEvent> = []
+        if (c.pump(mut evs, 20) is .Err(e)) {
+            xfer_err = .Some(e)
+            break
+        }
+        for i in 0..evs.len() {
+            if (evs[i] is .Response { resp }) {
+                let rid = response_id(resp)
+                let .Some(idx) = find_in_flight_write(in_flight.view_of(), rid) else {
+                    xfer_err = .Some("unexpected SFTP write response id=$rid")
+                    break
+                }
+                let winfo = in_flight[idx]
+                let _rm = (try in_flight.swap_remove(idx)).is_ok()
+                match (resp) {
+                    .Status { id: _, code, message, language: _ } => {
+                        if (code != core.sftp.SSH_FX_OK) {
+                            xfer_err = .Some(format_sftp_status_err("write", remote_dst, code, message))
+                            break
+                        }
+                        bytes_acked += winfo.len
+                    }
+                    _ => {
+                        xfer_err = .Some("unexpected response to WRITE")
+                        break
+                    }
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if (now - last_progress_ns >= CP_PROGRESS_INTERVAL_NS) {
+            emit_progress(local_src, bytes_acked, total_size, false)
+            last_progress_ns = now
+        }
+    }
+
+    std.os.close_quiet(move fd)
+    let close_res = c.sftp_close(handle.view_of())
+    if (xfer_err is .Some(err)) {
+        return .Err(err)
+    }
+    if (close_res is .Err(ce)) {
+        return .Err(ce)
+    }
+    emit_progress(local_src, bytes_acked, total_size, true)
+    .Ok(())
+}
+
+/// Recursively downloads remote directory `remote_dir` into `local_dir`.
+priv fn SftpConn.download_dir_recursive(
+    mut c: SftpConn,
+    remote_dir: str,
+    local_dir: str,
+    depth: u64,
+) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if (depth > CP_MAX_RECURSION_DEPTH) {
+        return .Err("maximum recursion depth ($CP_MAX_RECURSION_DEPTH) exceeded at '$remote_dir'")
+    }
+    if ((try std.os.mkdir(local_dir, 0o755)) is .Err(e)) {
+        if (e.code != std.os.EEXIST) {
+            return .Err("failed creating local directory '$local_dir': ${e.message()}")
+        }
+        let trim_len = local_dir.len()
+        while (trim_len > 1 && local_dir.byte(trim_len - 1) == 0x2f) {
+            trim_len -= 1
+        }
+        let trimmed_dir = local_dir[0..trim_len].clone()
+        let lst = std.os.lstat(trimmed_dir) catch {
+            le => return .Err("failed inspecting existing local path '$local_dir': ${le.message()}")
+        }
+        let lmode = std.sys.stat_mode(lst).to_u32()
+        if ((lmode & core.sftp.S_IFMT) != core.sftp.S_IFDIR) {
+            return .Err("refusing to download directory into non-directory or symlink '$local_dir'")
+        }
+    }
+    let entries = c.sftp_readdir_all(remote_dir)?
+    for i in 0..entries.len() {
+        let name = entries[i].filename
+        let r_child = join_path(remote_dir, name)
+        let l_child = join_path(local_dir, name)
+        let child_attrs = if (entries[i].attrs.permissions.is_some()) {
+            entries[i].attrs
+        } else {
+            c.sftp_stat(r_child, false)?
+        }
+        if (attrs_is_symlink(child_attrs)) {
+            return .Err("refusing remote symlink '$r_child' during recursive download")
+        }
+        if (attrs_is_dir(child_attrs)) {
+            c.download_dir_recursive(r_child, l_child, depth + 1)?
+        } else if (attrs_is_regular(child_attrs)) {
+            c.download_file(r_child, l_child, child_attrs)?
+        }
+    }
+    .Ok(())
+}
+
+/// Recursively uploads local directory `local_dir` into `remote_dir`.
+priv fn SftpConn.upload_dir_recursive(
+    mut c: SftpConn,
+    local_dir: str,
+    remote_dir: str,
+    depth: u64,
+) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if (depth > CP_MAX_RECURSION_DEPTH) {
+        return .Err("maximum recursion depth ($CP_MAX_RECURSION_DEPTH) exceeded at '$local_dir'")
+    }
+    c.sftp_mkdir(remote_dir)?
+    let dfd = std.os.DirFd.open_dir(local_dir) catch {
+        e => return .Err("failed opening local directory '$local_dir': ${e.message()}")
+    }
+    let entries = dfd.list_dir() catch {
+        e => {
+            dfd.close_quiet()
+            return .Err("failed reading local directory '$local_dir': ${e.message()}")
+        }
+    }
+    let children: Vec<(str, bool)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if (name == "." || name == "..") {
+            continue
+        }
+        let st = match (try dfd.fstatat_bytes(std.bytes.of_str(name), std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        let mode = std.sys.stat_mode(st).to_u32()
+        let ft = mode & core.sftp.S_IFMT
+        if (ft == core.sftp.S_IFDIR) {
+            children.push((name.clone(), true))
+        } else if (ft == core.sftp.S_IFREG) {
+            children.push((name.clone(), false))
+        }
+    }
+    dfd.close_quiet()
+
+    for i in 0..children.len() {
+        let (name, is_dir) = children[i]
+        let l_child = join_path(local_dir, name)
+        let r_child = join_path(remote_dir, name)
+        if (is_dir) {
+            c.upload_dir_recursive(l_child, r_child, depth + 1)?
+        } else {
+            c.upload_file(l_child, r_child)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn local_path_stat(path: str) -> Option<(bool, bool)> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            .Some((st.kind == .Dir, st.kind == .File))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Runs `noshor cp [options] SRC DST`.
+pub fn run_cp_cmd(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let opts = match (parse_cp_args(args)) {
+        .Ok(o) => o
+        .Err(e) => {
+            std.sys.Stdio.eprintln("noshor cp: $e")
+            std.sys.Stdio.eprintln("usage: noshor cp [options] SRC DST")
+            return EXIT_SSH_ERROR
+        }
+    }
+    if (opts.show_help) {
+        print_cp_help()?
+        return 0
+    }
+
+    let src_op = match (parse_cp_operand(opts.src)) {
+        .Ok(op) => op
+        .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+    }
+    let dst_op = match (parse_cp_operand(opts.dst)) {
+        .Ok(op) => op
+        .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+    }
+
+    let is_upload = false
+    let spec_user: Option<str> = .None
+    let alias: str = ""
+    let remote_path: str = ""
+    let local_path: str = ""
+
+    match (src_op) {
+        .Local { path: lpath } => {
+            match (dst_op) {
+                .Remote { user, host, path: rpath } => {
+                    is_upload = true
+                    spec_user = user
+                    alias = host
+                    remote_path = rpath
+                    local_path = lpath
+                }
+                .Local { .. } => {
+                    std.sys.Stdio.eprintln("noshor cp: neither SRC nor DST is remote (use [user@]host:path)")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+        .Remote { user, host, path: rpath } => {
+            match (dst_op) {
+                .Local { path: lpath } => {
+                    is_upload = false
+                    spec_user = user
+                    alias = host
+                    remote_path = rpath
+                    local_path = lpath
+                }
+                .Remote { .. } => {
+                    std.sys.Stdio.eprintln("noshor cp: remote-to-remote copy is not supported")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+    }
+
+    // Load optional config file (refusing ~/.ssh/config and unsupported settings).
+    let cfg_opt = match (load_client_config(opts.config_file)) {
+        .Ok(c) => c
+        .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+    }
+    let resolved = match (cfg_opt) {
+        .Some(cfg) => cfg.resolve(alias)
+        .None => core.config.ResolvedHostConfig.empty()
+    }
+
+    let connect_host = match (resolved.hostname) {
+        .Some(h) => h.clone()
+        .None => alias.clone()
+    }
+    let port: u16 = match (opts.port) {
+        .Some(p) => p
+        .None => match (resolved.port) {
+            .Some(cp) => cp
+            .None => 22u16
+        }
+    }
+    let user = match (spec_user) {
+        .Some(u) => u.clone()
+        .None => match (resolved.user) {
+            .Some(u) => u.clone()
+            .None => match (std.sys.Env.var("USER")) {
+                .Some(u) => u
+                .None => {
+                    std.sys.Stdio.eprintln("noshor cp: username not specified (use user@host:path or User in config)")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+    }
+    let strict = match (opts.strict) {
+        .Some(b) => b
+        .None => match (resolved.strict) {
+            .Some(b) => b
+            .None => false
+        }
+    }
+    let trust_override: Option<str> = match (opts.trust_file) {
+        .Some(t) => .Some(t.clone())
+        .None => match (resolved.trust_file) {
+            .Some(t) => .Some(expand_tilde(t))
+            .None => .None
+        }
+    }
+    let identity_opt: Option<str> = match (opts.identity_file) {
+        .Some(f) => .Some(f.clone())
+        .None => match (resolved.identity_file) {
+            .Some(f) => .Some(expand_tilde(f))
+            .None => .None
+        }
+    }
+    let use_agent = match (opts.use_agent) {
+        .Some(b) => b
+        .None => match (resolved.agent) {
+            .Some(b) => b
+            .None => identity_opt.is_none()
+        }
+    }
+
+    let policy = if (strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
+
+    let trust_explicit = match (trust_override) {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let trust_path = match (resolve_trust_file_path(trust_explicit)) {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+    }
+    let store = match (load_trust_store_file(trust_path)) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+    }
+
+    let creds: LoginCreds = if (identity_opt is .Some(key_file) && !(opts.use_agent is .Some(true))) {
+        let loaded = match (load_private_key_file(key_file)) {
+            .Ok(lk) => lk
+            .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+        }
+        if (!policy.allows_host_key(loaded.alg())) {
+            let label = core.keyfile.format_key_type_label(loaded.alg())
+            loaded.wipe()
+            std.sys.Stdio.eprintln("noshor cp: key '$key_file' ($label) is not allowed under --strict policy (requires ssh-mldsa87-p384)")
+            return EXIT_SSH_ERROR
+        }
+        .File { key: move loaded }
+    } else if (use_agent) {
+        let id_res = match (agent_list_identities()) {
+            .Ok(r) => r
+            .Err(e) => { std.sys.Stdio.eprintln("noshor cp: $e"); return EXIT_SSH_ERROR }
+        }
+        let akeys: Vec<core.kex.HostPublicKey> = []
+        for i in 0..id_res.keys.len() {
+            let pk = id_res.keys[i].key.clone()
+            if (policy.allows_host_key(pk.alg)) {
+                akeys.push(move pk)
+            }
+        }
+        if (akeys.len() == 0) {
+            std.sys.Stdio.eprintln("noshor cp: ssh-agent holds no keys allowed by policy (specify -i KEY or add a key to ssh-agent)")
+            return EXIT_SSH_ERROR
+        }
+        .Agent { keys: move akeys }
+    } else {
+        std.sys.Stdio.eprintln("noshor cp: no authentication method configured (specify -i KEY or --agent)")
+        return EXIT_SSH_ERROR
+    }
+    defer creds.wipe()
+
+    // Connect TCP socket.
+    vlog(opts.verbose, "connecting to $connect_host:$port (alias '$alias')")
+    let targets = resolve_targets(connect_host, port)
+    if (targets.len() == 0) {
+        std.sys.Stdio.eprintln("noshor cp: could not resolve host '$connect_host'")
+        return EXIT_SSH_ERROR
+    }
+    let deadline_ns = std.sys.Clock.now() + PROBE_TIMEOUT_NS
+    let connected_raw: i32 = -1
+    for ti in 0..targets.len() {
+        let now = std.sys.Clock.now()
+        if (now >= deadline_ns) { break }
+        let rem = deadline_ns - now
+        let timeout = std.os.Timespec {
+            sec: (rem / 1_000_000_000).to_i64()
+            nsec: (rem % 1_000_000_000).to_i64()
+        }
+        if ((try std.sys.Net.connect(targets[ti], .Some(timeout))) is .Ok(f)) {
+            connected_raw = std.os.into_raw(move f)
+            break
+        }
+    }
+    if (connected_raw < 0) {
+        std.sys.Stdio.eprintln("noshor cp: failed to connect to $connect_host:$port")
+        return EXIT_SSH_ERROR
+    }
+    let fd = std.os.from_raw(connected_raw)
+    if ((try std.sys.Net.set_nonblocking(fd, true)).is_err()) {
+        let _ = (try std.sys.Net.close(move fd)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: failed to configure non-blocking socket")
+        return EXIT_SSH_ERROR
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let closing = std.os.from_raw(raw_fd)
+        let _cl_fd = (try std.sys.Net.close(move closing)).is_ok()
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        _ => { std.sys.Stdio.eprintln("noshor cp: failed to open poller"); return EXIT_SSH_ERROR }
+    }
+
+    // SSH transport handshake.
+    let session = core.session.Session.new_client(VERSION, policy) catch {
+        _ => {
+            let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed to initialize SSH session")
+            return EXIT_SSH_ERROR
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if ((try session.tick(std.sys.Clock.now() / 1_000_000_000, mut out)).is_err()
+        || (try session.start(mut out)).is_err()
+        || send_all_deadline(raw_fd, mut poller, out, deadline_ns) != .Sent)
+    {
+        session.wipe()
+        let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: failed starting SSH handshake")
+        return EXIT_SSH_ERROR
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(65_536)
+    let rx_pos: u64 = 0
+    let pending: Vec<Vec<u8>> = []
+    let server_sig_algs: Option<Vec<core.kex.HostKeyAlg>> = .None
+
+    while (!session.is_established()) {
+        if (rx_pos >= rx.len()) {
+            rx.clear()
+            rx_pos = 0
+            match (recv_some_deadline(raw_fd, mut poller, mut rx, 32_768, deadline_ns)) {
+                .Data { n: _ } => {}
+                .Closed => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: server closed connection during handshake")
+                    return EXIT_SSH_ERROR
+                }
+                .TimedOut => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: handshake timed out")
+                    return EXIT_SSH_ERROR
+                }
+                .Failed => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: network read failed")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+        let tx = std.bytes.Bytes.new()
+        let feed_res = session.feed(rx.view_of()[rx_pos..rx.len()], mut tx) catch {
+            e => {
+                if (tx.len() > 0) { let _ = send_all_deadline(raw_fd, mut poller, tx, deadline_ns) }
+                let (msg, _, _) = describe_session_error(e)
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: $msg")
+                return EXIT_SSH_ERROR
+            }
+        }
+        rx_pos += feed_res.consumed
+        if (tx.len() > 0) {
+            if (send_all_deadline(raw_fd, mut poller, tx, deadline_ns) != .Sent) {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: failed sending handshake data")
+                return EXIT_SSH_ERROR
+            }
+        }
+        for ei in 0..feed_res.events.len() {
+            match (feed_res.events[ei]) {
+                .HostKeyVerify { info } => {
+                    let presented = core.kex.decode_host_public_key(info.host_key_alg, info.host_key_blob.view_of()) catch {
+                        _ => {
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            std.sys.Stdio.eprintln("noshor cp: server presented invalid host key")
+                            return EXIT_SSH_ERROR
+                        }
+                    }
+                    let decision = store.lookup(connect_host, port, presented) catch {
+                        _ => {
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            std.sys.Stdio.eprintln("noshor cp: invalid host '$connect_host'")
+                            return EXIT_SSH_ERROR
+                        }
+                    }
+                    match (decision) {
+                        .Trusted => {
+                            let fps = presented.fingerprints()
+                            let hk_label = key_security_label(info.host_key_alg)
+                            vlog(opts.verbose, "host key trusted: ${info.host_key_alg.wire_name()} [$hk_label] ${fps.sha256}")
+                            let app_tx = std.bytes.Bytes.new()
+                            if ((try session.approve_host_key(mut app_tx)).is_err()
+                                || (app_tx.len() > 0 && send_all_deadline(raw_fd, mut poller, app_tx, deadline_ns) != .Sent))
+                            {
+                                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                                std.sys.Stdio.eprintln("noshor cp: failed approving host key")
+                                return EXIT_SSH_ERROR
+                            }
+                        }
+                        .Unknown { host: chost, alg, fingerprints } => {
+                            let rej_tx = std.bytes.Bytes.new()
+                            let _ = (try session.reject_host_key(.HostKeyNotVerifiable, "unknown host key", mut rej_tx)).is_ok()
+                            if (rej_tx.len() > 0) { let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns) }
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            let msg = core.trust.format_unknown_host_message(chost, alg, fingerprints)
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
+                            return EXIT_SSH_ERROR
+                        }
+                        .Changed { host: chost, alg, fingerprints, expected } => {
+                            let rej_tx = std.bytes.Bytes.new()
+                            let _ = (try session.reject_host_key(.HostKeyNotVerifiable, "host key changed", mut rej_tx)).is_ok()
+                            if (rej_tx.len() > 0) { let _ = send_all_deadline(raw_fd, mut poller, rej_tx, deadline_ns) }
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            let msg = core.trust.format_changed_host_message(chost, alg, fingerprints, expected)
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
+                            return EXIT_SSH_ERROR
+                        }
+                    }
+                }
+                .Established { kex, host_key, key_generation: _ } => {
+                    vlog(opts.verbose, "negotiated kex=${kex.wire_name()} [${kex_security_label(kex)}] host_key=${host_key.wire_name()} [${key_security_label(host_key)}] cipher=aes256-gcm@openssh.com compression=none")
+                }
+                .ExtInfo { payload } => {
+                    if ((try core.auth.parse_ext_info_server_sig_algs(payload.view_of())) is .Ok(.Some(algs))) {
+                        server_sig_algs = .Some(move algs)
+                    }
+                }
+                .Payload { data } => { pending.push(data.clone()) }
+                .PeerDisconnected { description, .. } => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: server disconnected: $description")
+                    return EXIT_SSH_ERROR
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Authenticate with public key (never "none").
+    let sid = session.session_id().to_vec()
+    let svc_req = core.auth.encode_service_request(core.auth.SERVICE_USERAUTH) catch {
+        _ => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed encoding service request")
+            return EXIT_SSH_ERROR
+        }
+    }
+    let svc_tx = std.bytes.Bytes.new()
+    if ((try session.send_payload(svc_req.view_of(), mut svc_tx)).is_err()
+        || send_all_deadline(raw_fd, mut poller, svc_tx, deadline_ns) != .Sent)
+    {
+        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: failed sending service request")
+        return EXIT_SSH_ERROR
+    }
+    let svc_reply = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+        .Ok(p) => p
+        .Err(e) => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: $e")
+            return EXIT_SSH_ERROR
+        }
+    }
+    let accepted_svc = core.auth.decode_service_accept(svc_reply.view_of()) catch {
+        _ => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: server rejected ssh-userauth service")
+            return EXIT_SSH_ERROR
+        }
+    }
+    if (accepted_svc != core.auth.SERVICE_USERAUTH) {
+        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: unexpected service accepted")
+        return EXIT_SSH_ERROR
+    }
+
+    let authed = false
+    let nkeys = creds.count()
+    for ki in 0..nkeys {
+        let pk = match (creds.public_key(ki)) {
+            .Ok(k) => k
+            .Err(e) => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: $e")
+                return EXIT_SSH_ERROR
+            }
+        }
+        if (server_sig_algs is .Some(salgs)) {
+            if (!alg_in_list(pk.alg, salgs.view_of())) { continue }
+        }
+        let probe_pkt = core.auth.encode_publickey_probe(user, core.auth.SERVICE_CONNECTION, pk) catch {
+            _ => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: failed encoding publickey probe")
+                return EXIT_SSH_ERROR
+            }
+        }
+        let ptx = std.bytes.Bytes.new()
+        if ((try session.send_payload(probe_pkt.view_of(), mut ptx)).is_err()
+            || send_all_deadline(raw_fd, mut poller, ptx, deadline_ns) != .Sent)
+        {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed sending publickey probe")
+            return EXIT_SSH_ERROR
+        }
+        let probe_ok = false
+        loop {
+            let reply = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+                .Ok(p) => p
+                .Err(e) => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: $e")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            let rep = core.auth.decode_server_auth_reply(reply.view_of()) catch {
+                _ => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: unexpected auth reply")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            match (rep) {
+                .Banner { .. } => {}
+                .PkOk { alg, key_blob } => {
+                    if (alg != pk.alg || key_blob != pk.blob) {
+                        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                        std.sys.Stdio.eprintln("noshor cp: server PK_OK mismatch")
+                        return EXIT_SSH_ERROR
+                    }
+                    probe_ok = true
+                    break
+                }
+                .Failure { .. } => { break }
+                .Success => { authed = true; break }
+            }
+        }
+        if (authed) { break }
+        if (!probe_ok) { continue }
+
+        let sig_data = core.auth.build_publickey_sig_data(
+            sid.view_of(),
+            user,
+            core.auth.SERVICE_CONNECTION,
+            pk.alg,
+            pk.blob.view_of(),
+        ) catch {
+            _ => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: failed building signature data")
+                return EXIT_SSH_ERROR
+            }
+        }
+        let sig_blob = match (creds.sign(pk, sig_data.view_of())) {
+            .Ok(s) => s
+            .Err(e) => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: $e")
+                return EXIT_SSH_ERROR
+            }
+        }
+        let auth_pkt = core.auth.encode_publickey_auth(user, core.auth.SERVICE_CONNECTION, pk, sig_blob.view_of()) catch {
+            _ => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: failed encoding publickey auth")
+                return EXIT_SSH_ERROR
+            }
+        }
+        let atx = std.bytes.Bytes.new()
+        if ((try session.send_payload(auth_pkt.view_of(), mut atx)).is_err()
+            || send_all_deadline(raw_fd, mut poller, atx, deadline_ns) != .Sent)
+        {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed sending publickey auth")
+            return EXIT_SSH_ERROR
+        }
+        loop {
+            let reply2 = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+                .Ok(p) => p
+                .Err(e) => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: $e")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            let rep2 = core.auth.decode_server_auth_reply(reply2.view_of()) catch {
+                _ => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: unexpected auth reply")
+                    return EXIT_SSH_ERROR
+                }
+            }
+            match (rep2) {
+                .Banner { .. } => {}
+                .Success => { authed = true; break }
+                .Failure { .. } => { break }
+                .PkOk { .. } => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: unexpected PK_OK after signed auth")
+                    return EXIT_SSH_ERROR
+                }
+            }
+        }
+        if (authed) { break }
+    }
+    if (!authed) {
+        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: authentication failed for $user@$connect_host")
+        return EXIT_SSH_ERROR
+    }
+    vlog(opts.verbose, "authenticated user='$user'")
+
+    // Open session channel and request SFTP subsystem.
+    let channels = core.channel.ChannelManager.default() catch {
+        _ => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed initializing channel manager")
+            return EXIT_SSH_ERROR
+        }
+    }
+    let ch_id = channels.open_session() catch {
+        _ => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed opening session channel")
+            return EXIT_SSH_ERROR
+        }
+    }
+    let open_tx = std.bytes.Bytes.new()
+    if ((try channels.flush_to_session(mut session, mut open_tx, 16)).is_err()
+        || send_all_deadline(raw_fd, mut poller, open_tx, deadline_ns) != .Sent)
+    {
+        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: failed sending channel open")
+        return EXIT_SSH_ERROR
+    }
+
+    let ch_opened = false
+    let subsys_ok = false
+    while (!subsys_ok) {
+        let pkt = match (recv_next_payload(mut session, raw_fd, mut poller, mut pending, mut server_sig_algs, mut rx, mut rx_pos, deadline_ns)) {
+            .Ok(p) => p
+            .Err(e) => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: $e")
+                return EXIT_SSH_ERROR
+            }
+        }
+        let cevs = channels.on_payload(pkt.view_of()) catch {
+            e => {
+                session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                std.sys.Stdio.eprintln("noshor cp: channel error: $e")
+                return EXIT_SSH_ERROR
+            }
+        }
+        for ci in 0..cevs.len() {
+            match (cevs[ci]) {
+                .Opened { local_id, remote_id: _ } => {
+                    if (local_id == ch_id && !ch_opened) {
+                        ch_opened = true
+                        if ((try channels.send_request(ch_id, .Subsystem { name: "sftp" }, true)).is_err()) {
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            std.sys.Stdio.eprintln("noshor cp: failed queueing sftp subsystem request")
+                            return EXIT_SSH_ERROR
+                        }
+                        let stx = std.bytes.Bytes.new()
+                        if ((try channels.flush_to_session(mut session, mut stx, 16)).is_err()
+                            || send_all_deadline(raw_fd, mut poller, stx, deadline_ns) != .Sent)
+                        {
+                            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                            std.sys.Stdio.eprintln("noshor cp: failed sending sftp subsystem request")
+                            return EXIT_SSH_ERROR
+                        }
+                    }
+                }
+                .OpenFailed { local_id: _, reason_code: _, description } => {
+                    session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                    std.sys.Stdio.eprintln("noshor cp: channel open rejected: $description")
+                    return EXIT_SSH_ERROR
+                }
+                .RequestSuccess { local_id } => {
+                    if (local_id == ch_id) {
+                        subsys_ok = true
+                    }
+                }
+                .RequestFailure { local_id } => {
+                    if (local_id == ch_id) {
+                        session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+                        std.sys.Stdio.eprintln("noshor cp: server rejected 'sftp' subsystem")
+                        return EXIT_SSH_ERROR
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let sftp_client = core.sftp.SftpClient.new(core.sftp.DEFAULT_MAX_IN_FLIGHT) catch {
+        _ => {
+            session.wipe(); let _cl_p = (try std.sys.Poll.close(mut poller)).is_ok()
+            std.sys.Stdio.eprintln("noshor cp: failed initializing SFTP client")
+            return EXIT_SSH_ERROR
+        }
+    }
+
+    let _cl_h = (try std.sys.Poll.close(mut poller)).is_ok()
+    let sftp_poller = std.sys.Poll.open() catch {
+        _ => {
+            session.wipe()
+            std.sys.Stdio.eprintln("noshor cp: failed opening SFTP poller")
+            return EXIT_SSH_ERROR
+        }
+    }
+    if ((try std.sys.Poll.register(mut sftp_poller, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err()) {
+        session.wipe()
+        let _cl_sp = (try std.sys.Poll.close(mut sftp_poller)).is_ok()
+        std.sys.Stdio.eprintln("noshor cp: failed registering socket in SFTP poller")
+        return EXIT_SSH_ERROR
+    }
+
+    let conn = SftpConn {
+        raw_fd: raw_fd
+        poller: move sftp_poller
+        session: move session
+        channels: move channels
+        ch_id: ch_id
+        sftp: move sftp_client
+        rx: move rx
+        rx_pos: rx_pos
+        tx_wire: std.bytes.Bytes.new()
+        tx_off: 0
+        sftp_tx: []
+        sftp_tx_off: 0
+        rekey_count: 0
+        channel_closed: false
+        verbose: opts.verbose
+    }
+    defer {
+        conn.session.wipe()
+        let _ = try std.sys.Poll.close(mut conn.poller)
+    }
+
+    // Run SFTP INIT/VERSION handshake.
+    if (conn.sftp_init() is .Err(e)) {
+        std.sys.Stdio.eprintln("noshor cp: $e")
+        return EXIT_SSH_ERROR
+    }
+
+    // Perform upload or download.
+    let transfer_res: Result<(), str> = if (is_upload) {
+        let Some((src_is_dir, src_is_reg)) = local_path_stat(local_path) else {
+            std.sys.Stdio.eprintln("noshor cp: local path '$local_path' does not exist")
+            return EXIT_SSH_ERROR
+        }
+        if (src_is_dir) {
+            if (!opts.recursive) {
+                .Err("'$local_path' is a directory (use -r / --recursive)")
+            } else {
+                // If remote target already exists as a directory, copy into `remote_path/basename(local_path)`.
+                let target_dir = match (conn.sftp_stat(remote_path, true)) {
+                    .Ok(rattrs) => {
+                        if (attrs_is_dir(rattrs)) {
+                            let (_d, base) = split_path_dir_base(local_path)
+                            join_path(remote_path, base)
+                        } else {
+                            remote_path.clone()
+                        }
+                    }
+                    .Err(_) => remote_path.clone()
+                }
+                conn.upload_dir_recursive(local_path, target_dir, 0)
+            }
+        } else if (src_is_reg) {
+            // If remote target exists and is a directory, place file inside it.
+            let target_file = match (conn.sftp_stat(remote_path, true)) {
+                .Ok(rattrs) => {
+                    if (attrs_is_dir(rattrs)) {
+                        let (_d, base) = split_path_dir_base(local_path)
+                        join_path(remote_path, base)
+                    } else {
+                        remote_path.clone()
+                    }
+                }
+                .Err(_) => remote_path.clone()
+            }
+            conn.upload_file(local_path, target_file)
+        } else {
+            .Err("local path '$local_path' is neither a regular file nor a directory")
+        }
+    } else {
+        // Download: stat remote source.
+        match (conn.sftp_stat(remote_path, true)) {
+            .Err(e) => .Err(e)
+            .Ok(rattrs) => {
+                if (attrs_is_dir(rattrs)) {
+                    if (!opts.recursive) {
+                        .Err("remote path '$remote_path' is a directory (use -r / --recursive)")
+                    } else {
+                        let target_dir = match (local_path_stat(local_path)) {
+                            .Some((true, _)) => {
+                                if (remote_path == "." || remote_path == "./") {
+                                    local_path.clone()
+                                } else {
+                                    let (_d, base) = split_path_dir_base(remote_path)
+                                    if ((try core.sftp.validate_untrusted_entry_name(base)) is .Err(verr)) {
+                                        return_err_str("refusing untrusted remote basename '$base': $verr")
+                                    } else {
+                                        join_path(local_path, base)
+                                    }
+                                }
+                            }
+                            _ => local_path.clone()
+                        }
+                        if (target_dir.starts_with("\x00ERR:")) {
+                            .Err(target_dir[5..target_dir.len()].clone())
+                        } else {
+                            conn.download_dir_recursive(remote_path, target_dir, 0)
+                        }
+                    }
+                } else {
+                    let target_file = match (local_path_stat(local_path)) {
+                        .Some((true, _)) => {
+                            let (_d, base) = split_path_dir_base(remote_path)
+                            if ((try core.sftp.validate_untrusted_entry_name(base)) is .Err(verr)) {
+                                return_err_str("refusing untrusted remote basename '$base': $verr")
+                            } else {
+                                join_path(local_path, base)
+                            }
+                        }
+                        _ => local_path.clone()
+                    }
+                    if (target_file.starts_with("\x00ERR:")) {
+                        .Err(target_file[5..target_file.len()].clone())
+                    } else {
+                        conn.download_file(remote_path, target_file, rattrs)
+                    }
+                }
+            }
+        }
+    }
+
+    // Send clean channel EOF + close.
+    let _eof = (try conn.channels.send_eof(conn.ch_id)).is_ok()
+    let _cl = (try conn.channels.close_channel(conn.ch_id)).is_ok()
+    let _fl = (try conn.channels.flush_to_session(mut conn.session, mut conn.tx_wire, 16)).is_ok()
+    let _wr = try_flush_socket(conn.raw_fd, mut conn.tx_wire, mut conn.tx_off)
+
+    if (opts.verbose) {
+        vlog(true, "transfer finished (rekeys=${conn.rekey_count})")
+    }
+
+    match (transfer_res) {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("noshor cp: $e")
+            1
+        }
+    }
+}
+
+priv fn return_err_str(msg: str) -> str {
+    "\x00ERR:$msg"
+}

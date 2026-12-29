@@ -1,0 +1,1112 @@
+/// Directory-confined, TOCTOU-resistant SFTP v3 server backend for `noshor serve --sftp-root`.
+///
+/// Security invariants:
+/// - Pins `--sftp-root` as an open `std.os.DirFd` at subsystem start.
+/// - Normalizes every SFTP path relative to the pinned root and refuses any `..` escape.
+/// - Walks every intermediate directory component with `open_dir_at_nofollow_bytes` (`O_DIRECTORY | O_NOFOLLOW`)
+///   and opens/stats leaf entries with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`, so concurrent symlink
+///   replacement races can never escape `--sftp-root`.
+/// - Tracks peer handles in `core.sftp.SftpServer`'s `std.SecureMap` with a hard open-handle cap.
+/// - Bounds directory listing entries and response packet sizes.
+namespace noshor
+
+priv const SFTP_SERVER_MAX_HANDLES: u64 = 64
+priv const SFTP_SERVER_READDIR_BATCH: u64 = 64
+priv const SFTP_SERVER_MAX_DIR_ENTRIES: u64 = 100_000
+
+/// Open file handle slot owned by an `SftpSession`.
+priv linear struct OpenFileSlot {
+    slot_id: u64
+    fd: std.os.Fd
+    append: bool
+}
+
+/// Open directory handle slot owned by an `SftpSession`.
+priv linear struct OpenDirSlot {
+    slot_id: u64
+    dir: std.os.DirFd
+    entries: Vec<std.sys.DirEntry>
+    cursor: u64
+}
+
+/// Either a borrow of the pinned root `DirFd` or an owned descendant `DirFd` opened with `O_NOFOLLOW`.
+priv linear enum ConfinedDir {
+    Root
+    Owned { dir: std.os.DirFd }
+}
+
+priv fn ConfinedDir.close_quiet(move cd: ConfinedDir) needs { std.os.Libc } {
+    match (move cd) {
+        .Root => {}
+        .Owned { dir } => dir.close_quiet()
+    }
+}
+
+priv fn ConfinedDir.borrow_with(cd: view ConfinedDir, root: std.os.BorrowedDirFd) -> std.os.BorrowedDirFd from { cd, root } {
+    match (cd) {
+        .Root => root
+        .Owned { dir } => dir.borrow_dir()
+    }
+}
+
+/// Maps a POSIX `std.os.Errno` to the appropriate SFTP v3 status code.
+priv fn errno_to_sftp_status(e: std.os.Errno) -> u32 {
+    let c = e.code
+    if (c == std.os.ENOENT || c == std.os.ENOTDIR) {
+        return core.sftp.SSH_FX_NO_SUCH_FILE
+    }
+    if (c == std.os.EACCES || c == std.os.EPERM || c == std.os.ELOOP || c == std.os.EROFS) {
+        return core.sftp.SSH_FX_PERMISSION_DENIED
+    }
+    core.sftp.SSH_FX_FAILURE
+}
+
+/// Normalizes an untrusted SFTP path into relative components under the confined root.
+/// Refuses NUL bytes, overlong paths, overlong components, and any `..` escaping above root.
+pub fn normalize_confined_path(raw: str) -> Result<Vec<str>, u32> {
+    if (raw.len() > core.sftp.MAX_PATH_LEN) {
+        return .Err(core.sftp.SSH_FX_BAD_MESSAGE)
+    }
+    for i in 0..raw.len() {
+        if (raw.byte(i) == 0x00) {
+            return .Err(core.sftp.SSH_FX_BAD_MESSAGE)
+        }
+    }
+    let parts: Vec<str> = []
+    let pos: u64 = 0
+    while (pos < raw.len()) {
+        while (pos < raw.len() && raw.byte(pos) == 0x2f) {
+            pos += 1
+        }
+        if (pos >= raw.len()) {
+            break
+        }
+        let start = pos
+        while (pos < raw.len() && raw.byte(pos) != 0x2f) {
+            pos += 1
+        }
+        let comp = raw[start..pos]
+        if (comp == ".") {
+            continue
+        }
+        if (comp == "..") {
+            if ((try parts.pop()).is_err()) {
+                return .Err(core.sftp.SSH_FX_PERMISSION_DENIED)
+            }
+            continue
+        }
+        if (comp.len() > core.sftp.MAX_ENTRY_NAME_LEN) {
+            return .Err(core.sftp.SSH_FX_BAD_MESSAGE)
+        }
+        parts.push(comp.clone())
+    }
+    .Ok(move parts)
+}
+
+/// Formats normalized confined components as an absolute SFTP path (`/` or `/a/b`).
+priv fn format_confined_path(parts: [str]) -> str {
+    if (parts.is_empty()) {
+        return "/"
+    }
+    let acc: str = ""
+    for i in 0..parts.len() {
+        acc = "$acc/${parts[i]}"
+    }
+    acc
+}
+
+priv fn dir_open_err_to_status(
+    parent: std.os.BorrowedDirFd,
+    comp: str,
+    e: std.os.Errno,
+) -> u32 needs { std.os.Libc } {
+    if (e.code == std.os.ELOOP) {
+        return core.sftp.SSH_FX_PERMISSION_DENIED
+    }
+    if (e.code == std.os.ENOTDIR) {
+        if ((try parent.fstatat_bytes(std.bytes.of_str(comp), std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st)) {
+            let mode = std.sys.stat_mode(st).to_u32()
+            if ((mode & core.sftp.S_IFMT) == core.sftp.S_IFLNK) {
+                return core.sftp.SSH_FX_PERMISSION_DENIED
+            }
+        }
+    }
+    errno_to_sftp_status(e)
+}
+
+/// Opens a confined directory relative to `root` by walking each component with `O_NOFOLLOW`.
+priv fn open_confined_dir(
+    root: std.os.BorrowedDirFd,
+    parts: [str],
+) -> Result<ConfinedDir, u32> needs { std.os.Libc } {
+    if (parts.is_empty()) {
+        return .Ok(.Root)
+    }
+    let cur = root.open_dir_at_nofollow_bytes(std.bytes.of_str(parts[0])) catch {
+        e => return .Err(dir_open_err_to_status(root, parts[0], e))
+    }
+    for i in 1..parts.len() {
+        let next = cur.open_dir_at_nofollow_bytes(std.bytes.of_str(parts[i])) catch {
+            e => {
+                let code = dir_open_err_to_status(cur.borrow_dir(), parts[i], e)
+                cur.close_quiet()
+                return .Err(code)
+            }
+        }
+        cur.close_quiet()
+        cur = move next
+    }
+    .Ok(.Owned { dir: move cur })
+}
+
+/// Converts a `std.sys.CStat` into SFTP v3 `FileAttrs`.
+priv fn cstat_to_sftp_attrs(st: std.sys.CStat) -> core.sftp.FileAttrs {
+    let raw_size = std.sys.stat_size(st)
+    let sz: u64 = if (raw_size < 0) { 0 } else { raw_size.to_u64() }
+    let mode = std.sys.stat_mode(st).to_u32()
+    let uid = std.sys.stat_uid(st)
+    let gid = std.sys.stat_gid(st)
+    let atime_s = std.sys.stat_atime(st).sec
+    let mtime_s = std.sys.stat_mtime(st).sec
+    let atime: u32 = if (atime_s < 0) { 0 } else { (atime_s.to_u64() & 0xffff_ffff).to_u32() }
+    let mtime: u32 = if (mtime_s < 0) { 0 } else { (mtime_s.to_u64() & 0xffff_ffff).to_u32() }
+    core.sftp.FileAttrs {
+        size: .Some(sz)
+        uid_gid: .Some((uid, gid))
+        permissions: .Some(mode)
+        acmodtime: .Some((atime, mtime))
+    }
+}
+
+/// Formats a compact POSIX `ls -l`-style longname for `SSH_FXP_NAME`.
+priv fn format_longname(name: str, attrs: core.sftp.FileAttrs) -> str {
+    let mode = match (attrs.permissions) {
+        .Some(p) => p
+        .None => 0
+    }
+    let ftype = if ((mode & core.sftp.S_IFMT) == core.sftp.S_IFDIR) {
+        "d"
+    } else if ((mode & core.sftp.S_IFMT) == core.sftp.S_IFLNK) {
+        "l"
+    } else {
+        "-"
+    }
+    let r_u = if ((mode & 0o400) != 0) { "r" } else { "-" }
+    let w_u = if ((mode & 0o200) != 0) { "w" } else { "-" }
+    let x_u = if ((mode & 0o100) != 0) { "x" } else { "-" }
+    let r_g = if ((mode & 0o040) != 0) { "r" } else { "-" }
+    let w_g = if ((mode & 0o020) != 0) { "w" } else { "-" }
+    let x_g = if ((mode & 0o010) != 0) { "x" } else { "-" }
+    let r_o = if ((mode & 0o004) != 0) { "r" } else { "-" }
+    let w_o = if ((mode & 0o002) != 0) { "w" } else { "-" }
+    let x_o = if ((mode & 0o001) != 0) { "x" } else { "-" }
+    let sz = match (attrs.size) {
+        .Some(s) => s
+        .None => 0
+    }
+    let (uid, gid) = match (attrs.uid_gid) {
+        .Some(pair) => pair
+        .None => (0u32, 0u32)
+    }
+    "${ftype}${r_u}${w_u}${x_u}${r_g}${w_g}${x_g}${r_o}${w_o}${x_o} 1 $uid $gid $sz Jan 1 00:00 $name"
+}
+
+/// Active directory-confined SFTP v3 session attached to one SSH channel.
+pub linear struct SftpSession {
+    priv root: std.os.DirFd
+    priv proto: core.sftp.SftpServer
+    priv next_slot_id: u64
+    priv files: Vec<OpenFileSlot>
+    priv dirs: Vec<OpenDirSlot>
+}
+
+/// Opens `root_path` as a pinned `DirFd` and initializes an `SftpSession`.
+pub fn SftpSession.open(root_path: str) -> SftpSession
+    needs { std.os.Libc, std.sys.Random } fails { core.sftp.SftpError }
+{
+    let root = std.os.DirFd.open_dir(root_path) catch {
+        _ => fail .StateFailed
+    }
+    let proto = core.sftp.SftpServer.new(SFTP_SERVER_MAX_HANDLES) catch {
+        e => {
+            root.close_quiet()
+            fail e
+        }
+    }
+    SftpSession {
+        root: move root
+        proto: move proto
+        next_slot_id: 1
+        files: []
+        dirs: []
+    }
+}
+
+/// Closes all open file/directory descriptors and the pinned root `DirFd`.
+pub fn SftpSession.close(move s: SftpSession) needs { std.os.Libc } {
+    let SftpSession { root, proto: _, next_slot_id: _, files, dirs } = move s
+    let rem_f = move files
+    loop {
+        match (std.Vec.into_empty(move rem_f)) {
+            .Ok(_) => break
+            .Err(v) => {
+                rem_f = move v
+                match (try rem_f.pop()) {
+                    .Ok(slot) => {
+                        let OpenFileSlot { slot_id: _, fd, append: _ } = move slot
+                        std.os.close_quiet(move fd)
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    let rem_d = move dirs
+    loop {
+        match (std.Vec.into_empty(move rem_d)) {
+            .Ok(_) => break
+            .Err(v) => {
+                rem_d = move v
+                match (try rem_d.pop()) {
+                    .Ok(slot) => {
+                        let OpenDirSlot { slot_id: _, dir, entries: _, cursor: _ } = move slot
+                        dir.close_quiet()
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    root.close_quiet()
+}
+
+priv fn SftpSession.find_file_idx(s: SftpSession, slot_id: u64) -> Option<u64> {
+    for i in 0..s.files.len() {
+        if (s.files[i].slot_id == slot_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SftpSession.find_dir_idx(s: SftpSession, slot_id: u64) -> Option<u64> {
+    for i in 0..s.dirs.len() {
+        if (s.dirs[i].slot_id == slot_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SftpSession.alloc_slot_id(mut s: SftpSession) -> u64 {
+    let id = s.next_slot_id
+    s.next_slot_id += 1
+    id
+}
+
+priv fn push_status_quiet(mut out: Vec<u8>, id: u32, code: u32, msg: str) {
+    let _ok = (try core.sftp.push_status(mut out, id, code, msg)).is_ok()
+}
+
+priv fn push_resp_quiet(mut out: Vec<u8>, resp: core.sftp.Response) {
+    let _ok = (try core.sftp.push_response(mut out, resp)).is_ok()
+}
+
+/// Processes incoming SFTP bytes from the SSH channel and appends response bytes to `out`.
+/// Returns `false` if the client violated the SFTP protocol and the channel should be closed.
+pub fn SftpSession.feed(
+    mut s: SftpSession,
+    chunk: [u8],
+    mut out: Vec<u8>,
+) -> bool needs { std.os.Libc, std.sys.Random } {
+    let events = match (try s.proto.feed(chunk, mut out)) {
+        .Ok(evs) => move evs
+        .Err(_) => return false
+    }
+    for i in 0..events.len() {
+        match (events[i]) {
+            .Initialized { version: _ } => {}
+            .Request { req } => {
+                s.handle_request(req, mut out)
+            }
+        }
+    }
+    true
+}
+
+priv fn SftpSession.handle_request(
+    mut s: SftpSession,
+    req: core.sftp.Request,
+    mut out: Vec<u8>,
+) needs { std.os.Libc, std.sys.Random } {
+    match (req) {
+        .Init { version: _ } => {}
+        .Unsupported { id, ptype: _ } => {
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_OP_UNSUPPORTED, "operation unsupported")
+        }
+        .Realpath { id, path } => {
+            let parts = match (normalize_confined_path(path)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let canon = format_confined_path(parts.view_of())
+            let attrs = s.stat_confined_parts(parts.view_of(), false)
+            let final_attrs = match (attrs) {
+                .Ok(a) => a
+                .Err(_) => core.sftp.FileAttrs.empty()
+            }
+            let entries: Vec<core.sftp.NameEntry> = [
+                core.sftp.NameEntry {
+                    filename: canon.clone()
+                    longname: canon
+                    attrs: final_attrs
+                }
+            ]
+            push_resp_quiet(mut out, .Name { id: id, entries: move entries })
+        }
+        .Stat { id, path } => {
+            let parts = match (normalize_confined_path(path)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            match (s.stat_confined_parts(parts.view_of(), true)) {
+                .Ok(a) => push_resp_quiet(mut out, .Attrs { id: id, attrs: a })
+                .Err(code) => push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            }
+        }
+        .Lstat { id, path } => {
+            let parts = match (normalize_confined_path(path)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            match (s.stat_confined_parts(parts.view_of(), false)) {
+                .Ok(a) => push_resp_quiet(mut out, .Attrs { id: id, attrs: a })
+                .Err(code) => push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            }
+        }
+        .Fstat { id, handle } => {
+            let .Some(info) = s.proto.lookup_handle(handle.view_of()) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            match (info.kind) {
+                .File => {
+                    let .Some(idx) = s.find_file_idx(info.slot_id) else {
+                        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                        return
+                    }
+                    let st = s.files[idx].fd.fstat() catch {
+                        e => {
+                            let code = errno_to_sftp_status(e)
+                            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                            return
+                        }
+                    }
+                    push_resp_quiet(mut out, .Attrs { id: id, attrs: cstat_to_sftp_attrs(st) })
+                }
+                .Dir => {
+                    let .Some(idx) = s.find_dir_idx(info.slot_id) else {
+                        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                        return
+                    }
+                    let st = s.dirs[idx].dir.borrow().fstat() catch {
+                        e => {
+                            let code = errno_to_sftp_status(e)
+                            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                            return
+                        }
+                    }
+                    push_resp_quiet(mut out, .Attrs { id: id, attrs: cstat_to_sftp_attrs(st) })
+                }
+            }
+        }
+        .Open { id, filename, pflags, attrs } => {
+            s.handle_open(id, filename, pflags, attrs, mut out)
+        }
+        .Close { id, handle } => {
+            let .Some(info) = s.proto.release_handle(handle.view_of()) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            match (info.kind) {
+                .File => {
+                    if (s.find_file_idx(info.slot_id) is .Some(idx)) {
+                        match (try s.files.swap_remove(idx)) {
+                            .Ok(slot) => {
+                                let OpenFileSlot { slot_id: _, fd, append: _ } = move slot
+                                std.os.close_quiet(move fd)
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .Dir => {
+                    if (s.find_dir_idx(info.slot_id) is .Some(idx)) {
+                        match (try s.dirs.swap_remove(idx)) {
+                            .Ok(slot) => {
+                                let OpenDirSlot { slot_id: _, dir, entries: _, cursor: _ } = move slot
+                                dir.close_quiet()
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+        }
+        .Read { id, handle, offset, len } => {
+            let .Some(info) = s.proto.lookup_handle(handle.view_of()) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            if (info.kind != .File) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "not a file handle")
+                return
+            }
+            let .Some(idx) = s.find_file_idx(info.slot_id) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            let want = if (len.to_u64() > core.sftp.MAX_DATA_LEN) {
+                core.sftp.MAX_DATA_LEN
+            } else {
+                len.to_u64()
+            }
+            if (want == 0) {
+                push_resp_quiet(mut out, .Data { id: id, data: [] })
+                return
+            }
+            let buf = Vec.filled<u8>(want, 0u8)
+            let n = s.files[idx].fd.pread(mut buf[0..want], offset) catch {
+                e => {
+                    let code = errno_to_sftp_status(e)
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            if (n == 0) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_EOF, "end of file")
+            } else {
+                buf.truncate(n)
+                push_resp_quiet(mut out, .Data { id: id, data: move buf })
+            }
+        }
+        .Write { id, handle, offset, data } => {
+            let .Some(info) = s.proto.lookup_handle(handle.view_of()) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            if (info.kind != .File) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "not a file handle")
+                return
+            }
+            let .Some(idx) = s.find_file_idx(info.slot_id) else {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+                return
+            }
+            let written: u64 = 0
+            while (written < data.len()) {
+                let slice = data.view_of()[written..data.len()]
+                let n = if (s.files[idx].append) {
+                    std.os.write_all(s.files[idx].fd, slice) catch {
+                        e => {
+                            let code = errno_to_sftp_status(e)
+                            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                            return
+                        }
+                    }
+                    slice.len()
+                } else {
+                    s.files[idx].fd.pwrite(slice, offset + written) catch {
+                        e => {
+                            let code = errno_to_sftp_status(e)
+                            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                            return
+                        }
+                    }
+                }
+                if (n == 0) {
+                    push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "short write")
+                    return
+                }
+                written += n
+            }
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+        }
+        .Opendir { id, path } => {
+            s.handle_opendir(id, path, mut out)
+        }
+        .Readdir { id, handle } => {
+            s.handle_readdir(id, handle.view_of(), mut out)
+        }
+        .Remove { id, filename } => {
+            let parts = match (normalize_confined_path(filename)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            if (parts.is_empty()) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "cannot remove root")
+                return
+            }
+            let parent_parts = parts.view_of()[0..(parts.len() - 1)]
+            let leaf = parts[parts.len() - 1]
+            let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+                .Ok(d) => move d
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let res = try cd.borrow_with(s.root.borrow_dir()).unlink_at_bytes(std.bytes.of_str(leaf), 0)
+            cd.close_quiet()
+            match (res) {
+                .Ok(_) => push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+                .Err(e) => {
+                    let code = errno_to_sftp_status(e)
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                }
+            }
+        }
+        .Mkdir { id, path, attrs } => {
+            let parts = match (normalize_confined_path(path)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            if (parts.is_empty()) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "root already exists")
+                return
+            }
+            let parent_parts = parts.view_of()[0..(parts.len() - 1)]
+            let leaf = parts[parts.len() - 1]
+            let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+                .Ok(d) => move d
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let mode = match (attrs.permissions) {
+                .Some(p) => (p & 0o777)
+                .None => 0o755u32
+            }
+            let res = try cd.borrow_with(s.root.borrow_dir()).mkdir_at_bytes(std.bytes.of_str(leaf), mode)
+            cd.close_quiet()
+            match (res) {
+                .Ok(_) => push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+                .Err(e) => {
+                    let code = errno_to_sftp_status(e)
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                }
+            }
+        }
+        .Rmdir { id, path } => {
+            let parts = match (normalize_confined_path(path)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            if (parts.is_empty()) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "cannot remove root")
+                return
+            }
+            let parent_parts = parts.view_of()[0..(parts.len() - 1)]
+            let leaf = parts[parts.len() - 1]
+            let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+                .Ok(d) => move d
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let res = try cd.borrow_with(s.root.borrow_dir()).unlink_at_bytes(std.bytes.of_str(leaf), std.os.AT_REMOVEDIR)
+            cd.close_quiet()
+            match (res) {
+                .Ok(_) => push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+                .Err(e) => {
+                    let code = errno_to_sftp_status(e)
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                }
+            }
+        }
+        .Rename { id, oldpath, newpath } => {
+            let old_parts = match (normalize_confined_path(oldpath)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let new_parts = match (normalize_confined_path(newpath)) {
+                .Ok(p) => move p
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            if (old_parts.is_empty() || new_parts.is_empty()) {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "cannot rename root")
+                return
+            }
+            let old_parent = old_parts.view_of()[0..(old_parts.len() - 1)]
+            let old_leaf = old_parts[old_parts.len() - 1]
+            let new_parent = new_parts.view_of()[0..(new_parts.len() - 1)]
+            let new_leaf = new_parts[new_parts.len() - 1]
+            let old_cd = match (open_confined_dir(s.root.borrow_dir(), old_parent)) {
+                .Ok(d) => move d
+                .Err(code) => {
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            let new_cd = match (open_confined_dir(s.root.borrow_dir(), new_parent)) {
+                .Ok(d) => move d
+                .Err(code) => {
+                    old_cd.close_quiet()
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                    return
+                }
+            }
+            // SFTP v3 requires RENAME to fail if the destination already exists.
+            if ((try new_cd.borrow_with(s.root.borrow_dir()).fstatat_bytes(std.bytes.of_str(new_leaf), std.os.AT_SYMLINK_NOFOLLOW)).is_ok()) {
+                old_cd.close_quiet()
+                new_cd.close_quiet()
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "destination already exists")
+                return
+            }
+            let res = try old_cd.borrow_with(s.root.borrow_dir()).rename_at_bytes(
+                std.bytes.of_str(old_leaf),
+                new_cd.borrow_with(s.root.borrow_dir()),
+                std.bytes.of_str(new_leaf),
+            )
+            old_cd.close_quiet()
+            new_cd.close_quiet()
+            match (res) {
+                .Ok(_) => push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+                .Err(e) => {
+                    let code = errno_to_sftp_status(e)
+                    push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                }
+            }
+        }
+        .Setstat { id, path, attrs } => {
+            s.handle_setstat(id, path, attrs, mut out)
+        }
+        .Fsetstat { id, handle, attrs } => {
+            s.handle_fsetstat(id, handle.view_of(), attrs, mut out)
+        }
+    }
+}
+
+priv fn SftpSession.stat_confined_parts(
+    s: SftpSession,
+    parts: [str],
+    reject_symlink: bool,
+) -> Result<core.sftp.FileAttrs, u32> needs { std.os.Libc } {
+    if (parts.is_empty()) {
+        let st = s.root.borrow().fstat() catch { e => return .Err(errno_to_sftp_status(e)) }
+        return .Ok(cstat_to_sftp_attrs(st))
+    }
+    let parent_parts = parts[0..(parts.len() - 1)]
+    let leaf = parts[parts.len() - 1]
+    let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+        .Ok(d) => move d
+        .Err(code) => return .Err(code)
+    }
+    let res = try cd.borrow_with(s.root.borrow_dir()).fstatat_bytes(
+        std.bytes.of_str(leaf),
+        std.os.AT_SYMLINK_NOFOLLOW,
+    )
+    cd.close_quiet()
+    let st = match (res) {
+        .Ok(st) => st
+        .Err(e) => return .Err(errno_to_sftp_status(e))
+    }
+    let attrs = cstat_to_sftp_attrs(st)
+    if (reject_symlink && attrs.is_symlink()) {
+        return .Err(core.sftp.SSH_FX_PERMISSION_DENIED)
+    }
+    .Ok(attrs)
+}
+
+priv fn SftpSession.handle_open(
+    mut s: SftpSession,
+    id: u32,
+    filename: str,
+    pflags: u32,
+    attrs: core.sftp.FileAttrs,
+    mut out: Vec<u8>,
+) needs { std.os.Libc, std.sys.Random } {
+    if (!s.proto.can_alloc_handle()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "too many open handles")
+        return
+    }
+    let parts = match (normalize_confined_path(filename)) {
+        .Ok(p) => move p
+        .Err(code) => {
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    if (filename.ends_with("/")) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "cannot open directory path as file")
+        return
+    }
+    if (parts.is_empty()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "cannot open root as file")
+        return
+    }
+    let want_read = (pflags & core.sftp.SSH_FXF_READ) != 0
+    let want_write = (pflags & core.sftp.SSH_FXF_WRITE) != 0
+    let want_append = (pflags & core.sftp.SSH_FXF_APPEND) != 0
+    let os_flags: i32 = if (want_read && want_write) {
+        std.os.O_RDWR
+    } else if (want_write) {
+        std.os.O_WRONLY
+    } else {
+        std.os.O_RDONLY
+    }
+    if (want_append) { os_flags = os_flags | std.os.O_APPEND }
+    if ((pflags & core.sftp.SSH_FXF_CREAT) != 0) { os_flags = os_flags | std.os.O_CREAT }
+    if ((pflags & core.sftp.SSH_FXF_TRUNC) != 0) { os_flags = os_flags | std.os.O_TRUNC }
+    if ((pflags & core.sftp.SSH_FXF_EXCL) != 0) { os_flags = os_flags | std.os.O_EXCL }
+    // Always enforce O_NOFOLLOW, O_CLOEXEC, and O_NONBLOCK (prevents FIFO open stalls).
+    os_flags = os_flags | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+
+    let mode = match (attrs.permissions) {
+        .Some(p) => (p & 0o777)
+        .None => 0o644u32
+    }
+    let parent_parts = parts.view_of()[0..(parts.len() - 1)]
+    let leaf = parts[parts.len() - 1]
+    let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+        .Ok(d) => move d
+        .Err(code) => {
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    let fd_res = try cd.borrow_with(s.root.borrow_dir()).open_at_bytes(std.bytes.of_str(leaf), os_flags, mode)
+    cd.close_quiet()
+    let fd = match (move fd_res) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let code = errno_to_sftp_status(e)
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    // Verify opened descriptor is a regular file (not a directory/FIFO/device).
+    let st = fd.fstat() catch {
+        e => {
+            std.os.close_quiet(move fd)
+            let code = errno_to_sftp_status(e)
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    let fmode = std.sys.stat_mode(st).to_u32()
+    if ((fmode & core.sftp.S_IFMT) != core.sftp.S_IFREG) {
+        std.os.close_quiet(move fd)
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "not a regular file")
+        return
+    }
+    let slot_id = s.alloc_slot_id()
+    let handle = match (try s.proto.alloc_handle(slot_id, .File)) {
+        .Ok(h) => move h
+        .Err(_) => {
+            std.os.close_quiet(move fd)
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "too many open handles")
+            return
+        }
+    }
+    s.files.push(OpenFileSlot { slot_id: slot_id, fd: move fd, append: want_append })
+    push_resp_quiet(mut out, .Handle { id: id, handle: move handle })
+}
+
+priv fn SftpSession.handle_opendir(
+    mut s: SftpSession,
+    id: u32,
+    path: str,
+    mut out: Vec<u8>,
+) needs { std.os.Libc, std.sys.Random } {
+    if (!s.proto.can_alloc_handle()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "too many open handles")
+        return
+    }
+    let parts = match (normalize_confined_path(path)) {
+        .Ok(p) => move p
+        .Err(code) => {
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    // Always open a fresh owned DirFd so the slot owns its fd independently of `s.root`.
+    let owned_dir = if (parts.is_empty()) {
+        s.root.open_dir_at_nofollow_bytes(std.bytes.of_str(".")) catch {
+            e => {
+                let code = errno_to_sftp_status(e)
+                push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                return
+            }
+        }
+    } else {
+        match (open_confined_dir(s.root.borrow_dir(), parts.view_of())) {
+            .Ok(.Owned { dir }) => move dir
+            .Ok(.Root) => {
+                push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "internal error")
+                return
+            }
+            .Err(code) => {
+                push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                return
+            }
+        }
+    }
+    let entries = owned_dir.list_dir() catch {
+        e => {
+            owned_dir.close_quiet()
+            let code = errno_to_sftp_status(e)
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    if (entries.len() > SFTP_SERVER_MAX_DIR_ENTRIES) {
+        owned_dir.close_quiet()
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "directory exceeds maximum entry limit")
+        return
+    }
+    let slot_id = s.alloc_slot_id()
+    let handle = match (try s.proto.alloc_handle(slot_id, .Dir)) {
+        .Ok(h) => move h
+        .Err(_) => {
+            owned_dir.close_quiet()
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "too many open handles")
+            return
+        }
+    }
+    s.dirs.push(OpenDirSlot {
+        slot_id: slot_id
+        dir: move owned_dir
+        entries: move entries
+        cursor: 0
+    })
+    push_resp_quiet(mut out, .Handle { id: id, handle: move handle })
+}
+
+priv fn SftpSession.handle_readdir(
+    mut s: SftpSession,
+    id: u32,
+    handle: [u8],
+    mut out: Vec<u8>,
+) needs { std.os.Libc } {
+    let .Some(info) = s.proto.lookup_handle(handle) else {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+        return
+    }
+    if (info.kind != .Dir) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "not a directory handle")
+        return
+    }
+    let .Some(idx) = s.find_dir_idx(info.slot_id) else {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+        return
+    }
+    if (s.dirs[idx].cursor >= s.dirs[idx].entries.len()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_EOF, "end of directory")
+        return
+    }
+    let batch: Vec<core.sftp.NameEntry> = []
+    let start = s.dirs[idx].cursor
+    let end = if (start + SFTP_SERVER_READDIR_BATCH > s.dirs[idx].entries.len()) {
+        s.dirs[idx].entries.len()
+    } else {
+        start + SFTP_SERVER_READDIR_BATCH
+    }
+    for j in start..end {
+        let name = s.dirs[idx].entries[j].name
+        let st_opt = try s.dirs[idx].dir.fstatat_bytes(
+            std.bytes.of_str(name),
+            std.os.AT_SYMLINK_NOFOLLOW,
+        )
+        let attrs = match (st_opt) {
+            .Ok(st) => cstat_to_sftp_attrs(st)
+            .Err(_) => core.sftp.FileAttrs.empty()
+        }
+        let longname = format_longname(name, attrs)
+        batch.push(core.sftp.NameEntry {
+            filename: name.clone()
+            longname: move longname
+            attrs: attrs
+        })
+    }
+    s.dirs[idx].cursor = end
+    push_resp_quiet(mut out, .Name { id: id, entries: move batch })
+}
+
+priv fn SftpSession.handle_setstat(
+    s: SftpSession,
+    id: u32,
+    path: str,
+    attrs: core.sftp.FileAttrs,
+    mut out: Vec<u8>,
+) needs { std.os.Libc } {
+    let parts = match (normalize_confined_path(path)) {
+        .Ok(p) => move p
+        .Err(code) => {
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    if (parts.is_empty()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "cannot setstat root")
+        return
+    }
+    let parent_parts = parts.view_of()[0..(parts.len() - 1)]
+    let leaf = parts[parts.len() - 1]
+    let cd = match (open_confined_dir(s.root.borrow_dir(), parent_parts)) {
+        .Ok(d) => move d
+        .Err(code) => {
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    let dir_b = cd.borrow_with(s.root.borrow_dir())
+    let st_res = try dir_b.fstatat_bytes(std.bytes.of_str(leaf), std.os.AT_SYMLINK_NOFOLLOW)
+    let st = match (st_res) {
+        .Ok(st) => st
+        .Err(e) => {
+            cd.close_quiet()
+            let code = errno_to_sftp_status(e)
+            push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+            return
+        }
+    }
+    let mode = std.sys.stat_mode(st).to_u32()
+    if ((mode & core.sftp.S_IFMT) == core.sftp.S_IFLNK) {
+        cd.close_quiet()
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "symlinks not permitted")
+        return
+    }
+    if (attrs.uid_gid.is_some()) {
+        cd.close_quiet()
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_OP_UNSUPPORTED, "changing ownership is not supported")
+        return
+    }
+    if (attrs.acmodtime is .Some((atime, mtime))) {
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: atime.to_i64(), nsec: 0 }
+            modified: std.os.Timespec { sec: mtime.to_i64(), nsec: 0 }
+        }
+        if ((try dir_b.utimensat(leaf, times, std.os.AT_SYMLINK_NOFOLLOW)).is_err()) {
+            cd.close_quiet()
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "utimensat failed")
+            return
+        }
+    }
+    if (attrs.permissions.is_some() || attrs.size.is_some()) {
+        let open_flags = if (attrs.size.is_some()) {
+            std.os.O_WRONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+        } else {
+            std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+        }
+        let fd_res = try dir_b.open_at_bytes(std.bytes.of_str(leaf), open_flags, 0)
+        match (move fd_res) {
+            .Ok(fd) => {
+                let raw = fd.borrow().raw_fd()
+                if (attrs.permissions is .Some(perm)) {
+                    if ((try std.os.fchmod(raw, perm & 0o777)) is .Err(e)) {
+                        std.os.close_quiet(move fd)
+                        cd.close_quiet()
+                        let code = errno_to_sftp_status(e)
+                        push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                        return
+                    }
+                }
+                if (attrs.size is .Some(sz)) {
+                    if ((try std.os.ftruncate(mut fd, sz)) is .Err(e)) {
+                        std.os.close_quiet(move fd)
+                        cd.close_quiet()
+                        let code = errno_to_sftp_status(e)
+                        push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                        return
+                    }
+                }
+                std.os.close_quiet(move fd)
+            }
+            .Err(e) => {
+                cd.close_quiet()
+                let code = errno_to_sftp_status(e)
+                push_status_quiet(mut out, id, code, core.sftp.status_code_name(code))
+                return
+            }
+        }
+    }
+    cd.close_quiet()
+    push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+}
+
+priv fn SftpSession.handle_fsetstat(
+    mut s: SftpSession,
+    id: u32,
+    handle: [u8],
+    attrs: core.sftp.FileAttrs,
+    mut out: Vec<u8>,
+) needs { std.os.Libc } {
+    let .Some(info) = s.proto.lookup_handle(handle) else {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+        return
+    }
+    if (info.kind != .File) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "not a file handle")
+        return
+    }
+    let .Some(idx) = s.find_file_idx(info.slot_id) else {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "invalid handle")
+        return
+    }
+    if (attrs.uid_gid.is_some()) {
+        push_status_quiet(mut out, id, core.sftp.SSH_FX_OP_UNSUPPORTED, "changing ownership is not supported")
+        return
+    }
+    let raw = s.files[idx].fd.borrow().raw_fd()
+    if (attrs.permissions is .Some(perm)) {
+        if ((try std.os.fchmod(raw, perm & 0o777)).is_err()) {
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "fchmod failed")
+            return
+        }
+    }
+    if (attrs.size is .Some(sz)) {
+        if ((try std.os.ftruncate(mut s.files[idx].fd, sz)).is_err()) {
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_FAILURE, "ftruncate failed")
+            return
+        }
+    }
+    if (attrs.acmodtime is .Some((atime, mtime))) {
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: atime.to_i64(), nsec: 0 }
+            modified: std.os.Timespec { sec: mtime.to_i64(), nsec: 0 }
+        }
+        if ((try std.os.futimens(raw, times)).is_err()) {
+            push_status_quiet(mut out, id, core.sftp.SSH_FX_PERMISSION_DENIED, "futimens failed")
+            return
+        }
+    }
+    push_status_quiet(mut out, id, core.sftp.SSH_FX_OK, "")
+}

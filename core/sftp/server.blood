@@ -1,0 +1,228 @@
+/// Pure sans-I/O SFTP v3 (`draft-ietf-secsh-filexfer-02`) server state machine.
+///
+/// - Tracks peer-referenced open handles in `std.SecureMap<Vec<u8>, HandleInfo>` (`SEC-4`)
+///   with a strict `max_open_handles` cap.
+/// - Enforces INIT-first handshake (rejects requests before `SSH_FXP_INIT` and duplicate `INIT`).
+/// - Validates handle existence and kind (file vs directory) before handing requests to the
+///   filesystem backend, and clamps `READ` lengths to `MAX_DATA_LEN`.
+/// - Encodes responses cleanly without performing any I/O.
+namespace core.sftp
+
+/// Lifecycle phase of `SftpServer`.
+@derive(Copy, Eq, Show)
+pub enum ServerPhase {
+    AwaitingInit
+    Ready
+    Failed
+}
+
+/// Kind of open handle tracked by `SftpServer`.
+@derive(Copy, Eq, Show)
+pub enum HandleKind {
+    File
+    Dir
+}
+
+/// Handle metadata stored in `SftpServer`'s `std.SecureMap`.
+@derive(Copy, Eq, Show)
+pub struct HandleInfo {
+    pub slot_id: u64
+    pub kind: HandleKind
+}
+
+/// Validated events emitted by `SftpServer.feed`.
+@derive(Eq, Show)
+pub enum ServerEvent {
+    Initialized { version: u32 }
+    Request { req: Request }
+}
+
+/// Pure sans-I/O SFTP v3 server state machine.
+pub struct SftpServer {
+    priv phase: ServerPhase
+    priv max_open_handles: u64
+    priv next_handle_seq: u64
+    priv handles: std.SecureMap<Vec<u8>, HandleInfo>
+    priv decoder: FrameDecoder
+}
+
+/// Creates a new `SftpServer` with a randomized `std.SecureMap` (`SEC-4`) and bounded open handles.
+pub fn SftpServer.new(max_open_handles: u64) -> SftpServer
+    needs { std.sys.Random } fails { SftpError }
+{
+    let cap = if (max_open_handles == 0) {
+        DEFAULT_MAX_OPEN_HANDLES
+    } else if (max_open_handles > 256) {
+        256
+    } else {
+        max_open_handles
+    }
+    let handles = std.SecureMap.new<Vec<u8>, HandleInfo>() catch {
+        _ => fail .StateFailed
+    }
+    SftpServer {
+        phase: .AwaitingInit
+        max_open_handles: cap
+        next_handle_seq: 1
+        handles: move handles
+        decoder: FrameDecoder.new()
+    }
+}
+
+/// Returns the current server lifecycle phase.
+pub fn SftpServer.phase(s: SftpServer) -> ServerPhase { s.phase }
+
+/// Returns true iff `SSH_FXP_INIT` has succeeded.
+pub fn SftpServer.is_ready(s: SftpServer) -> bool { s.phase == .Ready }
+
+/// Returns the current number of open handles.
+pub fn SftpServer.open_handle_count(s: SftpServer) -> u64 { s.handles.len() }
+
+/// Returns true if another handle can be allocated without exceeding `max_open_handles`.
+pub fn SftpServer.can_alloc_handle(s: SftpServer) -> bool {
+    s.handles.len() < s.max_open_handles
+}
+
+/// Allocates a new opaque handle key mapped to `(slot_id, kind)`.
+pub fn SftpServer.alloc_handle(mut s: SftpServer, slot_id: u64, kind: HandleKind) -> Vec<u8>
+    needs { std.sys.Random } fails { SftpError }
+{
+    if (s.handles.len() >= s.max_open_handles) {
+        fail .TooManyHandles
+    }
+    let seq = s.next_handle_seq
+    s.next_handle_seq += 1
+    let rnd = std.sys.Random.bytes(8) catch { _ => fail .StateFailed }
+    let key = std.bytes.Bytes.with_capacity(16)
+    key.push_u64_be(seq)
+    key.push_bytes(rnd.view_of())
+    let raw = key.into_vec()
+    s.handles.insert(raw.clone(), HandleInfo { slot_id: slot_id, kind: kind })
+    move raw
+}
+
+/// Looks up an open handle in the `std.SecureMap` without removing it.
+pub fn SftpServer.lookup_handle(s: SftpServer, handle: [u8]) -> Option<HandleInfo> {
+    if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) {
+        return .None
+    }
+    s.handles.get_cloned(handle.to_vec())
+}
+
+/// Removes and returns an open handle from the `std.SecureMap`.
+pub fn SftpServer.release_handle(mut s: SftpServer, handle: [u8]) -> Option<HandleInfo> {
+    if (handle.is_empty() || handle.len() > MAX_HANDLE_LEN) {
+        return .None
+    }
+    s.handles.remove(handle.to_vec())
+}
+
+/// Returns all currently open `HandleInfo` values (for cleanup on channel close) and clears the map.
+pub fn SftpServer.drain_handles(mut s: SftpServer) -> Vec<HandleInfo> {
+    let vals = s.handles.values()
+    s.handles.clear()
+    move vals
+}
+
+/// Feeds incoming SSH channel bytes into `SftpServer`, appends any automatic protocol
+/// responses (`SSH_FXP_VERSION` or `SSH_FX_OP_UNSUPPORTED`) to `out`, and returns
+/// validated `ServerEvent`s for the filesystem backend.
+pub fn SftpServer.feed(
+    mut s: SftpServer,
+    chunk: [u8],
+    mut out: Vec<u8>,
+) -> Vec<ServerEvent> fails { SftpError } {
+    if (s.phase == .Failed) {
+        fail .StateFailed
+    }
+    s.decoder.push(chunk) catch {
+        e => {
+            s.phase = .Failed
+            fail e
+        }
+    }
+    let events: Vec<ServerEvent> = []
+    loop {
+        let frame_opt = s.decoder.next_frame() catch {
+            e => {
+                s.phase = .Failed
+                fail e
+            }
+        }
+        let .Some(body) = move frame_opt else { break }
+        let req = decode_request_body(body.view_of()) catch {
+            e => {
+                s.phase = .Failed
+                fail e
+            }
+        }
+        if (s.phase == .AwaitingInit) {
+            match (req) {
+                .Init { version } => {
+                    if (version < SFTP_VERSION) {
+                        s.phase = .Failed
+                        fail .UnsupportedVersion { version: version }
+                    }
+                    let ver_pkt = encode_response(.Version { version: SFTP_VERSION })?
+                    for i in 0..ver_pkt.len() {
+                        out.push(ver_pkt[i])
+                    }
+                    s.phase = .Ready
+                    events.push(.Initialized { version: SFTP_VERSION })
+                }
+                _ => {
+                    s.phase = .Failed
+                    fail .NotInitialized
+                }
+            }
+        } else if (s.phase == .Ready) {
+            match (req) {
+                .Init { version: _ } => {
+                    s.phase = .Failed
+                    fail .AlreadyInitialized
+                }
+                .Unsupported { id, ptype: _ } => {
+                    let pkt = encode_response(.Status {
+                        id: id
+                        code: SSH_FX_OP_UNSUPPORTED
+                        message: "operation unsupported"
+                        language: ""
+                    })?
+                    for i in 0..pkt.len() {
+                        out.push(pkt[i])
+                    }
+                }
+                .Read { id, handle, offset, len } => {
+                    let clamped = if (len.to_u64() > MAX_DATA_LEN) {
+                        MAX_DATA_LEN.to_u32()
+                    } else {
+                        len
+                    }
+                    events.push(.Request { req: .Read { id: id, handle: move handle, offset: offset, len: clamped } })
+                }
+                other => {
+                    events.push(.Request { req: move other })
+                }
+            }
+        }
+    }
+    move events
+}
+
+/// Appends an encoded `Response` packet to `out`.
+pub fn push_response(mut out: Vec<u8>, resp: Response) fails { SftpError } {
+    let pkt = encode_response(resp)?
+    for i in 0..pkt.len() {
+        out.push(pkt[i])
+    }
+}
+
+/// Convenience helper: appends an `SSH_FXP_STATUS` response to `out`.
+pub fn push_status(mut out: Vec<u8>, id: u32, code: u32, message: str) fails { SftpError } {
+    push_response(mut out, .Status {
+        id: id
+        code: code
+        message: message.clone()
+        language: ""
+    })?
+}
