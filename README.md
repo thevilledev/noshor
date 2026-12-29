@@ -20,7 +20,7 @@ blood build noshor.main -o ./noshor-bin --release --frozen
 
 ## Try it
 
-**No server handy?** [Run a local session](docs/local-session.md) with temporary keys and no changes to your SSH setup.
+**No server handy?** [Try OpenSSH 10.7 with noshor in Docker](examples/docker/) or [run a local session](docs/local-session.md). Both use temporary keys.
 
 **Already have a server?** Replace `server.example` with its hostname. This checks compatibility without logging in or saving the host key.
 
