@@ -231,8 +231,14 @@ priv fn signal_number_to_ssh_name(sig: u32) -> str {
     if (sig == 1) { return "HUP" }
     if (sig == 2) { return "INT" }
     if (sig == 3) { return "QUIT" }
+    if (sig == 4) { return "ILL" }
+    if (sig == 5) { return "TRAP" }
     if (sig == 6) { return "ABRT" }
+    if (sig == 8) { return "FPE" }
     if (sig == 9) { return "KILL" }
+    if (sig == 10) { return "USR1" }
+    if (sig == 11) { return "SEGV" }
+    if (sig == 12) { return "USR2" }
     if (sig == 13) { return "PIPE" }
     if (sig == 14) { return "ALRM" }
     if (sig == 15) { return "TERM" }
@@ -297,7 +303,7 @@ priv fn load_host_key_secret(path: str) -> Result<std.crypto.Secret<Vec<u8>>, st
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, core.keyfile.MAX_KEY_FILE_BYTES) catch {
         e => return .Err("failed to read host key '$path': $e")
     }
-    let secret = std.crypto.Secret.new<Vec<u8>>(raw.view_of().to_vec())
+    let secret = std.crypto.Secret.new<Vec<u8>>(raw.into_vec())
     // Validate that the PEM decodes cleanly and is an approved algorithm.
     let loaded = core.keyfile.decode_openssh_private_key(secret.expose_bytes()) catch {
         e => {
@@ -1265,61 +1271,119 @@ pub fn run_serve_cmd(args: [str]) -> u8
                                 .Some(v) => if (v.is_empty()) { "/bin/sh" } else { v }
                                 .None => "/bin/sh"
                             }
-                            let env_pairs = build_child_env_allowlist(serving_user, metas[idx].term)
                             let cwd_val = match (std.sys.Env.var("HOME")) {
                                 .Some(h) => h
                                 .None => ""
                             }
-                            let spawn_opts = pty.SpawnOptions {
-                                cwd: move cwd_val
-                                env: .Clear(move env_pairs)
-                                size: pty.WinSize {
-                                    rows: metas[idx].rows
-                                    cols: metas[idx].cols
-                                    xpixel: metas[idx].xpixel
-                                    ypixel: metas[idx].ypixel
-                                }
-                                raw_win_args: .None
-                            }
-                            let empty_args: Vec<str> = []
-                            match (try pty.Pty.spawn(shell_prog, empty_args.view_of(), spawn_opts)) {
-                                .Ok(p) => {
-                                    let tok = next_pty_token
-                                    next_pty_token += 1
-                                    let raw_fd: i32 = match (p.wait_handle()) {
-                                        .PosixFd(fd) => fd
-                                        .WindowsPipe(_) => -1
+                            if (metas[idx].has_pty) {
+                                let env_pairs = build_child_env_allowlist(serving_user, metas[idx].term)
+                                let spawn_opts = pty.SpawnOptions {
+                                    cwd: move cwd_val
+                                    env: .Clear(move env_pairs)
+                                    size: pty.WinSize {
+                                        rows: metas[idx].rows
+                                        cols: metas[idx].cols
+                                        xpixel: metas[idx].xpixel
+                                        ypixel: metas[idx].ypixel
                                     }
-                                    if (raw_fd >= 0) {
-                                        let _reg = (try srv_loop.register_extra_fd(raw_fd, tok)).is_ok()
-                                    }
-                                    metas[idx].started = true
-                                    ptys.push(ActivePty {
-                                        token: tok
-                                        conn_id: cid
-                                        channel_id: channel_id
-                                        raw_fd: raw_fd
-                                        pty: move p
-                                        stdin_buf: []
-                                        stdin_off: 0
-                                        out_buf: []
-                                        out_off: 0
-                                        reap_deadline_secs: 0
-                                        hangup_sent: false
-                                    })
-                                    spawned = true
+                                    raw_win_args: .None
                                 }
-                                .Err(e) => {
-                                    emit_serve_log(ServeLogEntry {
-                                        event: "shell"
-                                        peer: peer.clone()
-                                        user: auth_user.clone()
-                                        fp: ""
-                                        neg: neg
-                                        user_key_alg: .None
-                                        result: "error"
-                                        detail: "spawn failed: $e"
-                                    })
+                                let empty_args: Vec<str> = []
+                                match (try pty.Pty.spawn(shell_prog, empty_args.view_of(), spawn_opts)) {
+                                    .Ok(p) => {
+                                        let tok = next_pty_token
+                                        next_pty_token += 1
+                                        let raw_fd: i32 = match (p.wait_handle()) {
+                                            .PosixFd(fd) => fd
+                                            .WindowsPipe(_) => -1
+                                        }
+                                        if (raw_fd >= 0) {
+                                            let _reg = (try srv_loop.register_extra_fd(raw_fd, tok)).is_ok()
+                                        }
+                                        metas[idx].started = true
+                                        ptys.push(ActivePty {
+                                            token: tok
+                                            conn_id: cid
+                                            channel_id: channel_id
+                                            raw_fd: raw_fd
+                                            pty: move p
+                                            stdin_buf: []
+                                            stdin_off: 0
+                                            out_buf: []
+                                            out_off: 0
+                                            reap_deadline_secs: 0
+                                            hangup_sent: false
+                                        })
+                                        spawned = true
+                                    }
+                                    .Err(e) => {
+                                        emit_serve_log(ServeLogEntry {
+                                            event: "shell"
+                                            peer: peer.clone()
+                                            user: auth_user.clone()
+                                            fp: ""
+                                            neg: neg
+                                            user_key_alg: .None
+                                            result: "error"
+                                            detail: "spawn failed: $e"
+                                        })
+                                    }
+                                }
+                            } else {
+                                let env_strs = build_child_env_strings(serving_user, metas[idx].term)
+                                let empty_args: Vec<str> = []
+                                let cmd = std.sys.Command {
+                                    program: shell_prog
+                                    args: move empty_args
+                                    cwd: move cwd_val
+                                    env: .Some(move env_strs)
+                                    stdout: .Capture
+                                    stderr: .Capture
+                                    timeout_ns: 0
+                                    raw_win_args: .None
+                                }
+                                let pipe_opts = std.sys.SpawnOptions {
+                                    stdin: .Pipe
+                                    stdout: .Capture
+                                    stderr: .Capture
+                                    own_group: true
+                                    reset_sigpipe: true
+                                    detached: false
+                                }
+                                match (try std.sys.spawn_io(cmd, pipe_opts)) {
+                                    .Ok(child) => {
+                                        metas[idx].started = true
+                                        pipes.push(ActivePipe {
+                                            conn_id: cid
+                                            channel_id: channel_id
+                                            child: move child
+                                            stdin_buf: []
+                                            stdin_off: 0
+                                            stdin_eof_pending: false
+                                            stdin_closed: false
+                                            stdout_buf: []
+                                            stdout_off: 0
+                                            stdout_eof: false
+                                            stderr_buf: []
+                                            stderr_off: 0
+                                            stderr_eof: false
+                                            reap_deadline_secs: 0
+                                            exit_status: .None
+                                        })
+                                        spawned = true
+                                    }
+                                    .Err(e) => {
+                                        emit_serve_log(ServeLogEntry {
+                                            event: "shell"
+                                            peer: peer.clone()
+                                            user: auth_user.clone()
+                                            fp: ""
+                                            neg: neg
+                                            user_key_alg: .None
+                                            result: "error"
+                                            detail: "pipe spawn failed: $e"
+                                        })
+                                    }
                                 }
                             }
                         }
@@ -1620,12 +1684,13 @@ pub fn run_serve_cmd(args: [str]) -> u8
 
                     let exited = ap.pty.try_wait()
                     if (exited is .Some(_)) {
-                        // Drain remaining output (bounded by outbound space) before closing.
+                        // Drain remaining output (bounded by outbound space) until PTY EOF before closing.
                         pump_pty_outbound(mut ap, mut srv_loop, 32)
-                        if (ap.out_off < ap.out_buf.len() && ap.reap_deadline_secs == 0) {
+                        let drained = ap.pty.is_eof() && ap.out_off >= ap.out_buf.len()
+                        if (!drained && ap.reap_deadline_secs == 0) {
                             ap.reap_deadline_secs = now_secs + CHILD_REAP_GRACE_SECS
                         }
-                        if (ap.out_off >= ap.out_buf.len() || (ap.reap_deadline_secs > 0 && now_secs >= ap.reap_deadline_secs)) {
+                        if (drained || (ap.reap_deadline_secs > 0 && now_secs >= ap.reap_deadline_secs)) {
                             if (ap.raw_fd >= 0) {
                                 srv_loop.deregister_extra_fd(ap.raw_fd)
                             }
@@ -1743,35 +1808,6 @@ pub fn run_serve_cmd(args: [str]) -> u8
                             } = move ap
                             child.abort()
                             send_pipe_exit_and_close(mut srv_loop, cid, ch_id, st_opt)
-                            remove_meta_for_channel(mut metas, cid, ch_id)
-                            continue
-                        }
-                    } else if (ap.stdout_eof && ap.stderr_eof) {
-                        if (ap.reap_deadline_secs == 0) {
-                            ap.reap_deadline_secs = now_secs + CHILD_REAP_GRACE_SECS
-                        }
-                        if (now_secs >= ap.reap_deadline_secs) {
-                            let cid = ap.conn_id
-                            let ch_id = ap.channel_id
-                            let ActivePipe {
-                                conn_id: _,
-                                channel_id: _,
-                                child,
-                                stdin_buf: _,
-                                stdin_off: _,
-                                stdin_eof_pending: _,
-                                stdin_closed: _,
-                                stdout_buf: _,
-                                stdout_off: _,
-                                stdout_eof: _,
-                                stderr_buf: _,
-                                stderr_off: _,
-                                stderr_eof: _,
-                                reap_deadline_secs: _,
-                                exit_status: _,
-                            } = move ap
-                            child.abort()
-                            send_pipe_exit_and_close(mut srv_loop, cid, ch_id, .None)
                             remove_meta_for_channel(mut metas, cid, ch_id)
                             continue
                         }
