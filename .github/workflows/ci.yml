@@ -4,64 +4,14 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check-lint-test:
     runs-on: ubuntu-24.04
-    env:
-      BLOOD_VERSION: "0.0.25"
-      BLOOD_ARCHIVE_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
-      BLOOD_CC: clang
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang
-
-      - name: Install Blood 0.0.25 (checksum verified)
-        run: |
-          set -euo pipefail
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-          (
-            cd "$tmp"
-            printf '%s  %s\n' "$BLOOD_ARCHIVE_SHA256" "$archive" > pinned.sha256
-            sha256sum -c pinned.sha256
-            grep "  ${archive}\$" SHA256SUMS.txt > upstream.sha256
-            sha256sum -c upstream.sha256
-          )
-          install_dir="$HOME/.local/blood-${BLOOD_VERSION}"
-          mkdir -p "$install_dir"
-          tar -xzf "$tmp/$archive" -C "$install_dir"
-          test -x "$install_dir/blood"
-          test -s "$install_dir/std-store/sysroot.k2"
-          echo "$install_dir" >> "$GITHUB_PATH"
-
-      - name: Verify toolchain
-        run: |
-          blood --version
-          clang --version
-
-      - name: Fetch dependencies
-        run: blood pkg fetch
-
-      - name: Check
-        run: blood check --frozen
-
-      - name: Lint
-        run: blood lint --frozen
-
-      - name: Test (release)
-        run: blood test --release --frozen
-
-      - name: Build release binary
-        run: blood build noshor.main -o ./noshor-bin --release --frozen
-
-      - name: Check shipped-binary algorithm allowlist
-        run: NOSHOR_BIN=./noshor-bin scripts/check_binary_algs.sh
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build

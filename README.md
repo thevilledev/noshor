@@ -8,6 +8,8 @@ Every connection uses hybrid post-quantum key exchange, including with stock Ope
 
 ## Build
 
+Prefer a prebuilt binary or container? See [Linux releases and GHCR](docs/releases.md).
+
 From the repo root, with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16+:
 
 ```sh

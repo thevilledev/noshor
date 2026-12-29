@@ -1,0 +1,49 @@
+name: Build noshor
+description: Verify the Linux toolchain, run the tests and check the release binary
+runs:
+  using: composite
+  steps:
+    - name: Install Clang
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang
+
+    - name: Install Blood 0.0.25 (checksum verified)
+      shell: bash
+      run: |
+        case "$(uname -m)" in
+          x86_64) arch=x86_64; sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+          aarch64) arch=arm64; sha=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+          *) exit 1 ;;
+        esac
+        archive="blood-0.0.25-linux-$arch.tar.gz"
+        base=https://github.com/anomalyco/blood/releases/download/v0.0.25
+        dest=$(mktemp -d)
+        cd "$dest"
+        curl --retry 3 -fsSLO "$base/$archive"
+        curl --retry 3 -fsSLO "$base/SHA256SUMS.txt"
+        printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+        grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -
+        tar -xzf "$archive"
+        test -x blood
+        test -s std-store/sysroot.k2
+        echo "$dest" >> "$GITHUB_PATH"
+
+    - name: Check, test and build
+      shell: bash
+      env:
+        BLOOD_CC: clang
+      run: |
+        blood --version
+        clang --version
+        blood pkg fetch
+        blood check --frozen
+        blood lint --frozen
+        blood test --release --frozen
+        blood build noshor.main -o ./noshor-bin --release --frozen
+        ./noshor-bin version
+
+    - name: Check shipped-binary algorithm allowlist
+      shell: bash
+      run: NOSHOR_BIN=./noshor-bin scripts/check_binary_algs.sh
