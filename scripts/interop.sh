@@ -43,8 +43,15 @@ fi
 USER_NAME="$(id -un)"
 WORKDIR="$(mktemp -d /tmp/noshor-interop.XXXXXX)"
 PIDS=()
+PIDFILE="$WORKDIR/pids.txt"
+: > "$PIDFILE"
 
 cleanup() {
+    if [[ -f "$PIDFILE" ]]; then
+        while IFS= read -r pid; do
+            [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+        done < "$PIDFILE"
+    fi
     for pid in "${PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
@@ -109,6 +116,7 @@ start_openssh_sshd() {
     local log="$3"
     "$OSSH_SSHD" -D -e -f "$cfg" >"$log" 2>&1 &
     local pid=$!
+    echo "$pid" >> "$PIDFILE"
     PIDS+=("$pid")
     if ! wait_for_port "$port"; then
         echo "ERROR: OpenSSH sshd failed to listen on $port" >&2
@@ -124,6 +132,7 @@ start_noshor_serve() {
     shift 2
     "$NOSHOR_BIN" serve --listen 127.0.0.1 -p "$port" "$@" >"$log" 2>&1 &
     local pid=$!
+    echo "$pid" >> "$PIDFILE"
     PIDS+=("$pid")
     if ! wait_for_port "$port"; then
         echo "ERROR: noshor serve failed to listen on $port" >&2
