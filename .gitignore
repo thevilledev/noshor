@@ -1,6 +1,7 @@
 /.blood/
 /noshor/noshor
 /noshor-bin
+/dist/
 *.o
 *.a
 *.so
