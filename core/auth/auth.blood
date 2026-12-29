@@ -803,7 +803,8 @@ pub fn ServerAuth.handle_payload(
         .Some(user_keys) => {
             let found: Option<AuthorizedKeyOptions> = .None
             for i in 0..user_keys.len() {
-                if (user_keys[i].key.alg == pk.alg && user_keys[i].key.blob == pk.blob) {
+                if (user_keys[i].key.alg == pk.alg
+                    && std.crypto.ct_eq(user_keys[i].key.blob.view_of(), pk.blob.view_of())) {
                     found = .Some(user_keys[i].options.clone())
                     break
                 }

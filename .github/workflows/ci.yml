@@ -60,5 +60,8 @@ jobs:
       - name: Test (release)
         run: blood test --release --frozen
 
-      - name: Build binary
-        run: blood build noshor.main -o ./noshor-bin --frozen
+      - name: Build release binary
+        run: blood build noshor.main -o ./noshor-bin --release --frozen
+
+      - name: Check shipped-binary algorithm allowlist
+        run: NOSHOR_BIN=./noshor-bin scripts/check_binary_algs.sh

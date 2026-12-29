@@ -1,0 +1,833 @@
+/// Pure-Blood mutation fuzzing engine for `noshor` sans-I/O SSH and SFTP state machines.
+///
+/// Exercises:
+/// 1. Client `Session` (pre-auth KEX, host-key verify, NEWKEYS, EXT_INFO, encrypted framing)
+/// 2. Server `Session` (pre-auth KEX, client hybrid init, NEWKEYS, encrypted framing)
+/// 3. `ServerConnection` (pre-auth isolation, service/userauth, post-auth channel/global dispatch)
+/// 4. `ChannelManager` & RFC 4254 codec (window accounting, packet limits, request parsing)
+/// 5. `SftpClient` & SFTP v3 response codec (`InitSent` & `Ready` states, request-ID matching)
+/// 6. `SftpServer` & SFTP v3 request codec (`AwaitingInit` & `Ready` states, handle validation)
+/// 7. Auxiliary wire/file parsers (KEXINIT, auth, keyfile, trust, agent, banner, config)
+namespace core.fuzz
+
+/// Fast deterministic xorshift64* PRNG for reproducible fuzzing runs.
+@derive(Copy, Eq, Show)
+pub struct FuzzRng {
+    pub state: u64
+}
+
+pub fn FuzzRng.new(seed: u64) -> FuzzRng {
+    let s = if (seed == 0) { 0x9e37_79b9_7f4a_7c15u64 } else { seed }
+    FuzzRng { state: s }
+}
+
+pub fn FuzzRng.next_u64(mut r: FuzzRng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(0x2545_f491_4f6c_dd1du64)
+}
+
+pub fn FuzzRng.next_u8(mut r: FuzzRng) -> u8 {
+    (r.next_u64() & 0xff).to_u8()
+}
+
+pub fn FuzzRng.range(mut r: FuzzRng, bound: u64) -> u64 {
+    if (bound <= 1) {
+        return 0
+    }
+    r.next_u64() % bound
+}
+
+/// Summary statistics for a fuzzing run.
+@derive(Eq, Show)
+pub struct FuzzStats {
+    pub client_session_execs: u64
+    pub server_session_execs: u64
+    pub server_conn_execs: u64
+    pub postauth_execs: u64
+    pub channel_execs: u64
+    pub sftp_client_execs: u64
+    pub sftp_server_execs: u64
+    pub aux_parser_execs: u64
+    pub invariant_failures: u64
+}
+
+pub fn FuzzStats.new() -> FuzzStats {
+    FuzzStats {
+        client_session_execs: 0
+        server_session_execs: 0
+        server_conn_execs: 0
+        postauth_execs: 0
+        channel_execs: 0
+        sftp_client_execs: 0
+        sftp_server_execs: 0
+        aux_parser_execs: 0
+        invariant_failures: 0
+    }
+}
+
+pub fn FuzzStats.total_execs(s: FuzzStats) -> u64 {
+    s.client_session_execs
+        + s.server_session_execs
+        + s.server_conn_execs
+        + s.postauth_execs
+        + s.channel_execs
+        + s.sftp_client_execs
+        + s.sftp_server_execs
+        + s.aux_parser_execs
+}
+
+/// Writes a big-endian `u32` at `off` in `buf` if it fits.
+priv fn put_be32(mut buf: Vec<u8>, off: u64, v: u32) {
+    if (off + 4 <= buf.len()) {
+        buf[off] = ((v >> 24) & 0xff).to_u8()
+        buf[off + 1] = ((v >> 16) & 0xff).to_u8()
+        buf[off + 2] = ((v >> 8) & 0xff).to_u8()
+        buf[off + 3] = (v & 0xff).to_u8()
+    }
+}
+
+/// Mutates a seed buffer in-place using standard coverage/structure-blind mutation operators.
+pub fn mutate_bytes(mut r: FuzzRng, seed: [u8], max_len: u64) -> Vec<u8> {
+    // 15% of the time generate a completely fresh random hostile buffer.
+    if (seed.len() == 0 || r.range(100) < 15) {
+        let cap = if (max_len < 512) { max_len } else { 512 }
+        let n = r.range(cap + 1)
+        let out = Vec.with_capacity<u8>(n)
+        for _ in 0..n {
+            out.push(r.next_u8())
+        }
+        return out
+    }
+
+    let out = seed.to_vec()
+    let ops = 1 + r.range(4)
+    for _ in 0..ops {
+        if (out.len() == 0) {
+            break
+        }
+        let kind = r.range(9)
+        if (kind == 0) {
+            // Single bit flip
+            let idx = r.range(out.len())
+            let bit = (1u8 << r.range(8).to_u8())
+            out[idx] = out[idx] ^ bit
+        } else if (kind == 1) {
+            // Single byte overwrite
+            let idx = r.range(out.len())
+            out[idx] = r.next_u8()
+        } else if (kind == 2) {
+            // Interesting u8 boundary
+            let idx = r.range(out.len())
+            let vals: [u8; 6] = [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8]
+            out[idx] = vals[r.range(6)]
+        } else if (kind == 3 && out.len() >= 4) {
+            // Interesting big-endian u32 (length/window/ID corruption)
+            let idx = r.range(out.len() - 3)
+            let vals: [u32; 8] = [
+                0u32, 1u32, 4u32, 32_768u32, 35_000u32, 65_536u32, 0x7fff_ffffu32, 0xffff_ffffu32,
+            ]
+            put_be32(mut out, idx, vals[r.range(8)])
+        } else if (kind == 4) {
+            // Truncation
+            let new_len = r.range(out.len())
+            let trimmed = Vec.with_capacity<u8>(new_len)
+            for j in 0..new_len {
+                trimmed.push(out[j])
+            }
+            out = move trimmed
+        } else if (kind == 5 && out.len() > 2) {
+            // Delete a random slice
+            let start = r.range(out.len())
+            let del = 1 + r.range(out.len() - start)
+            let trimmed = Vec.with_capacity<u8>(out.len() - del)
+            for j in 0..start {
+                trimmed.push(out[j])
+            }
+            for j in (start + del)..out.len() {
+                trimmed.push(out[j])
+            }
+            out = move trimmed
+        } else if (kind == 6 && out.len() < max_len) {
+            // Insert random bytes
+            let add = 1 + r.range(32)
+            let room = max_len - out.len()
+            let actual = if (add < room) { add } else { room }
+            let pos = r.range(out.len() + 1)
+            let grown = Vec.with_capacity<u8>(out.len() + actual)
+            for j in 0..pos {
+                grown.push(out[j])
+            }
+            for _ in 0..actual {
+                grown.push(r.next_u8())
+            }
+            for j in pos..out.len() {
+                grown.push(out[j])
+            }
+            out = move grown
+        } else if (kind == 7) {
+            // Flip a contiguous span of 2..8 bytes
+            let start = r.range(out.len())
+            let span = 2 + r.range(7)
+            let end = if (start + span < out.len()) { start + span } else { out.len() }
+            for j in start..end {
+                out[j] = out[j] ^ r.next_u8()
+            }
+        } else {
+            // Overwrite first byte (message type fuzzing)
+            out[0] = r.next_u8()
+        }
+    }
+    out
+}
+
+/// Pre-built valid wire corpora captured from real `noshor` protocol objects.
+pub struct FuzzCorpus {
+    pub server_wire: Vec<Vec<u8>>
+    pub client_wire: Vec<Vec<u8>>
+    pub channel_msgs: Vec<Vec<u8>>
+    pub sftp_reqs: Vec<Vec<u8>>
+    pub sftp_resps: Vec<Vec<u8>>
+    pub kexinit_payloads: Vec<Vec<u8>>
+    pub auth_payloads: Vec<Vec<u8>>
+    pub keyfile_pem: Vec<u8>
+    pub pubkey_line: str
+    pub sample_pk: Option<core.kex.HostPublicKey>
+    pub agent_id_resp: Vec<u8>
+}
+
+/// Generates a real valid corpus from live `noshor` encoders and an in-memory handshake.
+pub fn FuzzCorpus.generate() -> FuzzCorpus needs { std.sys.Random } {
+    let server_wire: Vec<Vec<u8>> = []
+    let client_wire: Vec<Vec<u8>> = []
+
+    // Capture real client <-> server handshake chunks (banners, KEXINIT, hybrid KEX, NEWKEYS, EXT_INFO)
+    let keyfile_pem: Vec<u8> = []
+    let pubkey_line = ""
+    let sample_pk: Option<core.kex.HostPublicKey> = .None
+    match (try core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)) {
+        .Ok(hk) => {
+            if ((try hk.public_key_blob()) is .Ok(blob)) {
+                if ((try core.kex.decode_host_public_key(.EcdsaSha2Nistp384, blob.view_of())) is .Ok(pk)) {
+                    if ((try core.keyfile.encode_public_key_line(pk, "fuzz@host")) is .Ok(line)) {
+                        pubkey_line = move line
+                    }
+                    sample_pk = .Some(move pk)
+                }
+            }
+            match (try core.keyfile.encode_openssh_private_key(hk, "fuzz@host")) {
+                .Ok(pem) => {
+                    keyfile_pem = pem.expose_bytes().to_vec()
+                    pem.wipe()
+                }
+                .Err(_) => {}
+            }
+
+            let keys = core.session.ServerHostKeys.single(move hk)
+        match (try core.session.Session.new_client("0.1.0", core.kex.Policy.default())) {
+            .Ok(cli) => {
+                match (try core.session.Session.new_server("0.1.0", core.kex.Policy.default(), move keys)) {
+                    .Ok(srv) => {
+                        let c2s = std.bytes.Bytes.new()
+                        let s2c = std.bytes.Bytes.new()
+                        let _s1: Option<()> = try cli.start(mut c2s)
+                        let _s2: Option<()> = try srv.start(mut s2c)
+
+                        let full_c2s = std.bytes.Bytes.new()
+                        let full_s2c = std.bytes.Bytes.new()
+                        for _round in 0..8 {
+                            if (c2s.len() > 0) {
+                                let chunk = c2s.into_vec()
+                                c2s = std.bytes.Bytes.new()
+                                full_c2s.push_bytes(chunk.view_of())
+                                client_wire.push(chunk.clone())
+                                let _r: Option<core.session.FeedResult> = try srv.feed(chunk.view_of(), mut s2c)
+                            }
+                            if (s2c.len() > 0) {
+                                let chunk = s2c.into_vec()
+                                s2c = std.bytes.Bytes.new()
+                                full_s2c.push_bytes(chunk.view_of())
+                                server_wire.push(chunk.clone())
+                                let r_opt: Option<core.session.FeedResult> = try cli.feed(chunk.view_of(), mut c2s)
+                                if (r_opt is .Some(res)) {
+                                    let need = false
+                                    for i in 0..res.events.len() {
+                                        if (res.events[i].clone() is .HostKeyVerify { .. }) {
+                                            need = true
+                                        }
+                                    }
+                                    if (need) {
+                                        let _a: Option<()> = try cli.approve_host_key(mut c2s)
+                                        if (res.consumed < chunk.len()) {
+                                            let _r2: Option<core.session.FeedResult> = try cli.feed(chunk.view_of()[res.consumed..chunk.len()], mut c2s)
+                                        }
+                                    }
+                                }
+                            }
+                            if (cli.is_established() && srv.is_established() && c2s.len() == 0 && s2c.len() == 0) {
+                                break
+                            }
+                        }
+                        if (full_c2s.len() > 0) {
+                            client_wire.push(full_c2s.into_vec())
+                        }
+                        if (full_s2c.len() > 0) {
+                            server_wire.push(full_s2c.into_vec())
+                        }
+                        srv.wipe()
+                    }
+                    .Err(_) => {}
+                }
+                cli.wipe()
+            }
+                .Err(_) => {
+                    keys.wipe()
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+
+    // Channel messages corpus
+    let channel_msgs: Vec<Vec<u8>> = []
+    if ((try core.channel.encode_global_request("keepalive@openssh.com", true, [])) is .Ok(m)) { channel_msgs.push(move m) }
+    channel_msgs.push(core.channel.encode_request_failure())
+    if ((try core.channel.encode_channel_open_session(0, 65_536, 32_768)) is .Ok(m)) { channel_msgs.push(move m) }
+    channel_msgs.push(core.channel.encode_channel_open_confirmation(0, 1, 65_536, 32_768))
+    if ((try core.channel.encode_channel_open_failure(0, core.channel.OPEN_ADMINISTRATIVELY_PROHIBITED, "denied", "en")) is .Ok(m)) { channel_msgs.push(move m) }
+    channel_msgs.push(core.channel.encode_window_adjust(0, 16_384))
+    if ((try core.channel.encode_channel_data(0, [0x41u8, 0x42u8, 0x43u8, 0x44u8])) is .Ok(m)) { channel_msgs.push(move m) }
+    if ((try core.channel.encode_channel_extended_data(0, core.channel.EXTENDED_DATA_STDERR, [0x45u8, 0x46u8])) is .Ok(m)) { channel_msgs.push(move m) }
+    channel_msgs.push(core.channel.encode_channel_eof(0))
+    channel_msgs.push(core.channel.encode_channel_close(0))
+    channel_msgs.push(core.channel.encode_channel_success(0))
+    channel_msgs.push(core.channel.encode_channel_failure(0))
+    if ((try core.channel.encode_channel_request(0, true, .Exec { command: "echo hi" })) is .Ok(m)) { channel_msgs.push(move m) }
+    if ((try core.channel.encode_channel_request(0, true, .Shell)) is .Ok(m)) { channel_msgs.push(move m) }
+    if ((try core.channel.encode_channel_request(0, true, .Subsystem { name: "sftp" })) is .Ok(m)) { channel_msgs.push(move m) }
+    if ((try core.channel.encode_channel_request(0, false, .ExitStatus { code: 0 })) is .Ok(m)) { channel_msgs.push(move m) }
+    if ((try core.channel.encode_channel_request(0, false, .WindowChange { width_chars: 80, height_rows: 24, width_px: 0, height_px: 0 })) is .Ok(m)) { channel_msgs.push(move m) }
+
+    // SFTP v3 requests & responses corpus
+    let sftp_reqs: Vec<Vec<u8>> = []
+    let attrs = core.sftp.FileAttrs {
+        size: .Some(1024)
+        uid_gid: .Some((1000, 1000))
+        permissions: .Some(core.sftp.S_IFREG | 0o644)
+        acmodtime: .Some((1_700_000_000, 1_700_000_000))
+    }
+    let h: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let raw_reqs: Vec<core.sftp.Request> = [
+        .Init { version: 3 }
+        .Open { id: 1, filename: "/a.bin", pflags: core.sftp.SSH_FXF_READ, attrs: attrs }
+        .Close { id: 2, handle: h.clone() }
+        .Read { id: 3, handle: h.clone(), offset: 0, len: 4096 }
+        .Write { id: 4, handle: h.clone(), offset: 0, data: [1u8, 2u8, 3u8, 4u8] }
+        .Lstat { id: 5, path: "/a.bin" }
+        .Fstat { id: 6, handle: h.clone() }
+        .Setstat { id: 7, path: "/a.bin", attrs: attrs }
+        .Opendir { id: 8, path: "/" }
+        .Readdir { id: 9, handle: h.clone() }
+        .Remove { id: 10, filename: "/a.bin" }
+        .Mkdir { id: 11, path: "/d", attrs: core.sftp.FileAttrs.empty() }
+        .Rmdir { id: 12, path: "/d" }
+        .Realpath { id: 13, path: "." }
+        .Stat { id: 14, path: "/a.bin" }
+        .Rename { id: 15, oldpath: "/a", newpath: "/b" }
+    ]
+    for i in 0..raw_reqs.len() {
+        if ((try core.sftp.encode_request(raw_reqs[i].clone())) is .Ok(framed)) {
+            sftp_reqs.push(move framed)
+        }
+    }
+
+    let sftp_resps: Vec<Vec<u8>> = []
+    let entries: Vec<core.sftp.NameEntry> = [
+        core.sftp.NameEntry { filename: "f.txt", longname: "-rw-r--r-- 1 u g 4 Jan 1 00:00 f.txt", attrs: attrs }
+    ]
+    let raw_resps: Vec<core.sftp.Response> = [
+        .Version { version: 3 }
+        .Status { id: 1, code: core.sftp.SSH_FX_OK, message: "ok", language: "en" }
+        .Handle { id: 1, handle: h.clone() }
+        .Data { id: 1, data: [10u8, 20u8, 30u8] }
+        .Name { id: 1, entries: move entries }
+        .Attrs { id: 1, attrs: attrs }
+    ]
+    for i in 0..raw_resps.len() {
+        if ((try core.sftp.encode_response(raw_resps[i].clone())) is .Ok(framed)) {
+            sftp_resps.push(move framed)
+        }
+    }
+
+    // KEXINIT corpus
+    let kexinit_payloads: Vec<Vec<u8>> = []
+    if ((try core.kex.KexInit.build(.Client, core.kex.Policy.default(), true, [])) is .Ok(ki)) {
+        if ((try ki.to_bytes()) is .Ok(b)) { kexinit_payloads.push(move b) }
+    }
+    if ((try core.kex.KexInit.build(.Server, core.kex.Policy.strict(), true, [])) is .Ok(ki)) {
+        if ((try ki.to_bytes()) is .Ok(b)) { kexinit_payloads.push(move b) }
+    }
+
+    // Auth payloads corpus
+    let auth_payloads: Vec<Vec<u8>> = []
+    if ((try core.auth.encode_service_request("ssh-userauth")) is .Ok(b)) { auth_payloads.push(move b) }
+    if ((try core.auth.encode_service_accept("ssh-userauth")) is .Ok(b)) { auth_payloads.push(move b) }
+    auth_payloads.push(core.auth.encode_userauth_failure())
+    auth_payloads.push(core.auth.encode_userauth_success())
+
+    let agent_id_resp: Vec<u8> = [12u8, 0u8, 0u8, 0u8, 0u8]
+
+    FuzzCorpus {
+        server_wire: move server_wire
+        client_wire: move client_wire
+        channel_msgs: move channel_msgs
+        sftp_reqs: move sftp_reqs
+        sftp_resps: move sftp_resps
+        kexinit_payloads: move kexinit_payloads
+        auth_payloads: move auth_payloads
+        keyfile_pem: move keyfile_pem
+        pubkey_line: move pubkey_line
+        sample_pk: move sample_pk
+        agent_id_resp: move agent_id_resp
+    }
+}
+
+/// Fuzzes client `Session` against mutated server handshake transcripts and hostile wire bytes.
+pub fn fuzz_client_session(mut r: FuzzRng, corpus: FuzzCorpus, iters: u64, mut stats: FuzzStats)
+    needs { std.sys.Random }
+{
+    for _ in 0..iters {
+        let seed_idx = if (corpus.server_wire.len() > 0) { r.range(corpus.server_wire.len()) } else { 0 }
+        let input = if (corpus.server_wire.len() > 0) {
+            mutate_bytes(mut r, corpus.server_wire[seed_idx].view_of(), 4096)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        let policy = if (r.range(2) == 0) { core.kex.Policy.default() } else { core.kex.Policy.strict() }
+        match (try core.session.Session.new_client("0.1.0", policy)) {
+            .Ok(cli) => {
+                let out = std.bytes.Bytes.new()
+                let _s: Option<()> = try cli.start(mut out)
+                if (input.len() > 4 && r.range(3) == 0) {
+                    let split = 1 + r.range(input.len() - 1)
+                    let _r1: Option<core.session.FeedResult> = try cli.feed(input.view_of()[0..split], mut out)
+                    let _r2: Option<core.session.FeedResult> = try cli.feed(input.view_of()[split..input.len()], mut out)
+                } else {
+                    let _r1: Option<core.session.FeedResult> = try cli.feed(input.view_of(), mut out)
+                }
+                cli.wipe()
+            }
+            .Err(_) => {}
+        }
+        stats.client_session_execs += 1
+    }
+}
+
+/// Fuzzes server `Session` against mutated client handshake transcripts and hostile wire bytes.
+pub fn fuzz_server_session(
+    mut r: FuzzRng,
+    corpus: FuzzCorpus,
+    iters: u64,
+    mut stats: FuzzStats,
+) needs { std.sys.Random } {
+    for _ in 0..iters {
+        let seed_idx = if (corpus.client_wire.len() > 0) { r.range(corpus.client_wire.len()) } else { 0 }
+        let input = if (corpus.client_wire.len() > 0) {
+            mutate_bytes(mut r, corpus.client_wire[seed_idx].view_of(), 4096)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        match (try core.keyfile.decode_openssh_private_key(corpus.keyfile_pem.view_of())) {
+            .Ok(loaded) => {
+                let keys = core.session.ServerHostKeys.single(loaded.into_pair())
+                match (try core.session.Session.new_server("0.1.0", core.kex.Policy.default(), move keys)) {
+                    .Ok(srv) => {
+                        let out = std.bytes.Bytes.new()
+                        let _s: Option<()> = try srv.start(mut out)
+                        let _r1: Option<core.session.FeedResult> = try srv.feed(input.view_of(), mut out)
+                        srv.wipe()
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        stats.server_session_execs += 1
+    }
+}
+
+/// Fuzzes `ServerConnection` (pre-auth hostile wire + pre-auth isolation invariant).
+pub fn fuzz_server_connection(
+    mut r: FuzzRng,
+    corpus: FuzzCorpus,
+    iters: u64,
+    mut stats: FuzzStats,
+) needs { std.sys.Random } {
+    let cfg = core.server.ServerConfig.default("0.1.0")
+    for _ in 0..iters {
+        let seed_idx = if (corpus.client_wire.len() > 0) { r.range(corpus.client_wire.len()) } else { 0 }
+        let input = if (corpus.client_wire.len() > 0) {
+            mutate_bytes(mut r, corpus.client_wire[seed_idx].view_of(), 4096)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        match (try core.keyfile.decode_openssh_private_key(corpus.keyfile_pem.view_of())) {
+            .Ok(loaded) => {
+                let keys = core.session.ServerHostKeys.single(loaded.into_pair())
+                match (try core.server.ServerConnection.new(cfg, move keys, 1000)) {
+                    .Ok(srv) => {
+                        let out = std.bytes.Bytes.new()
+                        let _s: Option<()> = try srv.start(mut out)
+                        let evs = srv.feed(input.view_of(), 1001, mut out)
+                        // Security invariant: unauthenticated ServerConnection MUST NEVER emit post-auth events.
+                        for i in 0..evs.len() {
+                            match (evs[i].clone()) {
+                                .ChannelOpen { .. }
+                                | .ChannelData { .. }
+                                | .PtyReq { .. }
+                                | .Shell { .. }
+                                | .Exec { .. }
+                                | .Subsystem { .. }
+                                | .GlobalRequest { .. } => {
+                                    if (!srv.is_authenticated()) {
+                                        stats.invariant_failures += 1
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = srv.flush(mut out, 8)
+                        srv.wipe()
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        stats.server_conn_execs += 1
+    }
+}
+
+/// Fuzzes `core.channel.decode_message` and `ChannelManager.on_payload`.
+pub fn fuzz_channel_manager(mut r: FuzzRng, corpus: FuzzCorpus, iters: u64, mut stats: FuzzStats)
+    needs { std.sys.Random }
+{
+    let lim = core.channel.ChannelLimits.default()
+    for i in 0..iters {
+        let seed_idx = if (corpus.channel_msgs.len() > 0) { r.range(corpus.channel_msgs.len()) } else { 0 }
+        let input = if (corpus.channel_msgs.len() > 0) {
+            mutate_bytes(mut r, corpus.channel_msgs[seed_idx].view_of(), 2048)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        let _d: Option<core.channel.ChannelMessage> = try core.channel.decode_message(input.view_of())
+
+        // Exercise live ChannelManager state machine every iteration
+        let mgr_opt: Option<core.channel.ChannelManager> = try core.channel.ChannelManager.new(lim)
+        if (mgr_opt is .Some(mgr)) {
+            if (i % 2 == 0) {
+                let _ch: Option<u32> = try mgr.open_session()
+            }
+            let _evs: Option<Vec<core.channel.ChannelEvent>> = try mgr.on_payload(input.view_of())
+            // Feed a second mutated packet to exercise multi-packet transitions
+            let input2 = if (corpus.channel_msgs.len() > 0) {
+                mutate_bytes(mut r, corpus.channel_msgs[r.range(corpus.channel_msgs.len())].view_of(), 1024)
+            } else {
+                mutate_bytes(mut r, [], 256)
+            }
+            let _evs2: Option<Vec<core.channel.ChannelEvent>> = try mgr.on_payload(input2.view_of())
+            // Invariant: total outbound buffered must never exceed configured cap.
+            if (mgr.total_outbound_buffered() > lim.max_total_outbound) {
+                stats.invariant_failures += 1
+            }
+        }
+        stats.channel_execs += 1
+    }
+}
+
+/// Fuzzes `core.sftp.SftpClient` and `decode_response_body` in both `InitSent` and `Ready` states.
+pub fn fuzz_sftp_client(mut r: FuzzRng, corpus: FuzzCorpus, iters: u64, mut stats: FuzzStats)
+    needs { std.sys.Random }
+{
+    let ver_frame = match (try core.sftp.encode_response(.Version { version: 3 })) {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+    for i in 0..iters {
+        let seed_idx = if (corpus.sftp_resps.len() > 0) { r.range(corpus.sftp_resps.len()) } else { 0 }
+        let input = if (corpus.sftp_resps.len() > 0) {
+            mutate_bytes(mut r, corpus.sftp_resps[seed_idx].view_of(), 4096)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        // Raw body decoder
+        if (input.len() > 4) {
+            let _dec: Option<core.sftp.Response> = try core.sftp.decode_response_body(input.view_of()[4..input.len()])
+        }
+        let cli_opt: Option<core.sftp.SftpClient> = try core.sftp.SftpClient.new(16)
+        if (cli_opt is .Some(cli)) {
+            let _init: Option<Vec<u8>> = try cli.start_init()
+            if (i % 3 != 0 && ver_frame.len() > 0) {
+                // Advance to Ready and register a pending READ (max_len=128) and OPEN
+                let _v: Option<Vec<core.sftp.ClientEvent>> = try cli.feed(ver_frame.view_of())
+                let _o: Option<(u32, Vec<u8>)> = try cli.send_open("/test", core.sftp.SSH_FXF_READ, core.sftp.FileAttrs.empty())
+                let _rd: Option<(u32, Vec<u8>)> = try cli.send_read([1u8, 2u8, 3u8, 4u8], 0, 128)
+            }
+            let evs_opt: Option<Vec<core.sftp.ClientEvent>> = try cli.feed(input.view_of())
+            if (evs_opt is .Some(evs)) {
+                for j in 0..evs.len() {
+                    // Invariant: DATA response emitted for Read must never exceed requested max_len (128).
+                    if (evs[j].clone() is .Response { kind: .Read { max_len }, resp: .Data { data, .. }, .. }) {
+                        if (data.len() > max_len.to_u64()) {
+                            stats.invariant_failures += 1
+                        }
+                    }
+                }
+            }
+        }
+        stats.sftp_client_execs += 1
+    }
+}
+
+/// Fuzzes `core.sftp.SftpServer` and `decode_request_body` in both `AwaitingInit` and `Ready` states.
+pub fn fuzz_sftp_server(mut r: FuzzRng, corpus: FuzzCorpus, iters: u64, mut stats: FuzzStats)
+    needs { std.sys.Random }
+{
+    let init_frame = match (try core.sftp.encode_request(.Init { version: 3 })) {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+    for i in 0..iters {
+        let seed_idx = if (corpus.sftp_reqs.len() > 0) { r.range(corpus.sftp_reqs.len()) } else { 0 }
+        let input = if (corpus.sftp_reqs.len() > 0) {
+            mutate_bytes(mut r, corpus.sftp_reqs[seed_idx].view_of(), 4096)
+        } else {
+            mutate_bytes(mut r, [], 512)
+        }
+        if (input.len() > 4) {
+            let _dec: Option<core.sftp.Request> = try core.sftp.decode_request_body(input.view_of()[4..input.len()])
+        }
+        let srv_opt: Option<core.sftp.SftpServer> = try core.sftp.SftpServer.new(8)
+        if (srv_opt is .Some(srv)) {
+            let out: Vec<u8> = []
+            if (i % 3 != 0 && init_frame.len() > 0) {
+                let _init_evs: Option<Vec<core.sftp.ServerEvent>> = try srv.feed(init_frame.view_of(), mut out)
+                let _fh: Option<Vec<u8>> = try srv.alloc_handle(1, .File)
+                let _dh: Option<Vec<u8>> = try srv.alloc_handle(2, .Dir)
+            }
+            let _evs: Option<Vec<core.sftp.ServerEvent>> = try srv.feed(input.view_of(), mut out)
+            if (srv.open_handle_count() > 8) {
+                stats.invariant_failures += 1
+            }
+        }
+        stats.sftp_server_execs += 1
+    }
+}
+
+/// Fuzzes auxiliary parsers across `core` (KEXINIT, auth, keyfile, trust, agent, banner, config).
+pub fn fuzz_aux_parsers(mut r: FuzzRng, corpus: FuzzCorpus, iters: u64, mut stats: FuzzStats)
+    needs { std.sys.Random }
+{
+    for i in 0..iters {
+        let which = i % 8
+        if (which == 0) {
+            let base = if (corpus.kexinit_payloads.len() > 0) { corpus.kexinit_payloads[r.range(corpus.kexinit_payloads.len())].view_of() } else { [] }
+            let input = mutate_bytes(mut r, base, 2048)
+            let _d: Option<core.kex.KexInit> = try core.kex.decode_kexinit(input.view_of())
+        } else if (which == 1) {
+            let base = if (corpus.auth_payloads.len() > 0) { corpus.auth_payloads[r.range(corpus.auth_payloads.len())].view_of() } else { [] }
+            let input = mutate_bytes(mut r, base, 2048)
+            let _d1: Option<str> = try core.auth.decode_service_request(input.view_of())
+            let _d2: Option<core.auth.ServerAuthReply> = try core.auth.decode_server_auth_reply(input.view_of())
+            let _d3: Option<Option<Vec<core.kex.HostKeyAlg>>> = try core.auth.parse_ext_info_server_sig_algs(input.view_of())
+        } else if (which == 2) {
+            let input = mutate_bytes(mut r, corpus.keyfile_pem.view_of(), 8192)
+            match (try core.keyfile.decode_openssh_private_key(input.view_of())) {
+                .Ok(k) => k.wipe()
+                .Err(_) => {}
+            }
+        } else if (which == 3) {
+            let input = mutate_bytes(mut r, std.bytes.of_str(corpus.pubkey_line), 4096)
+            if ((try input.view_of().to_str()) is .Ok(s)) {
+                let _pk: Option<core.keyfile.LoadedPublicKey> = try core.keyfile.decode_public_key_line(s)
+                let _ak: Option<core.auth.AuthorizedKeysParseResult> = try core.auth.parse_authorized_keys(s)
+            }
+        } else if (which == 4) {
+            let input = mutate_bytes(mut r, corpus.agent_id_resp.view_of(), 2048)
+            let _a1: Option<core.agent.IdentitiesResult> = try core.agent.decode_identities_answer(input.view_of())
+            if (corpus.sample_pk is .Some(pk)) {
+                let _a2: Option<Vec<u8>> = try core.agent.decode_sign_response(pk, [1u8, 2u8, 3u8], input.view_of())
+            }
+        } else if (which == 5) {
+            let sample = std.bytes.of_str("SSH-2.0-OpenSSH_10.7\r\n")
+            let input = mutate_bytes(mut r, sample, 512)
+            let br = core.transport.BannerReader.new(true)
+            let _b: Option<core.transport.BannerStep> = try br.step(input.view_of())
+        } else if (which == 6) {
+            let sample = std.bytes.of_str("[127.0.0.1]:2222 ecdsa-sha2-nistp384 AAAA\n")
+            let input = mutate_bytes(mut r, sample, 2048)
+            if ((try input.view_of().to_str()) is .Ok(s)) {
+                let _t: Option<core.trust.TrustStore> = try core.trust.TrustStore.parse(s)
+            }
+        } else {
+            let sample = std.bytes.of_str("Host demo\n  HostName 127.0.0.1\n  Port 2222\n  Strict yes\n")
+            let input = mutate_bytes(mut r, sample, 2048)
+            if ((try input.view_of().to_str()) is .Ok(s)) {
+                let _c: Option<core.config.Config> = try core.config.Config.parse(s)
+            }
+        }
+        stats.aux_parser_execs += 1
+    }
+}
+
+/// Fuzzes post-auth encrypted packet handling on BOTH client `Session` and authenticated `ServerConnection`.
+pub fn fuzz_postauth_pair(
+    mut r: FuzzRng,
+    corpus: FuzzCorpus,
+    iters: u64,
+    mut stats: FuzzStats,
+) needs { std.sys.Random } {
+    if (iters == 0) {
+        return
+    }
+    let loaded_res = try core.keyfile.decode_openssh_private_key(corpus.keyfile_pem.view_of())
+    let .Ok(loaded) = loaded_res else { return }
+    let keys = core.session.ServerHostKeys.single(loaded.into_pair())
+    let cfg = core.server.ServerConfig.default("0.1.0")
+    let cli_res = try core.session.Session.new_client("0.1.0", core.kex.Policy.default())
+    let .Ok(cli) = cli_res else {
+        keys.wipe()
+        return
+    }
+    defer cli.wipe()
+    let srv_res = try core.server.ServerConnection.new(cfg, move keys, 1000)
+    let .Ok(srv) = srv_res else { return }
+    defer srv.wipe()
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let _s1: Option<()> = try cli.start(mut c2s)
+    let _s2: Option<()> = try srv.start(mut s2c)
+    for _round in 0..8 {
+        if (c2s.len() > 0) {
+            let chunk = c2s.into_vec()
+            c2s = std.bytes.Bytes.new()
+            let _ = srv.feed(chunk.view_of(), 1001, mut s2c)
+            let _ = srv.flush(mut s2c, 16)
+        }
+        if (s2c.len() > 0) {
+            let chunk = s2c.into_vec()
+            s2c = std.bytes.Bytes.new()
+            if ((try cli.feed(chunk.view_of(), mut c2s)) is .Ok(res)) {
+                let need = false
+                for i in 0..res.events.len() {
+                    if (res.events[i].clone() is .HostKeyVerify { .. }) {
+                        need = true
+                    }
+                }
+                if (need) {
+                    let _a: Option<()> = try cli.approve_host_key(mut c2s)
+                    if (res.consumed < chunk.len()) {
+                        let _r2: Option<core.session.FeedResult> = try cli.feed(chunk.view_of()[res.consumed..chunk.len()], mut c2s)
+                    }
+                }
+            }
+        }
+        if (cli.is_established() && srv.phase() == .WaitServiceRequest && c2s.len() == 0 && s2c.len() == 0) {
+            break
+        }
+    }
+    if (!cli.is_established()) {
+        return
+    }
+
+    // Complete ssh-userauth with a throwaway P-384 user key
+    let uk_res = try core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)
+    let .Ok(uk) = uk_res else { return }
+    defer uk.wipe()
+    let ublob_res = try uk.public_key_blob()
+    let .Ok(ublob) = ublob_res else { return }
+    let upk_res = try core.kex.decode_host_public_key(uk.alg(), ublob.view_of())
+    let .Ok(upk) = upk_res else { return }
+
+    if ((try core.auth.encode_service_request(core.auth.SERVICE_USERAUTH)) is .Ok(svc_req)) {
+        let _sp: Option<()> = try cli.send_payload(svc_req.view_of(), mut c2s)
+        let _ = srv.feed(c2s.view_of(), 1002, mut s2c)
+        let _ = srv.flush(mut s2c, 8)
+        c2s.clear()
+        let _f1: Option<core.session.FeedResult> = try cli.feed(s2c.view_of(), mut c2s)
+        s2c.clear()
+    }
+    let sid = cli.session_id()
+    if (sid.len() == 0) { return }
+    if ((try core.auth.build_publickey_sig_data(sid, "fuzz", core.auth.SERVICE_CONNECTION, uk.alg(), ublob.view_of())) is .Ok(sig_data)) {
+        if ((try uk.sign(sig_data.view_of())) is .Ok(sig)) {
+            if ((try core.auth.encode_publickey_auth("fuzz", core.auth.SERVICE_CONNECTION, upk, sig.view_of())) is .Ok(auth_pkt)) {
+                let _sp2: Option<()> = try cli.send_payload(auth_pkt.view_of(), mut c2s)
+                let evs = srv.feed(c2s.view_of(), 1003, mut s2c)
+                c2s.clear()
+                for i in 0..evs.len() {
+                    if (evs[i].clone() is .AuthCheck { req_id, .. }) {
+                        let _da: Option<()> = try srv.decide_auth(req_id, true, mut s2c)
+                    }
+                }
+                let _ = srv.flush(mut s2c, 8)
+                let _f2: Option<core.session.FeedResult> = try cli.feed(s2c.view_of(), mut c2s)
+                s2c.clear()
+            }
+        }
+    }
+    if (!srv.is_authenticated()) {
+        return
+    }
+
+    // Now send mutated post-auth encrypted payloads into the authenticated ServerConnection
+    // (re-using the live encrypted channel until either side closes, then counting each packet).
+    for _ in 0..iters {
+        if (srv.is_closed() || cli.phase() == .Closed) {
+            break
+        }
+        let seed = if (corpus.channel_msgs.len() > 0) {
+            corpus.channel_msgs[r.range(corpus.channel_msgs.len())].view_of()
+        } else {
+            []
+        }
+        let mutated = mutate_bytes(mut r, seed, 1024)
+        if (mutated.len() > 0) {
+            let _sp: Option<()> = try cli.send_payload(mutated.view_of(), mut c2s)
+            if (c2s.len() > 0) {
+                let evs = srv.feed(c2s.view_of(), 1004, mut s2c)
+                c2s.clear()
+                // Deny any pending decisions cleanly so state machine stays bounded
+                srv.deny_all_pending(mut s2c)
+                let _ = srv.flush(mut s2c, 8)
+                if (s2c.len() > 0) {
+                    let _fc: Option<core.session.FeedResult> = try cli.feed(s2c.view_of(), mut c2s)
+                    s2c.clear()
+                }
+                let _ = evs.len()
+            }
+        }
+        stats.postauth_execs += 1
+    }
+}
+
+/// Runs one batch across all 8 fuzz targets.
+pub fn run_fuzz_batch(
+    mut r: FuzzRng,
+    corpus: FuzzCorpus,
+    rounds_per_target: u64,
+    mut stats: FuzzStats,
+) needs { std.sys.Random } {
+    fuzz_client_session(mut r, corpus, rounds_per_target, mut stats)
+    fuzz_server_session(mut r, corpus, rounds_per_target, mut stats)
+    fuzz_server_connection(mut r, corpus, rounds_per_target, mut stats)
+    fuzz_postauth_pair(mut r, corpus, rounds_per_target, mut stats)
+    fuzz_channel_manager(mut r, corpus, rounds_per_target * 2, mut stats)
+    fuzz_sftp_client(mut r, corpus, rounds_per_target * 2, mut stats)
+    fuzz_sftp_server(mut r, corpus, rounds_per_target * 2, mut stats)
+    fuzz_aux_parsers(mut r, corpus, rounds_per_target * 4, mut stats)
+}

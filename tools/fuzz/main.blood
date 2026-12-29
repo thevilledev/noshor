@@ -1,0 +1,107 @@
+/// Repeatable CLI mutation fuzzer for `noshor` sans-I/O SSH and SFTP state machines.
+///
+/// Usage:
+///   fuzz [--seconds N] [--batch N] [--seed N]
+///
+/// Defaults to `--seconds 60 --batch 250 --seed 0x5eedcafe`.
+/// For a 24-hour soak, pass `--seconds 86400`.
+namespace fuzz
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if (s.is_empty() || s.len() > 20) {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 0x30 || b > 0x39) {
+            return .None
+        }
+        val = val * 10 + (b - 0x30).to_u64()
+    }
+    .Some(val)
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let args = std.os.args()
+    let duration_secs: u64 = 60
+    let batch_rounds: u64 = 250
+    let seed: u64 = 0x5eed_cafe_1234_5678u64
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--seconds" && i + 1 < args.len()) {
+            if (parse_u64(args[i + 1]) is .Some(v)) {
+                duration_secs = v
+            }
+            i += 2
+        } else if (a == "--batch" && i + 1 < args.len()) {
+            if (parse_u64(args[i + 1]) is .Some(v)) {
+                if (v > 0) {
+                    batch_rounds = v
+                }
+            }
+            i += 2
+        } else if (a == "--seed" && i + 1 < args.len()) {
+            if (parse_u64(args[i + 1]) is .Some(v)) {
+                seed = v
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let corpus = core.fuzz.FuzzCorpus.generate()
+    let rng = core.fuzz.FuzzRng.new(seed)
+    let stats = core.fuzz.FuzzStats.new()
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + duration_secs * 1_000_000_000u64
+
+    std.sys.Stdio.write_out(std.bytes.of_str(
+        "noshor mutation fuzzer: seed=$seed duration=${duration_secs}s batch=$batch_rounds\n"
+    ))?
+
+    let batches: u64 = 0
+    while (true) {
+        core.fuzz.run_fuzz_batch(mut rng, corpus, batch_rounds, mut stats)
+        batches += 1
+        let now_ns = std.sys.Clock.now()
+        if (stats.invariant_failures > 0 || now_ns >= deadline_ns) {
+            break
+        }
+    }
+
+    let end_ns = std.sys.Clock.now()
+    let elapsed_ms = if (end_ns > start_ns) { (end_ns - start_ns) / 1_000_000u64 } else { 1 }
+    let total = stats.total_execs()
+    let execs_per_sec = (total * 1000u64) / if (elapsed_ms == 0) { 1 } else { elapsed_ms }
+
+    let report = """
+=== noshor mutation fuzzing summary ===
+elapsed_ms:           $elapsed_ms
+batches:              $batches
+total_execs:          $total
+execs_per_sec:        $execs_per_sec
+invariant_failures:   ${stats.invariant_failures}
+  client_session:     ${stats.client_session_execs}
+  server_session:     ${stats.server_session_execs}
+  server_connection:  ${stats.server_conn_execs}
+  postauth_encrypted: ${stats.postauth_execs}
+  channel_manager:    ${stats.channel_execs}
+  sftp_client:        ${stats.sftp_client_execs}
+  sftp_server:        ${stats.sftp_server_execs}
+  aux_parsers:        ${stats.aux_parser_execs}
+"""
+    std.sys.Stdio.write_out(std.bytes.of_str(report))?
+
+    if (stats.invariant_failures > 0) {
+        return 1
+    }
+    0
+}
