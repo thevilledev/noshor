@@ -109,13 +109,18 @@ jobs:
       - name: Publish GitHub release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz* --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            args=(--verify-tag --generate-notes --repo "$GITHUB_REPOSITORY")
-            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              args+=(--prerelease)
+          prerelease=false
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=true
+          fi
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz* --clobber
+            if [[ "$draft" == true ]]; then
+              gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease="$prerelease"
             fi
-            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz* "${args[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz* \
+              --verify-tag --generate-notes --prerelease="$prerelease"
           fi

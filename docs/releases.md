@@ -40,6 +40,6 @@ docker run --rm noshor:local version
 
 Run **Actions → Release → Run workflow** for a build-only rehearsal. Pull requests changing release packaging also run the native builds and container smoke tests without publishing.
 
-Push a new `vMAJOR.MINOR.PATCH` tag to publish after both builds pass. The workflow creates a GitHub release or updates its assets, and pushes the matching GHCR tag. A suffix such as `-rc2` marks a prerelease and leaves `latest` unchanged. Only stable tags update `latest`.
+Push a new `vMAJOR.MINOR.PATCH` tag to publish after both builds pass. The workflow creates a GitHub release or updates its assets, and pushes the matching GHCR tag. **A matching draft is published** after the assets upload. A suffix such as `-rc2` marks a prerelease and leaves `latest` unchanged. Only stable tags update `latest`.
 
 The publishing job uses `GITHUB_TOKEN` with `contents: write` and `packages: write`. After the first push, check the package visibility in GitHub Packages; new packages default to private.
