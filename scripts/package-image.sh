@@ -17,8 +17,9 @@ echo dash > "$root/packages"
 ldd noshor-bin /bin/dash | awk '$2 == "=>" {print $3} $1 ~ /^\// && NF > 1 {print $1}' |
     sort -u | while read -r lib; do
         install -Dm755 "$lib" "$root$lib"
-        # On merged-/usr systems dpkg may record /lib/... as /usr/lib/...
-        owner=$(dpkg-query -S "$lib" 2>/dev/null || dpkg-query -S "/usr$lib")
+        # On merged-/usr systems the loader's /lib path can be a dpkg diversion.
+        canonical=$(realpath "$lib")
+        owner=$(dpkg-query -S "$canonical" 2>/dev/null || dpkg-query -S "$lib")
         echo "${owner%%: *}" >> "$root/packages"
     done
 
