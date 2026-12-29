@@ -39,10 +39,42 @@ scripts/scan-image.sh noshor:local
 
 CI runs Grype on the local image for pull requests and pushes to `main`, and on both native release builds before uploading artifacts. The scratch image carries Ubuntu release information and dpkg records for the shell and runtime libraries. The scan fails on High or Critical findings or if Grype misses `dash` or `libc6`. This covers Ubuntu package advisories. Grype does not identify the compiled Blood dependencies inside `noshor`.
 
+## Verify a container release
+
+For tags with `noshor-linux-*.spdx.json` assets, the release workflow signs the
+multi-platform index's build provenance and a separate SPDX 2.3 software bill of
+materials (SBOM) for each platform manifest. The SBOM covers Ubuntu runtime
+packages, not the Blood dependencies compiled into the binary. Older images
+such as `v0.1.0-rc2` lack these signatures.
+
+Set `TAG` and `ARCH` as above. With Docker Buildx, `jq` and an authenticated
+GitHub CLI, verify the index first, then select the platform from that exact index.
+
+```sh
+set -eu
+repo=thevilledev/noshor
+image="ghcr.io/$repo"
+index=$(docker buildx imagetools inspect "$image:$TAG" --format '{{.Manifest.Digest}}')
+verify() {
+  gh attestation verify "oci://$image@$1" --repo "$repo" --bundle-from-oci \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$TAG" --predicate-type "$2"
+}
+verify "$index" https://slsa.dev/provenance/v1
+manifest=$(docker buildx imagetools inspect "$image@$index" --raw |
+  jq -er --arg arch "$ARCH" '.manifests[] |
+    select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+verify "$manifest" https://spdx.dev/Document/v2.3
+docker run --rm --read-only "$image@$manifest" version
+```
+
+The downloadable JSON is a copy of the image inventory. To inspect both
+platforms directly, run `docker buildx imagetools inspect "$image@$index" --format '{{json .SBOM}}' | jq`.
+
 ## Publish a release
 
-Run **Actions → Release → Run workflow** for a build-only rehearsal. Pull requests changing release packaging also run the native builds and container smoke tests without publishing.
+Run **Actions → Release → Run workflow** for a build-only rehearsal. Pull requests changing release packaging also run the native builds, container smoke tests and BuildKit provenance and SBOM checks without signing or publishing.
 
 Push a new `vMAJOR.MINOR.PATCH` tag to publish after both builds pass. The workflow creates a GitHub release or updates its assets, and pushes the matching GHCR tag. **A matching draft is published** after the assets upload. A suffix such as `-rc2` marks a prerelease and leaves `latest` unchanged. Only stable tags update `latest`.
 
-The publishing job uses `GITHUB_TOKEN` with `contents: write` and `packages: write`. After the first push, check the package visibility in GitHub Packages; new packages default to private.
+Only the tag publishing job gets write access to contents, packages, attestations and the OIDC token. It pushes the signed attestations to GHCR and records them on GitHub. After the first push, check package visibility in GitHub Packages; new packages default to private.
