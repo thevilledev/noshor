@@ -148,7 +148,8 @@ pub fn main() -> u8
             return 2
         }
     }
-    let hk_bundle = server.HostKeyBundle.single_pem(std.crypto.Secret.new<Vec<u8>>(hk_raw.view_of().to_vec())) catch {
+    let hk_secret = std.crypto.Secret.new<Vec<u8>>(hk_raw.into_vec())
+    let hk_bundle = server.HostKeyBundle.single_pem(move hk_secret) catch {
         e => {
             std.sys.Stdio.eprintln("turmur_example: invalid host key: $e")
             return 2

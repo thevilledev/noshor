@@ -1174,6 +1174,10 @@ priv fn ServerConnection.pop_next_outbound(mut c: ServerConnection) -> Option<Ve
             } else {
                 c.total_outbound_bytes = 0
             }
+            if (st.pending_close) {
+                st.close_requested_at_secs = .Some(c.last_now_secs)
+            }
+            c.last_activity_secs = c.last_now_secs
             c.channels.insert(id, move st)
             return .Some(move pkt)
         }

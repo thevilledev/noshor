@@ -42,12 +42,27 @@ fi
 
 USER_NAME="$(id -un)"
 WORKDIR="$(mktemp -d /tmp/noshor-interop.XXXXXX)"
-PIDS=()
+PIDFILE="$WORKDIR/pids.txt"
+: > "$PIDFILE"
+
+register_pid() {
+    echo "$1" >> "$PIDFILE"
+}
+
+unregister_pid() {
+    local target="$1"
+    if [[ -f "$PIDFILE" ]]; then
+        grep -Fxv -- "$target" "$PIDFILE" > "$PIDFILE.tmp" 2>/dev/null || true
+        mv "$PIDFILE.tmp" "$PIDFILE"
+    fi
+}
 
 cleanup() {
-    for pid in "${PIDS[@]:-}"; do
-        kill "$pid" 2>/dev/null || true
-    done
+    if [[ -f "$PIDFILE" ]]; then
+        while IFS= read -r pid; do
+            [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+        done < "$PIDFILE"
+    fi
     wait 2>/dev/null || true
     rm -rf "$WORKDIR"
 }
@@ -101,6 +116,7 @@ stop_pid() {
     local pid="$1"
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    unregister_pid "$pid"
 }
 
 start_openssh_sshd() {
@@ -109,7 +125,7 @@ start_openssh_sshd() {
     local log="$3"
     "$OSSH_SSHD" -D -e -f "$cfg" >"$log" 2>&1 &
     local pid=$!
-    PIDS+=("$pid")
+    register_pid "$pid"
     if ! wait_for_port "$port"; then
         echo "ERROR: OpenSSH sshd failed to listen on $port" >&2
         cat "$log" >&2 || true
@@ -124,7 +140,7 @@ start_noshor_serve() {
     shift 2
     "$NOSHOR_BIN" serve --listen 127.0.0.1 -p "$port" "$@" >"$log" 2>&1 &
     local pid=$!
-    PIDS+=("$pid")
+    register_pid "$pid"
     if ! wait_for_port "$port"; then
         echo "ERROR: noshor serve failed to listen on $port" >&2
         cat "$log" >&2 || true
@@ -317,7 +333,7 @@ EOF
         AGENT_SOCK="$WORKDIR/agent.sock"
         "$OSSH_AGENT" -D -a "$AGENT_SOCK" >"$WORKDIR/agent.log" 2>&1 &
         AGENT_PID=$!
-        PIDS+=("$AGENT_PID")
+        register_pid "$AGENT_PID"
         sleep 0.3
         SSH_AUTH_SOCK="$AGENT_SOCK" "$OSSH_ADD" "$WORKDIR/keys/user_mldsa" >/dev/null 2>&1
         OUT_AG="$(SSH_AUTH_SOCK="$AGENT_SOCK" "$NOSHOR_BIN" -p "$PORT" --trust-file "$TRUST_FILE" --agent "${USER_NAME}@127.0.0.1" "echo agent-mldsa-ok")"
@@ -714,7 +730,7 @@ PidFile $WORKDIR/sshd_legacy.pid
 EOF
     "$LEGACY_SSHD" -D -e -f "$WORKDIR/sshd_legacy.cfg" >"$WORKDIR/sshd_legacy.log" 2>&1 &
     LEG_PID=$!
-    PIDS+=("$LEG_PID")
+    register_pid "$LEG_PID"
     if wait_for_port "$PORT"; then
         expect_noshor_refusal "legacy OpenSSH < 9.9 ($("$LEGACY_SSH" -V 2>&1 | awk '{print $1}'))" "$PORT" "no shared key exchange|ML-KEM|strict key exchange"
     else
