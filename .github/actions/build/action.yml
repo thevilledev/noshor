@@ -3,11 +3,11 @@ description: Verify the Linux toolchain, run the tests and check the release bin
 runs:
   using: composite
   steps:
-    - name: Install Clang
+    - name: Install Clang and update the image runtime packages
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang
+        sudo apt-get install -y clang dash libc6
 
     - name: Install Blood 0.0.25 (checksum verified)
       shell: bash
