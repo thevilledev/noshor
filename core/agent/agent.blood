@@ -1,0 +1,232 @@
+/// Sans-I/O SSH Agent client wire protocol (RFC 9987 §3–§4; `docs/spec.md` §8, §9 AGENT-1..3).
+///
+/// Supports ONLY `SSH_AGENTC_REQUEST_IDENTITIES` (11) -> `SSH_AGENT_IDENTITIES_ANSWER` (12)
+/// and `SSH_AGENTC_SIGN_REQUEST` (13) -> `SSH_AGENT_SIGN_RESPONSE` (14) for
+/// `ssh-mldsa87-p384` and `ecdsa-sha2-nistp384`.
+///
+/// Never forwards the agent and treats every byte from the agent as untrusted input.
+namespace core.agent
+
+/// RFC 9987 §5.1 message type numbers.
+pub const SSH_AGENT_FAILURE: u8 = 5
+pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11
+pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12
+pub const SSH_AGENTC_SIGN_REQUEST: u8 = 13
+pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14
+
+/// Hard upper bound on a single agent response frame payload before allocating (`AGENT-3`).
+pub const MAX_AGENT_MSG_LEN: u64 = 262_144
+
+/// Hard upper bound on identities returned in `SSH_AGENT_IDENTITIES_ANSWER` (`AGENT-3`).
+pub const MAX_AGENT_IDENTITIES: u64 = 1_024
+
+/// Hard upper bound on a single key blob in an agent response (unapproved keys may be larger than 2717B).
+pub const MAX_AGENT_KEY_BLOB_LEN: u64 = 16_384
+
+/// Hard upper bound on a key comment in an agent response.
+pub const MAX_AGENT_COMMENT_LEN: u64 = 1_024
+
+/// Hard upper bound on data passed to `SSH_AGENTC_SIGN_REQUEST`.
+pub const MAX_AGENT_SIGN_DATA_LEN: u64 = 65_536
+
+/// Hard upper bound on a signature returned by `SSH_AGENT_SIGN_RESPONSE`.
+pub const MAX_AGENT_SIG_LEN: u64 = 8_192
+
+/// Errors produced by the sans-I/O SSH agent wire protocol.
+@derive(Copy, Eq, Show)
+pub enum AgentError {
+    EmptyMessage
+    MessageTooLarge
+    TooManyIdentities
+    AgentFailure
+    UnexpectedMessageType { msg_type: u8 }
+    MalformedKeyBlob
+    InvalidSignature
+    WireError { err: core.wire.Error }
+}
+
+/// One validated approved identity returned by `ssh-agent`.
+@derive(Eq)
+pub struct AgentIdentity {
+    pub key: core.kex.HostPublicKey
+    pub comment: str
+}
+
+/// Returns a control-character-sanitized comment for safe display (`SEC-5`).
+pub fn AgentIdentity.safe_comment(id: AgentIdentity) -> str {
+    core.transport.sanitize_peer_text(id.comment)
+}
+
+/// Decoded result of `SSH_AGENT_IDENTITIES_ANSWER`: approved keys plus count of ignored keys.
+@derive(Eq)
+pub struct IdentitiesResult {
+    pub keys: Vec<AgentIdentity>
+    pub skipped_unsupported: u64
+}
+
+/// Validates the 4-byte big-endian frame length prefix before allocating a receive buffer (`AGENT-3`).
+pub fn validate_frame_len(len: u32) -> u64 fails { AgentError } {
+    let n = len.to_u64()
+    if (n == 0) {
+        fail .EmptyMessage
+    }
+    if (n > MAX_AGENT_MSG_LEN) {
+        fail .MessageTooLarge
+    }
+    n
+}
+
+/// Decodes a 4-byte big-endian frame length header and validates it against `MAX_AGENT_MSG_LEN`.
+pub fn decode_frame_header(hdr: [u8]) -> u64 fails { AgentError } {
+    if (hdr.len() != 4) {
+        fail .EmptyMessage
+    }
+    let c = core.wire.Cursor.new()
+    let len = c.read_u32(hdr) catch {
+        e => fail .WireError { err: e }
+    }
+    validate_frame_len(len)?
+}
+
+/// Encodes a framed `SSH_AGENTC_REQUEST_IDENTITIES` (11) message (`RFC 9987` §3.2).
+pub fn encode_request_identities() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    core.wire.write_u32(mut out, 1)
+    core.wire.write_byte(mut out, SSH_AGENTC_REQUEST_IDENTITIES)
+    out.into_vec()
+}
+
+/// Decodes an `SSH_AGENT_IDENTITIES_ANSWER` (12) payload (`RFC 9987` §3.2; `AGENT-1..3`).
+///
+/// Unsupported key types returned by the agent are ignored without failing (`AGENT-2`),
+/// while malformed blobs claiming an approved key type (`ssh-mldsa87-p384` or `ecdsa-sha2-nistp384`)
+/// fail with `MalformedKeyBlob`.
+pub fn decode_identities_answer(payload: [u8]) -> IdentitiesResult fails { AgentError } {
+    if (payload.len() == 0) {
+        fail .EmptyMessage
+    }
+    if (payload.len() > MAX_AGENT_MSG_LEN) {
+        fail .MessageTooLarge
+    }
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype == SSH_AGENT_FAILURE) {
+        fail .AgentFailure
+    }
+    if (mtype != SSH_AGENT_IDENTITIES_ANSWER) {
+        fail .UnexpectedMessageType { msg_type: mtype }
+    }
+    let nkeys = c.read_u32(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    let count = nkeys.to_u64()
+    if (count > MAX_AGENT_IDENTITIES) {
+        fail .TooManyIdentities
+    }
+
+    let keys: Vec<AgentIdentity> = []
+    let skipped: u64 = 0
+    for _i in 0..count {
+        let blob = c.read_string_slice(payload, MAX_AGENT_KEY_BLOB_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        let comment = c.read_string_utf8(payload, MAX_AGENT_COMMENT_LEN) catch {
+            e => fail .WireError { err: e }
+        }
+        // Peek key type name from blob; ignore unsupported types cleanly (AGENT-2).
+        let kc = core.wire.Cursor.new()
+        let key_type = match (try kc.read_string_utf8(blob, core.wire.MAX_NAME_LEN)) {
+            .Ok(kt) => kt
+            .Err(_) => {
+                skipped += 1
+                continue
+            }
+        }
+        match (core.kex.HostKeyAlg.from_wire_name(key_type)) {
+            .Some(alg) => {
+                let pk = core.kex.decode_host_public_key(alg, blob) catch {
+                    _ => fail .MalformedKeyBlob
+                }
+                keys.push(AgentIdentity {
+                    key: move pk
+                    comment: move comment
+                })
+            }
+            .None => {
+                skipped += 1
+            }
+        }
+    }
+    c.finish(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    IdentitiesResult {
+        keys: move keys
+        skipped_unsupported: skipped
+    }
+}
+
+/// Encodes a framed `SSH_AGENTC_SIGN_REQUEST` (13) with `flags = 0` (`RFC 9987` §3.6; `AGENT-2`).
+pub fn encode_sign_request(pk: core.kex.HostPublicKey, data: [u8]) -> Vec<u8> fails { AgentError } {
+    if (data.len() > MAX_AGENT_SIGN_DATA_LEN) {
+        fail .MessageTooLarge
+    }
+    let body = std.bytes.Bytes.with_capacity(1 + 4 + pk.blob.len() + 4 + data.len() + 4)
+    core.wire.write_byte(mut body, SSH_AGENTC_SIGN_REQUEST)
+    core.wire.write_string_bytes(mut body, pk.blob.view_of()) catch {
+        e => fail .WireError { err: e }
+    }
+    core.wire.write_string_bytes(mut body, data) catch {
+        e => fail .WireError { err: e }
+    }
+    // `flags = 0` for both `ssh-mldsa87-p384` and `ecdsa-sha2-nistp384` (AGENT-2, docs/spec.md §8).
+    core.wire.write_u32(mut body, 0)
+    let body_vec = body.into_vec()
+    if (body_vec.len() > MAX_AGENT_MSG_LEN) {
+        fail .MessageTooLarge
+    }
+
+    let framed = std.bytes.Bytes.with_capacity(4 + body_vec.len())
+    core.wire.write_u32(mut framed, body_vec.len().to_u32())
+    framed.push_bytes(body_vec.view_of())
+    framed.into_vec()
+}
+
+/// Decodes an `SSH_AGENT_SIGN_RESPONSE` (14) payload and verifies the returned signature
+/// against `pk` and `data` so an untrusted agent cannot produce invalid or wrong-algorithm signatures
+/// (`RFC 9987` §3.6; `AGENT-1..3`).
+pub fn decode_sign_response(
+    pk: core.kex.HostPublicKey,
+    data: [u8],
+    payload: [u8],
+) -> Vec<u8> fails { AgentError } {
+    if (payload.len() == 0) {
+        fail .EmptyMessage
+    }
+    if (payload.len() > MAX_AGENT_MSG_LEN) {
+        fail .MessageTooLarge
+    }
+    let c = core.wire.Cursor.new()
+    let mtype = c.read_byte(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    if (mtype == SSH_AGENT_FAILURE) {
+        fail .AgentFailure
+    }
+    if (mtype != SSH_AGENT_SIGN_RESPONSE) {
+        fail .UnexpectedMessageType { msg_type: mtype }
+    }
+    let sig = c.read_string_bytes(payload, MAX_AGENT_SIG_LEN) catch {
+        e => fail .WireError { err: e }
+    }
+    c.finish(payload) catch {
+        e => fail .WireError { err: e }
+    }
+    // Agent is untrusted input: verify signature locally before trusting it.
+    pk.verify(data, sig.view_of()) catch {
+        _ => fail .InvalidSignature
+    }
+    sig
+}

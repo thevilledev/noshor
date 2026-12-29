@@ -4,7 +4,7 @@ pub const VERSION: str = "0.1.0"
 
 /// Entry point for the noshor SSH client, server, and key tool.
 pub fn main() -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let args = std.os.args()
@@ -19,15 +19,24 @@ pub fn main() -> u8
     }
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         std.sys.Stdio.write_out(std.bytes.of_str(
-            "usage: noshor <command> [options]\n\ncommands:\n  probe [--strict] [--json] [-p PORT] HOST   probe SSH server algorithms and host key\n  version                                    print version\n"
+            "usage: noshor <command> [options]\n\ncommands:\n  key <new|show|check> ...                   manage ssh-mldsa87-p384 / ecdsa-sha2-nistp384 keys\n  trust <add|import|list|rm> ...             manage host key trust store\n  login ... (-i KEY | --agent) USER@HOST     verify public-key login against an SSH server\n  probe [--strict] [--json] [-p PORT] HOST   probe SSH server algorithms and host key\n  version                                    print version\n"
         ))?
         return 0
     }
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if (cmd == "key") {
+        return run_key_cmd(rest.view_of())?
+    }
+    if (cmd == "trust") {
+        return run_trust_cmd(rest.view_of())?
+    }
+    if (cmd == "login") {
+        return run_login_cmd(rest.view_of())?
+    }
     if (cmd == "probe") {
-        let rest: Vec<str> = []
-        for i in 1..args.len() {
-            rest.push(args[i].clone())
-        }
         if (rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h")) {
             std.sys.Stdio.write_out(std.bytes.of_str(
                 "usage: noshor probe [--strict] [--json] [-p PORT | --port PORT] HOST[:PORT]\n"

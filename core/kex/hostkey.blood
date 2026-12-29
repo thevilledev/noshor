@@ -179,6 +179,46 @@ pub fn HostKeyPair.sign(kp: HostKeyPair, exchange_hash: [u8]) -> Vec<u8> needs {
     }
 }
 
+/// Constructs a `HostKeyPair` from a validated `composite.PrivateKey`.
+pub fn HostKeyPair.from_composite(move sk: composite.PrivateKey) -> HostKeyPair {
+    .Mldsa87P384 { sk: move sk }
+}
+
+/// Constructs a `HostKeyPair` from a validated `p384.PrivateKey` and its 97-byte uncompressed public point.
+pub fn HostKeyPair.from_p384(move sk: p384.PrivateKey, point: [u8; 97]) -> HostKeyPair {
+    .EcdsaNistp384 { sk: move sk, point: point }
+}
+
+/// Encodes the OpenSSH `PROTOCOL.key` §3 inner key fields (`key_type || pub... || priv...`)
+/// into a `std.crypto.Secret<Vec<u8>>` for `core.keyfile`.
+pub fn HostKeyPair.encode_openssh_inner(kp: HostKeyPair) -> std.crypto.Secret<Vec<u8>> fails { HostKeyError } {
+    match (kp) {
+        .Mldsa87P384 { sk } => {
+            sk.encode_agent_record() catch {
+                _ => fail .BadPublicKey
+            }
+        }
+        .EcdsaNistp384 { sk, point } => {
+            let out = std.bytes.Bytes.with_capacity(200)
+            let ok = try {
+                core.wire.write_string_str(mut out, KEY_ECDSA_NISTP384)?
+                core.wire.write_string_str(mut out, p384.SSH_CURVE_NAME)?
+                core.wire.write_string_bytes(mut out, point)?
+            }
+            if (ok.is_err()) {
+                fail .BadPublicKey
+            }
+            let mpint_secret = p384.encode_mpint_private_key(sk) catch {
+                _ => fail .BadPublicKey
+            }
+            defer mpint_secret.wipe()
+            out.push_bytes(mpint_secret.expose_bytes())
+            let vec = out.into_vec()
+            std.crypto.Secret.new(move vec)
+        }
+    }
+}
+
 /// Wipes private key material and consumes the linear `HostKeyPair`.
 pub fn HostKeyPair.wipe(move kp: HostKeyPair) {
     match (move kp) {

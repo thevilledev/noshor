@@ -1,0 +1,254 @@
+namespace core.auth
+
+test "publickey signature is bound to session_id, user, service, and algorithm" {
+    provide { std.sys.Random.Live } {
+        let algs: [core.kex.HostKeyAlg; 2] = [.SshMldsa87P384, .EcdsaSha2Nistp384]
+        for ai in 0..2 {
+            let alg = algs[ai]
+            let kp = core.kex.HostKeyPair.generate(alg)?
+            defer kp.wipe()
+            let pk = core.kex.decode_host_public_key(alg, kp.public_key_blob()?.view_of())?
+
+            let sid1 = std.bytes.of_str("session-id-number-one-32-bytes!!")
+            let sid2 = std.bytes.of_str("session-id-number-two-32-bytes!!")
+            let sig_data = build_publickey_sig_data(sid1, "alice", SERVICE_CONNECTION, alg, pk.blob.view_of())?
+            let sig = kp.sign(sig_data.view_of())?
+
+            // 1. Valid verification succeeds.
+            verify_publickey_signature(sid1, "alice", SERVICE_CONNECTION, pk, sig.view_of())?
+
+            // 2. Different session_id is refused.
+            assert (try verify_publickey_signature(sid2, "alice", SERVICE_CONNECTION, pk, sig.view_of())).is_err()
+
+            // 3. Different username is refused.
+            assert (try verify_publickey_signature(sid1, "bob", SERVICE_CONNECTION, pk, sig.view_of())).is_err()
+
+            // 4. Different service is refused.
+            assert (try verify_publickey_signature(sid1, "alice", "ssh-other", pk, sig.view_of())).is_err()
+
+            // 5. Signature with tampered outer algorithm name is refused.
+            let bad_sig = std.bytes.Bytes.new()
+            let other_name = if (alg == .SshMldsa87P384) { "ecdsa-sha2-nistp384" } else { "ssh-mldsa87-p384" }
+            core.wire.write_string_str(mut bad_sig, other_name)?
+            core.wire.write_string_bytes(mut bad_sig, sig.view_of())?
+            assert (try verify_publickey_signature(sid1, "alice", SERVICE_CONNECTION, pk, bad_sig.view_of())).is_err()
+        }
+    }
+}
+
+test "authorized_keys rejects unknown options and unsupported key types" {
+    provide { std.sys.Random.Live } {
+        let kp_pq = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_pq.wipe()
+        let kp_cl = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp_cl.wipe()
+        let b64_pq = std.enc.base64_str(kp_pq.public_key_blob()?.view_of(), .Standard)
+        let b64_cl = std.enc.base64_str(kp_cl.public_key_blob()?.view_of(), .Standard)
+
+        let text = "# comment\n"
+        text.push("ssh-mldsa87-p384 $b64_pq alice@pq\n")
+        text.push("restrict,no-port-forwarding,command=\"/bin/true\" ecdsa-sha2-nistp384 $b64_cl bob@cl\n")
+        text.push("from=\"127.0.0.1\" ssh-mldsa87-p384 $b64_pq rejected-unknown-opt\n")
+        text.push("restrict,unknown-flag ssh-mldsa87-p384 $b64_pq rejected-unknown-flag\n")
+        text.push("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA rejected-ed25519\n")
+
+        let res = parse_authorized_keys(text)?
+        assert res.keys.len() == 2
+        assert res.keys[0].key.alg == .SshMldsa87P384
+        assert res.keys[0].comment == "alice@pq"
+        assert res.keys[1].key.alg == .EcdsaSha2Nistp384
+        assert res.keys[1].options.restrict == true
+        assert res.keys[1].options.no_port_forwarding == true
+        assert res.keys[1].options.command == .Some("/bin/true")
+
+        // Unknown options and unsupported key types MUST be rejected, never accepted without options.
+        assert res.rejected.len() == 3
+        assert res.rejected[0].line_number == 4
+        assert res.rejected[0].reason.contains("from")
+        assert res.rejected[1].line_number == 5
+        assert res.rejected[1].reason.contains("unknown-flag")
+        assert res.rejected[2].line_number == 6
+        assert res.rejected[2].reason.contains("ssh-ed25519")
+    }
+}
+
+test "ServerAuth gives identical failure for unknown user and wrong key and enforces limits" {
+    provide { std.sys.Random.Live } {
+        let kp_good = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_good.wipe()
+        let kp_wrong = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_wrong.wipe()
+        let pk_good = core.kex.decode_host_public_key(.SshMldsa87P384, kp_good.public_key_blob()?.view_of())?
+        let pk_wrong = core.kex.decode_host_public_key(.SshMldsa87P384, kp_wrong.public_key_blob()?.view_of())?
+
+        let sid = std.bytes.of_str("server-auth-test-session-id-32!!")
+        let cfg = ServerAuthConfig {
+            policy: core.kex.Policy.default()
+            max_attempts: 3
+            timeout_secs: 60
+        }
+        let sa = ServerAuth.new(sid, cfg, 1000)?
+        let user_keys: Vec<AuthorizedKey> = [AuthorizedKey {
+            key: pk_good.clone()
+            options: AuthorizedKeyOptions.default()
+            comment: "alice"
+        }]
+        sa.set_user_keys("alice", move user_keys)
+
+        // 1. Service negotiation.
+        let sreq = encode_service_request(SERVICE_USERAUTH)?
+        let sact = sa.handle_payload(sreq.view_of(), 1001)
+        match (sact) {
+            .Send { payload } => {
+                assert decode_service_accept(payload.view_of())? == SERVICE_USERAUTH
+            }
+            _ => assert false
+        }
+
+        // 2. Unknown user vs wrong key produce IDENTICAL failure bytes.
+        let req_unknown_user = encode_publickey_probe("nobody", SERVICE_CONNECTION, pk_good)?
+        let req_wrong_key = encode_publickey_probe("alice", SERVICE_CONNECTION, pk_wrong)?
+        let act_u = sa.handle_payload(req_unknown_user.view_of(), 1002)
+        let act_k = sa.handle_payload(req_wrong_key.view_of(), 1003)
+        assert act_u == act_k
+        match (act_u) {
+            .Send { payload } => {
+                let rep = decode_server_auth_reply(payload.view_of())?
+                match (rep) {
+                    .Failure { methods, partial_success } => {
+                        assert methods.len() == 1 && methods[0] == METHOD_PUBLICKEY
+                        assert partial_success == false
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+
+        // 3. Valid signed login on attempt 3 succeeds!
+        let sig_data = build_publickey_sig_data(sid, "alice", SERVICE_CONNECTION, .SshMldsa87P384, pk_good.blob.view_of())?
+        let sig = kp_good.sign(sig_data.view_of())?
+        let req_ok = encode_publickey_auth("alice", SERVICE_CONNECTION, pk_good, sig.view_of())?
+        let act_ok = sa.handle_payload(req_ok.view_of(), 1004)
+        match (act_ok) {
+            .Authenticated { username, alg, key: _, options: _, payload } => {
+                assert username == "alice"
+                assert alg == .SshMldsa87P384
+                assert decode_server_auth_reply(payload.view_of())? == .Success
+            }
+            _ => assert false
+        }
+        assert sa.is_authenticated()
+
+        // 4. Separate instance: exceeding max_attempts or timeout disconnects.
+        let sa2 = ServerAuth.new(sid, cfg, 2000)?
+        let _ = sa2.handle_payload(sreq.view_of(), 2001)
+        let _ = sa2.handle_payload(req_wrong_key.view_of(), 2002)
+        let _ = sa2.handle_payload(req_wrong_key.view_of(), 2003)
+        let _ = sa2.handle_payload(req_wrong_key.view_of(), 2004)
+        let over_attempts = sa2.handle_payload(req_wrong_key.view_of(), 2005)
+        assert over_attempts is .Disconnect { .. }
+
+        let sa3 = ServerAuth.new(sid, cfg, 3000)?
+        let _ = sa3.handle_payload(sreq.view_of(), 3001)
+        let expired = sa3.handle_payload(req_wrong_key.view_of(), 3060)
+        assert expired is .Disconnect { .. }
+    }
+}
+
+test "parse_ext_info_server_sig_algs extracts approved algorithms from server EXT_INFO" {
+    let ext_buf = std.bytes.Bytes.new()
+    core.kex.encode_ext_info_server_sig_algs(core.kex.Policy.default(), mut ext_buf)?
+    let algs = parse_ext_info_server_sig_algs(ext_buf.view_of())?
+    match (algs) {
+        .Some(list) => {
+            assert list.len() == 2
+            assert list[0] == .SshMldsa87P384
+            assert list[1] == .EcdsaSha2Nistp384
+        }
+        .None => assert false
+    }
+}
+
+test "auth wire and authorized_keys parser fuzzing never traps" {
+    provide { std.sys.Random.Live } {
+        let sid = std.bytes.of_str("fuzz-auth-session-id-32-bytes!!!")
+        verify.property(verify.TrialOptions { seed: 707, trials: 200, name: "auth_fuzz" }) { mut t =>
+            let raw = t.bytes(256)
+            let _ = (try decode_server_auth_reply(raw)).is_ok()
+            let _ = (try parse_ext_info_server_sig_algs(raw)).is_ok()
+            let s = match (try std.text.from_utf8_slice(raw)) {
+                .Ok(v) => v
+                .Err(_) => "unknown-opt ssh-ed25519 AAAA\n"
+            }
+            let _ = (try parse_authorized_keys(s)).is_ok()
+            let sa = match (try ServerAuth.new(sid, ServerAuthConfig.default(), 100)) {
+                .Ok(v) => v
+                .Err(_) => return false
+            }
+            let _ = sa.handle_payload(raw, 101)
+            true
+        }
+    }
+}
+
+test "ServerAuth rejects classical P-384 under strict policy and rejects invalid signatures" {
+    provide { std.sys.Random.Live } {
+        let sid = std.bytes.of_str("strict-and-badsig-session-id-32!")
+
+        // 1. Strict policy rejects ecdsa-sha2-nistp384 even when authorized and validly signed.
+        let kp_ec = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp_ec.wipe()
+        let b_ec = kp_ec.public_key_blob()?
+        let pk_ec = core.kex.decode_host_public_key(.EcdsaSha2Nistp384, b_ec.view_of())?
+        let ec_line = core.keyfile.encode_public_key_line(pk_ec, "ec")?
+        let ec_ak = parse_authorized_keys(ec_line)?
+
+        let strict_cfg = ServerAuthConfig {
+            policy: core.kex.Policy.strict()
+            max_attempts: 6
+            timeout_secs: 60
+        }
+        let sa_strict = ServerAuth.new(sid, strict_cfg, 1000)?
+        sa_strict.set_user_keys("alice", ec_ak.keys)
+
+        let sreq = encode_service_request(SERVICE_USERAUTH)?
+        assert sa_strict.handle_payload(sreq.view_of(), 1001) is .Send { .. }
+
+        let ec_sig_data = build_publickey_sig_data(sid, "alice", SERVICE_CONNECTION, pk_ec.alg, pk_ec.blob.view_of())?
+        let ec_sig = kp_ec.sign(ec_sig_data.view_of())?
+        let ec_req = encode_publickey_auth("alice", SERVICE_CONNECTION, pk_ec, ec_sig.view_of())?
+        match (sa_strict.handle_payload(ec_req.view_of(), 1002)) {
+            .Send { payload } => {
+                assert decode_server_auth_reply(payload.view_of())? is .Failure { .. }
+            }
+            _ => assert false
+        }
+        assert !sa_strict.is_authenticated()
+
+        // 2. Invalid signature on an authorized ssh-mldsa87-p384 key returns Failure (not Authenticated).
+        let kp_pq = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_pq.wipe()
+        let b_pq = kp_pq.public_key_blob()?
+        let pk_pq = core.kex.decode_host_public_key(.SshMldsa87P384, b_pq.view_of())?
+        let pq_line = core.keyfile.encode_public_key_line(pk_pq, "pq")?
+        let pq_ak = parse_authorized_keys(pq_line)?
+
+        let sa_def = ServerAuth.new(sid, ServerAuthConfig.default(), 2000)?
+        sa_def.set_user_keys("alice", pq_ak.keys)
+        assert sa_def.handle_payload(sreq.view_of(), 2001) is .Send { .. }
+
+        let pq_sig_data = build_publickey_sig_data(sid, "alice", SERVICE_CONNECTION, pk_pq.alg, pk_pq.blob.view_of())?
+        let pq_sig = kp_pq.sign(pq_sig_data.view_of())?
+        let last_idx = pq_sig.len() - 1
+        pq_sig[last_idx] = pq_sig[last_idx] ^ 0x01u8
+        let bad_req = encode_publickey_auth("alice", SERVICE_CONNECTION, pk_pq, pq_sig.view_of())?
+        match (sa_def.handle_payload(bad_req.view_of(), 2002)) {
+            .Send { payload } => {
+                assert decode_server_auth_reply(payload.view_of())? is .Failure { .. }
+            }
+            _ => assert false
+        }
+        assert !sa_def.is_authenticated()
+    }
+}

@@ -1,0 +1,157 @@
+namespace core.trust
+
+test "trust store distinguishes Trusted, Unknown, and Changed host keys" {
+    provide { std.sys.Random.Live } {
+        let kp1 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp1.wipe()
+        let kp2 = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp2.wipe()
+        let pk1 = core.kex.decode_host_public_key(.SshMldsa87P384, kp1.public_key_blob()?.view_of())?
+        let pk2 = core.kex.decode_host_public_key(.EcdsaSha2Nistp384, kp2.public_key_blob()?.view_of())?
+
+        let store = TrustStore.new()?
+
+        // 1. Unknown host key.
+        let d_unk = store.lookup("example.test", 22, pk1)?
+        match (d_unk) {
+            .Unknown { host, alg, fingerprints } => {
+                assert host == "example.test"
+                assert alg == .SshMldsa87P384
+                let msg = format_unknown_host_message(host, alg, fingerprints)
+                assert msg.contains("UNKNOWN HOST KEY")
+                assert msg.contains("noshor trust add")
+            }
+            _ => assert false
+        }
+
+        // 2. Add pk1 and verify Trusted.
+        assert store.add("Example.Test", 22, pk1)? == true
+        assert store.add("example.test", 22, pk1)? == false // deduplicated
+        let d_ok = store.lookup("example.test", 22, pk1)?
+        assert d_ok == .Trusted
+
+        // 3. Present pk2 for same host -> Changed (distinct from Unknown!).
+        let d_chg = store.lookup("example.test", 22, pk2)?
+        match (d_chg) {
+            .Changed { host, alg, fingerprints, expected } => {
+                assert host == "example.test"
+                assert alg == .EcdsaSha2Nistp384
+                assert expected.len() == 1
+                let msg = format_changed_host_message(host, alg, fingerprints, expected.view_of())
+                assert msg.contains("HOST KEY CHANGED")
+                assert msg.contains("classical")
+                assert msg.contains("noshor trust rm")
+            }
+            _ => assert false
+        }
+
+        // 4. Non-22 port uses [host]:port and is distinct from port 22.
+        let d_port = store.lookup("example.test", 2222, pk1)?
+        assert d_port is .Unknown { .. }
+        assert store.add("example.test", 2222, pk2)? == true
+        assert store.lookup("example.test", 2222, pk2)? == .Trusted
+
+        // 5. Remove entry.
+        assert store.remove("example.test", 22)? == 1
+        assert store.lookup("example.test", 22, pk1)? is .Unknown { .. }
+    }
+}
+
+test "trust store known_hosts import reports every skipped line and reason" {
+    provide { std.sys.Random.Live } {
+        let kp_pq = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp_pq.wipe()
+        let kp_cl = core.kex.HostKeyPair.generate(.EcdsaSha2Nistp384)?
+        defer kp_cl.wipe()
+        let b64_pq = std.enc.base64_str(kp_pq.public_key_blob()?.view_of(), .Standard)
+        let b64_cl = std.enc.base64_str(kp_cl.public_key_blob()?.view_of(), .Standard)
+
+        let text = "# comment line\n\n"
+        text.push("pq.example ssh-mldsa87-p384 $b64_pq\n")
+        text.push("[127.0.0.1]:2222,cl.example ecdsa-sha2-nistp384 $b64_cl\n")
+        text.push("old.example ssh-ed25519 AAAA\n")
+        text.push("rsa.example ssh-rsa AAAA\n")
+        text.push("@cert-authority *.example ssh-mldsa87-p384 $b64_pq\n")
+        text.push("|1|salt|hash ssh-mldsa87-p384 $b64_pq\n")
+        text.push("*.wild.example ssh-mldsa87-p384 $b64_pq\n")
+        text.push("badb64.example ssh-mldsa87-p384 !!!notbase64!!!\n")
+
+        let store = TrustStore.new()?
+        let rep = store.import_known_hosts(text)?
+        assert rep.imported == 3
+        assert rep.imported_classical == 2
+        assert rep.skipped.len() == 6
+        assert rep.skipped[0].line_number == 5
+        assert rep.skipped[0].reason.contains("ssh-ed25519")
+        assert rep.skipped[1].line_number == 6
+        assert rep.skipped[1].reason.contains("ssh-rsa")
+        assert rep.skipped[2].line_number == 7
+        assert rep.skipped[2].reason.contains("@cert-authority")
+        assert rep.skipped[3].line_number == 8
+        assert rep.skipped[3].reason.contains("hashed")
+        assert rep.skipped[4].line_number == 9
+        assert rep.skipped[4].reason.contains("wildcard")
+        assert rep.skipped[5].line_number == 10
+        assert rep.skipped[5].reason.contains("base64")
+
+        // Round-trip encode/parse preserves all 3 entries.
+        let encoded = store.encode()
+        let reloaded = TrustStore.parse(encoded)?
+        assert reloaded.len() == 3
+    }
+}
+
+test "fingerprint matching supports SHA256 and SHA384 and rejects MD5 or bad prefix" {
+    let fps = core.kex.host_key_fingerprints(std.bytes.of_str("dummy-host-key-blob"))
+    assert fingerprint_matches(fps.sha256, fps)? == true
+    assert fingerprint_matches(fps.sha384, fps)? == true
+    assert fingerprint_matches("SHA256:wrong", fps)? == false
+    assert fingerprint_matches("SHA384:wrong", fps)? == false
+    assert (try fingerprint_matches("MD5:aa:bb:cc", fps)) == .Err(.InvalidFingerprint)
+    assert (try fingerprint_matches("SHA256:", fps)) == .Err(.InvalidFingerprint)
+}
+
+test "trust store parser fuzzing never traps" {
+    provide { std.sys.Random.Live } {
+        verify.property(verify.TrialOptions { seed: 606, trials: 200, name: "trust_fuzz" }) { mut t =>
+            let raw = t.bytes(256)
+            let s = match (try std.text.from_utf8_slice(raw)) {
+                .Ok(v) => v
+                .Err(_) => "host ssh-ed25519 AAAA\n"
+            }
+            let store = match (try TrustStore.new()) {
+                .Ok(st) => st
+                .Err(_) => return false
+            }
+            let _ = (try store.import_known_hosts(s)).is_ok()
+            true
+        }
+    }
+}
+
+test "same-algorithm rotated host key returns Changed and parse_host_arg supports [host]:port" {
+    provide { std.sys.Random.Live } {
+        let kp1 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp1.wipe()
+        let kp2 = core.kex.HostKeyPair.generate(.SshMldsa87P384)?
+        defer kp2.wipe()
+        let b1 = kp1.public_key_blob()?
+        let b2 = kp2.public_key_blob()?
+        let pk1 = core.kex.decode_host_public_key(.SshMldsa87P384, b1.view_of())?
+        let pk2 = core.kex.decode_host_public_key(.SshMldsa87P384, b2.view_of())?
+
+        let store = TrustStore.new()?
+        let added = store.add("127.0.0.1", 22443, pk1)?
+        assert added
+        assert store.lookup("127.0.0.1", 22443, pk1)? is .Trusted
+        assert store.lookup("127.0.0.1", 22443, pk2)? is .Changed { .. }
+
+        let (h1, p1) = parse_host_arg("[127.0.0.1]:22443", 22)?
+        assert h1 == "127.0.0.1"
+        assert p1 == 22443
+        let (h2, p2) = parse_host_arg("example.com", 22)?
+        assert h2 == "example.com"
+        assert p2 == 22
+        assert (try parse_host_arg("[127.0.0.1]:0", 22)).is_err()
+    }
+}

@@ -1,0 +1,596 @@
+/// Sans-I/O host key trust store (`known_hosts` format) backed by `std.SecureMap`
+/// (RFC 4251 §4.1; `docs/spec.md` §9 KEY-1, KEY-7, KEY-8, SEC-4, SEC-5).
+///
+/// Unknown and changed host keys produce distinct refusal outcomes with no interactive override.
+/// Plain P-384 (`ecdsa-sha2-nistp384`) keys are always marked `classical`.
+namespace core.trust
+
+/// Hard upper bound on trust store or `known_hosts` input size before parsing.
+pub const MAX_TRUST_FILE_BYTES: u64 = 1_048_576
+
+/// Hard upper bound on total entries stored in a `TrustStore`.
+pub const MAX_TRUST_ENTRIES: u64 = 4_096
+
+/// Maximum length of a single canonical host identifier.
+pub const MAX_HOST_LEN: u64 = 255
+
+/// Errors produced by trust store operations.
+@derive(Copy, Eq, Show)
+pub enum TrustError {
+    FileTooLarge
+    TooManyEntries
+    InvalidHost
+    InvalidFingerprint
+    RandomFailed
+}
+
+/// One trusted host-key entry.
+@derive(Eq)
+pub struct TrustEntry {
+    pub host: str
+    pub key: core.kex.HostPublicKey
+}
+
+/// Record of one line skipped during `noshor trust import`.
+@derive(Eq, Show)
+pub struct SkippedLine {
+    pub line_number: u64
+    pub reason: str
+}
+
+/// Summary returned by `TrustStore.import_known_hosts`.
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub imported: u64
+    pub duplicates: u64
+    pub imported_classical: u64
+    pub skipped: Vec<SkippedLine>
+}
+
+/// Result of verifying a server's presented host key against the trust store (`KEY-8`).
+@derive(Eq)
+pub enum TrustDecision {
+    Trusted
+    Unknown {
+        host: str
+        alg: core.kex.HostKeyAlg
+        fingerprints: core.kex.Fingerprints
+    }
+    Changed {
+        host: str
+        alg: core.kex.HostKeyAlg
+        fingerprints: core.kex.Fingerprints
+        expected: Vec<TrustEntry>
+    }
+}
+
+/// Lowercases ASCII letters in `s`.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 0x41 && b <= 0x5a) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => ""
+    }
+}
+
+/// Validates a plain hostname / IP literal (no whitespace, commas, wildcards, brackets, or control chars).
+priv fn is_valid_host_token(h: str) -> bool {
+    if (h.len() == 0 || h.len() > MAX_HOST_LEN) {
+        return false
+    }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if (b <= 0x20 || b >= 0x7f) {
+            return false
+        }
+        if (b == 0x2c || b == 0x2a || b == 0x3f || b == 0x21 || b == 0x5b || b == 0x5d || b == 0x7c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes `(host, port)` to OpenSSH `known_hosts` canonical form:
+/// `host` for port 22, `[host]:port` for any other port.
+pub fn canonical_host(host: str, port: u16) -> str fails { TrustError } {
+    if (port == 0) {
+        fail .InvalidHost
+    }
+    let clean = if (host.len() >= 2 && host.byte(0) == 0x5b && host.byte(host.len() - 1) == 0x5d) {
+        host[1..(host.len() - 1)].clone()
+    } else {
+        host.clone()
+    }
+    let lower = ascii_lower(clean)
+    if (!is_valid_host_token(lower)) {
+        fail .InvalidHost
+    }
+    if (port == 22) {
+        lower
+    } else {
+        "[$lower]:$port"
+    }
+}
+
+/// Validates and normalizes an existing OpenSSH `known_hosts` host field (`host` or `[host]:port`).
+priv fn normalize_known_hosts_entry(raw: str) -> Option<str> {
+    if (raw.len() == 0 || raw.len() > MAX_HOST_LEN + 8) {
+        return .None
+    }
+    if (raw.byte(0) == 0x5b) {
+        // Bracketed `[host]:port`
+        let close: u64 = 0
+        let found = for i in 1..raw.len() {
+            if (raw.byte(i) == 0x5d) {
+                close = i
+                break true
+            }
+        } else {
+            false
+        }
+        if (!found || close <= 1 || close + 2 >= raw.len() || raw.byte(close + 1) != 0x3a) {
+            return .None
+        }
+        let h = ascii_lower(raw[1..close])
+        if (!is_valid_host_token(h)) {
+            return .None
+        }
+        let port_str = raw[(close + 2)..raw.len()]
+        let port_opt: Option<u64> = try std.num.parse_u64(port_str)
+        let .Some(port_u64) = port_opt else {
+            return .None
+        }
+        if (port_u64 == 0 || port_u64 > 65535) {
+            return .None
+        }
+        if (port_u64 == 22) {
+            return .Some(move h)
+        }
+        return .Some("[$h]:$port_u64")
+    }
+    let lower = ascii_lower(raw)
+    if (!is_valid_host_token(lower)) {
+        return .None
+    }
+    .Some(move lower)
+}
+
+/// Constant-time comparison of a `--fingerprint` value (`SHA256:...` or `SHA384:...`)
+/// against computed `Fingerprints` (`KEY-7`, `SEC-1`).
+pub fn fingerprint_matches(expected: str, actual: core.kex.Fingerprints) -> bool fails { TrustError } {
+    if (expected.starts_with("SHA256:")) {
+        if (expected.len() <= 7) {
+            fail .InvalidFingerprint
+        }
+        let exp_b = std.bytes.of_str(expected)
+        let act_b = std.bytes.of_str(actual.sha256)
+        if (exp_b.len() != act_b.len()) {
+            return false
+        }
+        return std.crypto.ct_eq(exp_b, act_b)
+    }
+    if (expected.starts_with("SHA384:")) {
+        if (expected.len() <= 7) {
+            fail .InvalidFingerprint
+        }
+        let exp_b = std.bytes.of_str(expected)
+        let act_b = std.bytes.of_str(actual.sha384)
+        if (exp_b.len() != act_b.len()) {
+            return false
+        }
+        return std.crypto.ct_eq(exp_b, act_b)
+    }
+    fail .InvalidFingerprint
+}
+
+/// Sans-I/O host key trust store backed by `std.SecureMap` (`SEC-4`).
+pub struct TrustStore {
+    by_host: std.SecureMap<str, Vec<core.kex.HostPublicKey>>
+    total_entries: u64
+}
+
+/// Creates a new empty `TrustStore` with a fresh SipHash key from `std.sys.Random`.
+pub fn TrustStore.new() -> TrustStore needs { std.sys.Random } fails { TrustError } {
+    let m = std.SecureMap.new<str, Vec<core.kex.HostPublicKey>>() catch {
+        _ => fail .RandomFailed
+    }
+    TrustStore {
+        by_host: move m
+        total_entries: 0
+    }
+}
+
+/// Returns total number of `(host, key)` entries in the store.
+pub fn TrustStore.len(store: TrustStore) -> u64 {
+    store.total_entries
+}
+
+/// Adds `(canonical, key)` if not already present. Returns true if newly added, false if duplicate.
+priv fn TrustStore.add_canonical(
+    mut store: TrustStore,
+    canonical: str,
+    key: core.kex.HostPublicKey,
+) -> bool fails { TrustError } {
+    match (store.by_host.index_of_str_opt(canonical)) {
+        .Some(idx) => {
+            if (store.by_host.get_view_str(canonical) is .Some(existing)) {
+                for i in 0..existing.len() {
+                    if (existing[i].alg == key.alg && existing[i].blob == key.blob) {
+                        return false
+                    }
+                }
+            }
+            if (store.total_entries >= MAX_TRUST_ENTRIES) {
+                fail .TooManyEntries
+            }
+            store.by_host.push_at(idx, key.clone())
+            store.total_entries += 1
+            true
+        }
+        .None => {
+            if (store.total_entries >= MAX_TRUST_ENTRIES) {
+                fail .TooManyEntries
+            }
+            let list: Vec<core.kex.HostPublicKey> = [key.clone()]
+            store.by_host.insert(canonical.clone(), move list)
+            store.total_entries += 1
+            true
+        }
+    }
+}
+
+/// Adds a trusted host key for `(host, port)`. Returns true if newly added, false if already present.
+pub fn TrustStore.add(
+    mut store: TrustStore,
+    host: str,
+    port: u16,
+    key: core.kex.HostPublicKey,
+) -> bool fails { TrustError } {
+    let canon = canonical_host(host, port)?
+    store.add_canonical(canon, key)?
+}
+
+/// Removes all trusted keys for `(host, port)`. Returns the number of entries removed.
+pub fn TrustStore.remove(mut store: TrustStore, host: str, port: u16) -> u64 fails { TrustError } {
+    let canon = canonical_host(host, port)?
+    match (store.by_host.remove(canon)) {
+        .Some(removed) => {
+            let n = removed.len()
+            store.total_entries -= n
+            n
+        }
+        .None => 0
+    }
+}
+
+/// Checks `presented` host key for `(host, port)` against the trust store (`KEY-8`).
+/// Distinguishes `Trusted`, `Unknown`, and `Changed` unconditionally.
+pub fn TrustStore.lookup(
+    store: TrustStore,
+    host: str,
+    port: u16,
+    presented: core.kex.HostPublicKey,
+) -> TrustDecision fails { TrustError } {
+    let canon = canonical_host(host, port)?
+    let fps = presented.fingerprints()
+    match (store.by_host.get_view_str(canon)) {
+        .None => {
+            .Unknown {
+                host: move canon
+                alg: presented.alg
+                fingerprints: move fps
+            }
+        }
+        .Some(keys) => {
+            let expected: Vec<TrustEntry> = []
+            for i in 0..keys.len() {
+                if (keys[i].alg == presented.alg && keys[i].blob == presented.blob) {
+                    return .Trusted
+                }
+                expected.push(TrustEntry {
+                    host: canon.clone()
+                    key: keys[i].clone()
+                })
+            }
+            .Changed {
+                host: move canon
+                alg: presented.alg
+                fingerprints: move fps
+                expected: move expected
+            }
+        }
+    }
+}
+
+/// Returns all trusted entries in deterministic insertion order.
+pub fn TrustStore.entries(store: TrustStore) -> Vec<TrustEntry> {
+    let out: Vec<TrustEntry> = []
+    let hosts = store.by_host.keys_view()
+    let vals = store.by_host.values_view()
+    for i in 0..hosts.len() {
+        let h = hosts[i]
+        let ks = vals[i]
+        for j in 0..ks.len() {
+            out.push(TrustEntry {
+                host: h.clone()
+                key: ks[j].clone()
+            })
+        }
+    }
+    out
+}
+
+/// Serializes the trust store in OpenSSH `known_hosts` format (`<host> <alg> <b64>\n`).
+pub fn TrustStore.encode(store: TrustStore) -> str {
+    let entries = store.entries()
+    let out = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let b64 = std.enc.base64_str(e.key.blob.view_of(), .Standard)
+        out.push("${e.host} ${e.key.alg.wire_name()} $b64\n")
+    }
+    out
+}
+
+/// Removes a specific `(alg, blob)` key from `canon_host` in `store` if present.
+priv fn TrustStore.remove_key_canonical(
+    mut store: TrustStore,
+    canon: str,
+    alg: core.kex.HostKeyAlg,
+    blob: [u8],
+) {
+    match (store.by_host.remove(canon)) {
+        .Some(existing) => {
+            let kept: Vec<core.kex.HostPublicKey> = []
+            for i in 0..existing.len() {
+                if (existing[i].alg == alg && existing[i].blob.view_of() == blob) {
+                    store.total_entries -= 1
+                } else {
+                    kept.push(existing[i].clone())
+                }
+            }
+            if (kept.len() > 0) {
+                let _ = store.by_host.insert(canon.clone(), move kept)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn is_revoked_entry(
+    revoked: [TrustEntry],
+    canon: str,
+    key: core.kex.HostPublicKey,
+) -> bool {
+    for i in 0..revoked.len() {
+        if (revoked[i].host == canon && revoked[i].key.alg == key.alg && revoked[i].key.blob == key.blob) {
+            return true
+        }
+    }
+    false
+}
+
+/// Imports OpenSSH `known_hosts` lines into `store`, reporting every skipped line and its reason.
+/// Honors `@revoked` markers by excluding matching `(host, key)` pairs from import and removing
+/// any matching pins already in `store`.
+pub fn TrustStore.import_known_hosts(mut store: TrustStore, text: str) -> ImportReport fails { TrustError } {
+    if (text.len() > MAX_TRUST_FILE_BYTES) {
+        fail .FileTooLarge
+    }
+    let lines = text.lines()
+    let imported: u64 = 0
+    let duplicates: u64 = 0
+    let imported_classical: u64 = 0
+    let skipped: Vec<SkippedLine> = []
+    let revoked: Vec<TrustEntry> = []
+
+    // Pass 1: collect @revoked entries so revoked keys are never trusted (even if also listed positively).
+    for idx in 0..lines.len() {
+        let trimmed = lines[idx].trim()
+        if (!trimmed.starts_with("@revoked")) {
+            continue
+        }
+        let sp: u64 = 0
+        while (sp < trimmed.len() && trimmed.byte(sp) != 0x20 && trimmed.byte(sp) != 0x09) {
+            sp += 1
+        }
+        if (sp >= trimmed.len() || trimmed[0..sp] != "@revoked") {
+            continue
+        }
+        let after_marker = trimmed[sp..trimmed.len()].trim()
+        let sp2: u64 = 0
+        while (sp2 < after_marker.len() && after_marker.byte(sp2) != 0x20 && after_marker.byte(sp2) != 0x09) {
+            sp2 += 1
+        }
+        if (sp2 == 0 || sp2 >= after_marker.len()) {
+            continue
+        }
+        let hosts_tok = after_marker[0..sp2].clone()
+        let key_part = after_marker[sp2..after_marker.len()].trim()
+        let parsed = match (try core.keyfile.decode_public_key_line(key_part)) {
+            .Ok(pk) => pk
+            .Err(_) => continue
+        }
+        let host_parts = hosts_tok.split(",")
+        for hi in 0..host_parts.len() {
+            match (normalize_known_hosts_entry(host_parts[hi])) {
+                .Some(ch) => {
+                    store.remove_key_canonical(ch, parsed.key.alg, parsed.key.blob.view_of())
+                    revoked.push(TrustEntry { host: move ch, key: parsed.key.clone() })
+                }
+                .None => {}
+            }
+        }
+    }
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let trimmed = lines[idx].trim()
+        if (trimmed.is_empty() || trimmed.starts_with("#")) {
+            continue
+        }
+
+        // Split into first token (host pattern or @marker) and remainder (key-type b64 [comment]).
+        let sp: u64 = 0
+        while (sp < trimmed.len() && trimmed.byte(sp) != 0x20 && trimmed.byte(sp) != 0x09) {
+            sp += 1
+        }
+        if (sp == 0 || sp >= trimmed.len()) {
+            skipped.push(SkippedLine { line_number: line_no, reason: "malformed known_hosts line (missing key fields)" })
+            continue
+        }
+        let first_tok = trimmed[0..sp].clone()
+        if (first_tok.starts_with("@")) {
+            let safe_m = core.transport.sanitize_peer_text(first_tok)
+            skipped.push(SkippedLine { line_number: line_no, reason: "marker '$safe_m' is not supported" })
+            continue
+        }
+        if (first_tok.starts_with("|")) {
+            skipped.push(SkippedLine { line_number: line_no, reason: "hashed hostname is not supported (use plain hostnames)" })
+            continue
+        }
+
+        // Parse comma-separated hostnames.
+        let host_parts = first_tok.split(",")
+        let canon_hosts: Vec<str> = []
+        let bad_host_reason: Option<str> = .None
+        for hi in 0..host_parts.len() {
+            let hp = host_parts[hi]
+            if (hp.contains("*") || hp.contains("?") || hp.starts_with("!")) {
+                bad_host_reason = .Some("wildcard or negated host pattern is not supported")
+                break
+            }
+            match (normalize_known_hosts_entry(hp)) {
+                .Some(ch) => canon_hosts.push(move ch)
+                .None => {
+                    let safe_h = core.transport.sanitize_peer_text(hp)
+                    bad_host_reason = .Some("invalid host entry '$safe_h'")
+                    break
+                }
+            }
+        }
+        if (bad_host_reason is .Some(reason)) {
+            skipped.push(SkippedLine { line_number: line_no, reason: move reason })
+            continue
+        }
+
+        // Parse `<key-type> <base64-blob> [comment]` using `core.keyfile.decode_public_key_line`.
+        let key_part = trimmed[sp..trimmed.len()].trim()
+        let parsed = match (try core.keyfile.decode_public_key_line(key_part)) {
+            .Ok(pk) => pk
+            .Err(.UnsupportedKeyType { name }) => {
+                skipped.push(SkippedLine { line_number: line_no, reason: "unsupported key type '$name'" })
+                continue
+            }
+            .Err(.BadBase64) => {
+                skipped.push(SkippedLine { line_number: line_no, reason: "invalid base64 public key encoding" })
+                continue
+            }
+            .Err(.KeyTypeMismatch) => {
+                skipped.push(SkippedLine { line_number: line_no, reason: "key type does not match wire public key blob" })
+                continue
+            }
+            .Err(_) => {
+                skipped.push(SkippedLine { line_number: line_no, reason: "invalid public key blob" })
+                continue
+            }
+        }
+
+        for hi in 0..canon_hosts.len() {
+            if (is_revoked_entry(revoked.view_of(), canon_hosts[hi], parsed.key)) {
+                skipped.push(SkippedLine { line_number: line_no, reason: "key is revoked by @revoked entry" })
+                continue
+            }
+            let added = store.add_canonical(canon_hosts[hi], parsed.key)?
+            if (added) {
+                imported += 1
+                if (!parsed.key.alg.is_post_quantum()) {
+                    imported_classical += 1
+                }
+            } else {
+                duplicates += 1
+            }
+        }
+    }
+
+    ImportReport {
+        imported: imported
+        duplicates: duplicates
+        imported_classical: imported_classical
+        skipped: move skipped
+    }
+}
+
+/// Parses noshor's own trust store file (ignoring comments/blanks; skipping any corrupted lines).
+pub fn TrustStore.parse(text: str) -> TrustStore needs { std.sys.Random } fails { TrustError } {
+    let store = TrustStore.new()?
+    let _ = store.import_known_hosts(text)?
+    store
+}
+
+/// Parses a CLI host argument accepting either plain `HOST` (using `default_port`)
+/// or OpenSSH bracketed `[HOST]:PORT` (matching `canonical_host` and refusal hints).
+pub fn parse_host_arg(spec: str, default_port: u16) -> (str, u16) fails { TrustError } {
+    if (spec.is_empty()) {
+        fail .InvalidHost
+    }
+    if (spec.starts_with("[")) {
+        let close_idx: Option<u64> = .None
+        for i in 1..spec.len() {
+            if (spec.byte(i) == 0x5d) { // ']'
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(rb) = close_idx else { fail .InvalidHost }
+        if (rb <= 1 || rb + 2 >= spec.len() || spec.byte(rb + 1) != 0x3a) { // ']:'
+            fail .InvalidHost
+        }
+        let inner_host = spec[1..rb].clone()
+        let port_str = spec[(rb + 2)..spec.len()]
+        let p = std.num.parse_u64(port_str) catch { _ => fail .InvalidHost }
+        if (p == 0 || p > 65535) {
+            fail .InvalidHost
+        }
+        let _ = canonical_host(inner_host, p.to_u16())?
+        return (move inner_host, p.to_u16())
+    }
+    let _ = canonical_host(spec, default_port)?
+    (spec.clone(), default_port)
+}
+
+/// Formats the refusal message for an unknown host key (`KEY-8`). Never offers a prompt.
+pub fn format_unknown_host_message(
+    host: str,
+    alg: core.kex.HostKeyAlg,
+    fps: core.kex.Fingerprints,
+) -> str {
+    let label = core.keyfile.format_key_type_label(alg)
+    "UNKNOWN HOST KEY for $host — connection refused (no interactive override).\n  presented key: $label\n  fingerprint:   ${fps.sha256}\n  fingerprint:   ${fps.sha384}\n  to trust this host after out-of-band verification:\n    noshor trust add $host --fingerprint ${fps.sha256}\n"
+}
+
+/// Formats the refusal message for a changed host key (`KEY-8`). Distinct from unknown host key.
+pub fn format_changed_host_message(
+    host: str,
+    alg: core.kex.HostKeyAlg,
+    fps: core.kex.Fingerprints,
+    expected: [TrustEntry],
+) -> str {
+    let label = core.keyfile.format_key_type_label(alg)
+    let out = "HOST KEY CHANGED for $host — connection refused (possible MITM or key rotation; no interactive override).\n  presented key: $label\n  presented:     ${fps.sha256}\n  presented:     ${fps.sha384}\n"
+    for i in 0..expected.len() {
+        let e_label = core.keyfile.format_key_type_label(expected[i].key.alg)
+        let e_fp = expected[i].key.fingerprints()
+        out.push("  trusted:       $e_label ${e_fp.sha256} (${e_fp.sha384})\n")
+    }
+    out.push("  if this key rotation is expected, remove the old entry with:\n    noshor trust rm $host\n")
+    out
+}
