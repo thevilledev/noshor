@@ -1,6 +1,6 @@
 # Linux releases
 
-The [release workflow](../.github/workflows/release.yml) builds for `amd64` (x86-64) and `arm64` (AArch64) on Ubuntu 24.04. Releases before this workflow, including `v0.1.0-rc1`, are source-only.
+The [release workflow](../.github/workflows/release.yml) builds for `amd64` (x86-64) and `arm64` (AArch64) on native Avrea Ubuntu 24.04 runners. Releases before this workflow, including `v0.1.0-rc1`, are source-only.
 
 ## Download a binary
 
@@ -34,7 +34,10 @@ To build locally on Ubuntu after [compiling noshor](../README.md#build):
 scripts/package-image.sh
 docker build -f Dockerfile -t noshor:local dist
 docker run --rm noshor:local version
+scripts/scan-image.sh noshor:local
 ```
+
+CI runs Grype on the local image for pull requests and pushes to `main`, and on both native release builds before uploading artifacts. The scratch image carries Ubuntu release information and dpkg records for the shell and runtime libraries. The scan fails on High or Critical findings or if Grype misses `dash` or `libc6`. This covers Ubuntu package advisories. Grype does not identify the compiled Blood dependencies inside `noshor`.
 
 ## Publish a release
 

@@ -3,11 +3,11 @@ description: Verify the Linux toolchain, run the tests and check the release bin
 runs:
   using: composite
   steps:
-    - name: Install Clang
+    - name: Install Clang and update the image runtime packages
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y clang
+        sudo apt-get install -y clang dash libc6
 
     - name: Install Blood 0.0.25 (checksum verified)
       shell: bash
@@ -19,8 +19,8 @@ runs:
         esac
         archive="blood-0.0.25-linux-$arch.tar.gz"
         base=https://github.com/anomalyco/blood/releases/download/v0.0.25
-        dest=$(mktemp -d)
-        cd "$dest"
+        mkdir "$RUNNER_TEMP/blood"
+        cd "$RUNNER_TEMP/blood"
         curl --retry 3 -fsSLO "$base/$archive"
         curl --retry 3 -fsSLO "$base/SHA256SUMS.txt"
         printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
@@ -28,13 +28,13 @@ runs:
         tar -xzf "$archive"
         test -x blood
         test -s std-store/sysroot.k2
-        echo "$dest" >> "$GITHUB_PATH"
 
     - name: Check, test and build
       shell: bash
       env:
         BLOOD_CC: clang
       run: |
+        export PATH="$RUNNER_TEMP/blood:$PATH"
         blood --version
         clang --version
         blood pkg fetch
