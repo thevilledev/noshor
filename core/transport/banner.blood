@@ -197,19 +197,21 @@ pub fn BannerReader.step(mut r: BannerReader, chunk: [u8]) -> BannerStep fails {
             fail .TooLong
         }
         if (b == 0x0a) {
-            // Require CRLF per RFC 4253 §4.2.
-            if (cur_len < 2 || r.line_buf.view_of()[cur_len - 2] != 0x0d) {
-                r.closed = true
-                r.line_buf.clear()
-                fail .InvalidLineEnding
-            }
-            let content = r.line_buf.view_of()[0..(cur_len - 2)]
+            let has_cr = cur_len >= 2 && r.line_buf.view_of()[cur_len - 2] == 0x0d
+            let content_end = if (has_cr) { cur_len - 2 } else { cur_len - 1 }
+            let content = r.line_buf.view_of()[0..content_end]
             let is_ssh_prefix = content.len() >= 4
                 && content[0] == 0x53
                 && content[1] == 0x53
                 && content[2] == 0x48
                 && content[3] == 0x2d
             if (is_ssh_prefix) {
+                // Identification string MUST be terminated by CRLF (RFC 4253 §4.2).
+                if (!has_cr) {
+                    r.closed = true
+                    r.line_buf.clear()
+                    fail .InvalidLineEnding
+                }
                 let banner = parse_ssh_banner_line(content) catch {
                     e => {
                         r.closed = true
@@ -221,7 +223,8 @@ pub fn BannerReader.step(mut r: BannerReader, chunk: [u8]) -> BannerStep fails {
                 r.done = true
                 return BannerStep { consumed: pos, banner: .Some(move banner) }
             }
-            // Non-"SSH-" line: only allowed as server pre-banner line (RFC 4253 §4.2).
+            // Non-"SSH-" line: only allowed as server pre-banner line (RFC 4253 §4.2,
+            // where CRLF is SHOULD, so LF-only notice lines are accepted).
             if (!r.allow_pre_lines) {
                 r.closed = true
                 r.line_buf.clear()
