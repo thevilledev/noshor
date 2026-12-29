@@ -1,0 +1,97 @@
+/// Structured server event log formatter (`SEC-5`, `SEC-6`).
+///
+/// Logs: who, when, from where, key fingerprint, negotiated algorithms (with
+/// post-quantum / classical labels), and result.
+/// Never logs secrets, private keys, or session plaintext; sanitizes all peer-controlled fields.
+namespace core.server
+
+/// Returns the post-quantum / classical label for a negotiated key-exchange algorithm.
+pub fn kex_security_label(kex: core.kex.KexAlg) -> str {
+    match (kex) {
+        .Mlkem1024Nistp384Sha384 => "hybrid-pq"
+        .Mlkem768X25519Sha256 => "hybrid-pq"
+    }
+}
+
+/// Returns the post-quantum / classical label for a host or user key algorithm.
+pub fn key_security_label(alg: core.kex.HostKeyAlg) -> str {
+    match (alg) {
+        .SshMldsa87P384 => "hybrid-pq"
+        .EcdsaSha2Nistp384 => "classical"
+    }
+}
+
+/// Structured audit log record for an SSH server event.
+@derive(Eq, Show)
+pub struct LogRecord {
+    pub timestamp: str
+    pub event: str
+    pub peer: str
+    pub user: str
+    pub fingerprint: str
+    pub kex: Option<core.kex.KexAlg>
+    pub host_key: Option<core.kex.HostKeyAlg>
+    pub user_key_alg: Option<core.kex.HostKeyAlg>
+    pub result: str
+    pub detail: str
+}
+
+/// Escapes and sanitizes a value for key=value structured log output (`SEC-5`).
+priv fn format_log_value(raw: str) -> str {
+    let clean = core.transport.sanitize_peer_text(raw)
+    let needs_quote = clean.is_empty()
+    let out = "\""
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if (b == 0x20 || b == 0x09 || b == 0x3d || b == 0x22 || b == 0x5c) {
+            needs_quote = true
+        }
+        if (b == 0x22) {
+            out.push("\\\"")
+        } else if (b == 0x5c) {
+            out.push("\\\\")
+        } else {
+            out.push(clean[i..(i + 1)])
+        }
+    }
+    out.push("\"")
+    if (needs_quote) { out } else { clean }
+}
+
+/// Formats a `LogRecord` as a single sanitized key=value log line (no trailing newline).
+pub fn format_log_line(rec: LogRecord) -> str {
+    let line = "ts="
+    line.push(format_log_value(rec.timestamp))
+    line.push(" event=")
+    line.push(format_log_value(rec.event))
+    line.push(" peer=")
+    line.push(format_log_value(rec.peer))
+    if (!rec.user.is_empty()) {
+        line.push(" user=")
+        line.push(format_log_value(rec.user))
+    }
+    if (!rec.fingerprint.is_empty()) {
+        line.push(" fp=")
+        line.push(format_log_value(rec.fingerprint))
+    }
+    if (rec.kex is .Some(k)) {
+        line.push(" kex=")
+        line.push("${k.wire_name()}(${kex_security_label(k)})")
+    }
+    if (rec.host_key is .Some(hk)) {
+        line.push(" host_key=")
+        line.push("${hk.wire_name()}(${key_security_label(hk)})")
+    }
+    if (rec.user_key_alg is .Some(uk)) {
+        line.push(" user_key=")
+        line.push("${uk.wire_name()}(${key_security_label(uk)})")
+    }
+    line.push(" cipher=aes256-gcm@openssh.com(aead)")
+    line.push(" result=")
+    line.push(format_log_value(rec.result))
+    if (!rec.detail.is_empty()) {
+        line.push(" detail=")
+        line.push(format_log_value(rec.detail))
+    }
+    line
+}

@@ -3,7 +3,10 @@ Package {
     version: "0.1.0"
     entry: "noshor.main"
     caps: [.Stdio, .Env, .Random, .Net, .Fs, .Clock, .Tty, .Process]
+    ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "core", caps: [.Random, .Fs] }
+        Dep { name: "server", caps: [.Net, .Clock, .Random, .Fs, .Stdio] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
     ]
 }

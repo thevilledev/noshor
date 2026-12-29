@@ -1,0 +1,1917 @@
+/// Pure sans-I/O SSH server connection engine (`core.server`).
+///
+/// Combines `core.session` (transport + strict KEX + RFC 10042 hybrid KEX + RFC 8308 `EXT_INFO`),
+/// RFC 4252 public-key authentication, and RFC 4254 connection-layer channels behind an explicit
+/// **deny-by-default** event/decision API:
+///
+/// - **Nothing is allowed by default**: every `AuthCheck`, `ChannelOpen`, `PtyReq`, `Shell`,
+///   `Exec`, `Subsystem`, `UnknownChannelRequest`, and `GlobalRequest` is automatically denied
+///   with the RFC-compliant failure packet unless the caller explicitly approves it before the
+///   next `flush` or `feed`.
+/// - **Strict pre-auth isolation**: NO RFC 4254 channel or global-request message (80..100) is
+///   ever accepted before `SSH_MSG_USERAUTH_SUCCESS` has been sent; any such message immediately
+///   terminates the connection with `SSH_DISCONNECT_PROTOCOL_ERROR`.
+/// - **Identical auth refusal**: unknown user, unauthorized key, unsupported method, and bad
+///   signature all emit the identical `SSH_MSG_USERAUTH_FAILURE("publickey", false)`.
+/// - **DoS & resource bounds**: enforces handshake timeout, auth timeout, auth attempt cap,
+///   idle timeout, max open channels, per-channel and total outbound buffer limits, and
+///   flow-control receive windows (`std.SecureMap` for all peer-chosen IDs, `SEC-4`).
+namespace core.server
+
+/// Default server handshake timeout (seconds) before initial `NEWKEYS` completes.
+pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 30
+/// Default server authentication timeout (seconds) after `NEWKEYS`.
+pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60
+/// Default maximum failed authentication attempts before disconnect.
+pub const DEFAULT_MAX_AUTH_ATTEMPTS: u64 = 6
+/// Default idle timeout (seconds) after authentication (0 disables idle timeout).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300
+/// Default maximum pending unanswered decisions queued at once.
+pub const DEFAULT_MAX_PENDING_DECISIONS: u64 = 64
+
+/// Errors returned by `ServerConnection` API calls.
+@derive(Eq, Show)
+pub enum ServerError {
+    AlreadyClosed
+    InvalidState
+    InvalidConfig
+    SessionFailed { err: core.session.Error }
+    ChannelFailed { err: core.channel.ChannelError }
+    UnknownRequest { req_id: u64 }
+    UnknownChannel { channel_id: u32 }
+    TooManyChannels
+    RandomFailed
+}
+
+/// Configuration for a single `ServerConnection`.
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub version: str
+    pub policy: core.kex.Policy
+    pub channel_limits: core.channel.ChannelLimits
+    pub handshake_timeout_secs: u64
+    pub auth_timeout_secs: u64
+    pub max_auth_attempts: u64
+    pub idle_timeout_secs: u64
+}
+
+/// Returns the default defensive `ServerConfig`.
+pub fn ServerConfig.default(version: str) -> ServerConfig {
+    ServerConfig {
+        version: version.clone()
+        policy: core.kex.Policy.default()
+        channel_limits: core.channel.ChannelLimits.default()
+        handshake_timeout_secs: DEFAULT_HANDSHAKE_TIMEOUT_SECS
+        auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS
+        max_auth_attempts: DEFAULT_MAX_AUTH_ATTEMPTS
+        idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS
+    }
+}
+
+/// Lifecycle phase of a `ServerConnection`.
+@derive(Copy, Eq, Show)
+pub enum ServerPhase {
+    Handshake
+    WaitServiceRequest
+    Authenticating
+    Authenticated
+    Closed
+}
+
+/// Events emitted by `ServerConnection.feed` and `ServerConnection.tick`.
+///
+/// Any variant carrying a `req_id` requires an explicit approval call before the next
+/// `flush` or `feed`; otherwise it is automatically denied.
+@derive(Eq)
+pub enum ServerEvent {
+    /// Initial transport handshake (`NEWKEYS`) completed.
+    HandshakeComplete {
+        kex: core.kex.KexAlg
+        host_key: core.kex.HostKeyAlg
+        strict_kex: bool
+        peer_banner: str
+    }
+    /// Transport rekey completed.
+    RekeyComplete {
+        kex: core.kex.KexAlg
+        host_key: core.kex.HostKeyAlg
+        key_generation: u64
+    }
+    /// Client requested public-key authentication (`is_probe == true` for RFC 4252 §7 probe,
+    /// `is_probe == false` after the RFC 4252 §7 signature has already been cryptographically verified).
+    /// Call `decide_auth(req_id, true, mut out)` to allow; denied by default.
+    AuthCheck {
+        req_id: u64
+        username: str
+        key: core.kex.HostPublicKey
+        fingerprints: core.kex.Fingerprints
+        is_probe: bool
+    }
+    /// Client sent an `SSH_MSG_GLOBAL_REQUEST`. Call `decide_global_request(req_id, true)` to allow; denied by default.
+    GlobalRequest {
+        req_id: u64
+        request_type: str
+        want_reply: bool
+    }
+    /// Client requested opening a channel (`SSH_MSG_CHANNEL_OPEN`).
+    /// Call `approve_channel_open(req_id)` to allow (returns `local_id`); denied by default.
+    ChannelOpen {
+        req_id: u64
+        channel_type: str
+        sender_channel: u32
+        initial_window: u32
+        max_packet_size: u32
+    }
+    /// Client requested a PTY on `channel_id`. Call `decide_channel_request(req_id, true)` to allow; denied by default.
+    PtyReq {
+        req_id: u64
+        channel_id: u32
+        term: str
+        width_chars: u32
+        height_rows: u32
+        width_px: u32
+        height_px: u32
+        modes: Vec<u8>
+        want_reply: bool
+    }
+    /// Client requested an interactive shell on `channel_id`. Call `decide_channel_request(req_id, true)` to allow; denied by default.
+    Shell {
+        req_id: u64
+        channel_id: u32
+        want_reply: bool
+    }
+    /// Client requested executing `command` on `channel_id`. Call `decide_channel_request(req_id, true)` to allow; denied by default.
+    Exec {
+        req_id: u64
+        channel_id: u32
+        command: str
+        want_reply: bool
+    }
+    /// Client requested a subsystem on `channel_id`. Call `decide_channel_request(req_id, true)` to allow; denied by default.
+    Subsystem {
+        req_id: u64
+        channel_id: u32
+        name: str
+        want_reply: bool
+    }
+    /// Client sent an unrecognized channel request on `channel_id`. Call `decide_channel_request(req_id, true)` to allow; denied by default.
+    UnknownChannelRequest {
+        req_id: u64
+        channel_id: u32
+        request_type: str
+        want_reply: bool
+    }
+    /// Client resized the PTY window on `channel_id`.
+    WindowChange {
+        channel_id: u32
+        width_chars: u32
+        height_rows: u32
+        width_px: u32
+        height_px: u32
+    }
+    /// Client sent a POSIX signal name on `channel_id`.
+    Signal {
+        channel_id: u32
+        signal_name: str
+    }
+    /// Client sent `SSH_MSG_CHANNEL_DATA` on `channel_id`.
+    /// Call `consume_channel_rx(channel_id, data.len().to_u32())` once consumed to replenish receive window.
+    ChannelData {
+        channel_id: u32
+        data: Vec<u8>
+    }
+    /// Client sent `SSH_MSG_CHANNEL_EXTENDED_DATA` on `channel_id`.
+    ChannelExtendedData {
+        channel_id: u32
+        data_type: u32
+        data: Vec<u8>
+    }
+    /// Client sent `SSH_MSG_CHANNEL_EOF` on `channel_id`.
+    ChannelEof {
+        channel_id: u32
+    }
+    /// Client sent `SSH_MSG_CHANNEL_CLOSE` on `channel_id` (channel is now removed).
+    ChannelClose {
+        channel_id: u32
+    }
+    /// Connection closed (peer disconnect, timeout, or protocol error).
+    Disconnected {
+        reason: str
+    }
+}
+
+/// Pending decision waiting for an explicit answer from the application.
+priv enum PendingDecision {
+    Auth {
+        username: str
+        key: core.kex.HostPublicKey
+        is_probe: bool
+    }
+    GlobalReq {
+        want_reply: bool
+    }
+    ChanOpen {
+        sender_channel: u32
+        initial_window: u32
+        max_packet_size: u32
+    }
+    ChanReq {
+        local_id: u32
+        remote_id: u32
+        want_reply: bool
+    }
+}
+
+/// Outbound data chunk queued for a server channel (normal data or extended stderr data).
+priv struct OutChunk {
+    data_type: Option<u32>
+    data: Vec<u8>
+    head: u64
+}
+
+priv fn OutChunk.remaining(c: OutChunk) -> u64 {
+    if (c.head >= c.data.len()) { 0 } else { c.data.len() - c.head }
+}
+
+/// Maximum seconds a closing channel waits for stalled `remote_window == 0` drain before force-closing.
+pub const CHANNEL_CLOSE_DRAIN_SECS: u64 = 5
+
+/// Per-channel server state (backed by `std.SecureMap`).
+priv struct ServerChannelState {
+    local_id: u32
+    remote_id: u32
+    local_window: u32
+    unacked_rx: u32
+    consumed_since_adjust: u32
+    remote_window: u32
+    remote_max_packet: u32
+    local_eof: bool
+    remote_eof: bool
+    local_close_sent: bool
+    remote_close_recv: bool
+    pending_eof: bool
+    pending_close: bool
+    close_requested_at_secs: Option<u64>
+    outbound: Vec<OutChunk>
+    outbound_bytes: u64
+}
+
+/// Pure sans-I/O SSH server connection.
+/// Must be explicitly consumed via `ServerConnection.wipe` to zeroize all session secrets.
+pub linear struct ServerConnection {
+    config: ServerConfig
+    session: core.session.Session
+    phase: ServerPhase
+    started_at_secs: u64
+    auth_started_at_secs: u64
+    last_activity_secs: u64
+    peer_banner: str
+    authenticated_user: Option<str>
+    authenticated_key_alg: Option<core.kex.HostKeyAlg>
+    authenticated_fingerprint: Option<str>
+    auth_attempts: u64
+    auth_total_requests: u64
+    next_req_id: u64
+    pending_ids: Vec<u64>
+    pending: std.SecureMap<u64, PendingDecision>
+    channels: std.SecureMap<u32, ServerChannelState>
+    channel_ids: Vec<u32>
+    next_local_id: u32
+    control_queue: Vec<Vec<u8>>
+    control_head: u64
+    total_outbound_bytes: u64
+    total_unacked_rx: u64
+    last_now_secs: u64
+    close_reason: str
+}
+
+/// Creates a new sans-I/O `ServerConnection` with `config`, `host_keys`, and start timestamp `now_secs`.
+pub fn ServerConnection.new(
+    config: ServerConfig,
+    move host_keys: core.session.ServerHostKeys,
+    now_secs: u64,
+) -> ServerConnection needs { std.sys.Random } fails { ServerError } {
+    if (config.channel_limits.max_open_channels == 0
+        || config.channel_limits.initial_local_window == 0
+        || config.channel_limits.local_max_packet == 0
+        || config.channel_limits.local_max_packet.to_u64() > core.channel.MAX_DECODE_DATA_LEN
+        || config.channel_limits.max_outbound_per_channel == 0
+        || config.channel_limits.max_total_outbound == 0
+        || config.channel_limits.max_pending_control == 0
+        || config.max_auth_attempts == 0)
+    {
+        host_keys.wipe()
+        fail .InvalidConfig
+    }
+    let pending_map = match (try std.SecureMap.new<u64, PendingDecision>()) {
+        .Ok(m) => m
+        .Err(_) => {
+            host_keys.wipe()
+            fail .RandomFailed
+        }
+    }
+    let ch_map = match (try std.SecureMap.new<u32, ServerChannelState>()) {
+        .Ok(m) => m
+        .Err(_) => {
+            host_keys.wipe()
+            fail .RandomFailed
+        }
+    }
+    let session = core.session.Session.new_server(config.version, config.policy, move host_keys) catch {
+        e => fail .SessionFailed { err: e }
+    }
+    ServerConnection {
+        config: config.clone()
+        session: move session
+        phase: .Handshake
+        started_at_secs: now_secs
+        auth_started_at_secs: now_secs
+        last_activity_secs: now_secs
+        peer_banner: ""
+        authenticated_user: .None
+        authenticated_key_alg: .None
+        authenticated_fingerprint: .None
+        auth_attempts: 0
+        auth_total_requests: 0
+        next_req_id: 1
+        pending_ids: []
+        pending: move pending_map
+        channels: move ch_map
+        channel_ids: []
+        next_local_id: 0
+        control_queue: []
+        control_head: 0
+        total_outbound_bytes: 0
+        total_unacked_rx: 0
+        last_now_secs: now_secs
+        close_reason: ""
+    }
+}
+
+/// Wipes all session keys and secrets and consumes the linear `ServerConnection`.
+pub fn ServerConnection.wipe(move c: ServerConnection) {
+    let ServerConnection {
+        config: _,
+        session,
+        phase: _,
+        started_at_secs: _,
+        auth_started_at_secs: _,
+        last_activity_secs: _,
+        peer_banner: _,
+        authenticated_user: _,
+        authenticated_key_alg: _,
+        authenticated_fingerprint: _,
+        auth_attempts: _,
+        auth_total_requests: _,
+        next_req_id: _,
+        pending_ids: _,
+        pending: _,
+        channels: _,
+        channel_ids: _,
+        next_local_id: _,
+        control_queue: _,
+        control_head: _,
+        total_outbound_bytes: _,
+        total_unacked_rx: _,
+        last_now_secs: _,
+        close_reason: _,
+    } = move c
+    session.wipe()
+}
+
+pub fn ServerConnection.phase(c: ServerConnection) -> ServerPhase { c.phase }
+pub fn ServerConnection.is_authenticated(c: ServerConnection) -> bool { c.phase == .Authenticated }
+pub fn ServerConnection.is_closed(c: ServerConnection) -> bool { c.phase == .Closed }
+pub fn ServerConnection.open_channel_count(c: ServerConnection) -> u64 { c.channels.len() }
+pub fn ServerConnection.negotiated(c: ServerConnection) -> Option<core.kex.Negotiated> { c.session.negotiated() }
+pub fn ServerConnection.peer_banner(c: ServerConnection) -> str { c.peer_banner.clone() }
+pub fn ServerConnection.authenticated_user(c: ServerConnection) -> Option<str> { c.authenticated_user.clone() }
+pub fn ServerConnection.authenticated_key_alg(c: ServerConnection) -> Option<core.kex.HostKeyAlg> { c.authenticated_key_alg }
+pub fn ServerConnection.authenticated_fingerprint(c: ServerConnection) -> Option<str> { c.authenticated_fingerprint.clone() }
+
+/// Starts the server connection by emitting the SSH-2.0 banner into `out`.
+pub fn ServerConnection.start(mut c: ServerConnection, mut out: std.bytes.Bytes) fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    c.session.start(mut out) catch {
+        e => {
+            c.phase = .Closed
+            fail .SessionFailed { err: e }
+        }
+    }
+}
+
+priv fn ServerConnection.pending_control_len(c: ServerConnection) -> u64 {
+    if (c.control_head >= c.control_queue.len()) { 0 } else { c.control_queue.len() - c.control_head }
+}
+
+priv fn ServerConnection.enqueue_control(mut c: ServerConnection, move pkt: Vec<u8>) fails { ServerError } {
+    if (c.pending_control_len() >= c.config.channel_limits.max_pending_control) {
+        fail .ChannelFailed { err: .ControlQueueFull }
+    }
+    c.control_queue.push(move pkt)
+}
+
+priv fn ServerConnection.pop_control(mut c: ServerConnection) -> Option<Vec<u8>> {
+    if (c.control_head >= c.control_queue.len()) {
+        return .None
+    }
+    let pkt = c.control_queue[c.control_head].clone()
+    c.control_head += 1
+    if (c.control_head >= c.control_queue.len()) {
+        c.control_queue.clear()
+        c.control_head = 0
+    } else if (c.control_head >= 64) {
+        let rest: Vec<Vec<u8>> = []
+        for i in c.control_head..c.control_queue.len() {
+            rest.push(c.control_queue[i].clone())
+        }
+        c.control_queue = move rest
+        c.control_head = 0
+    }
+    .Some(move pkt)
+}
+
+priv fn ServerConnection.remove_channel_id(mut c: ServerConnection, id: u32) {
+    let next: Vec<u32> = []
+    for i in 0..c.channel_ids.len() {
+        if (c.channel_ids[i] != id) {
+            next.push(c.channel_ids[i])
+        }
+    }
+    c.channel_ids = move next
+}
+
+priv fn ServerConnection.remove_pending_id(mut c: ServerConnection, req_id: u64) {
+    let next: Vec<u64> = []
+    for i in 0..c.pending_ids.len() {
+        if (c.pending_ids[i] != req_id) {
+            next.push(c.pending_ids[i])
+        }
+    }
+    c.pending_ids = move next
+}
+
+priv fn ServerConnection.add_pending(mut c: ServerConnection, move dec: PendingDecision) -> Option<u64> {
+    if (c.pending.len() >= DEFAULT_MAX_PENDING_DECISIONS) {
+        return .None
+    }
+    let id = c.next_req_id
+    c.next_req_id += 1
+    c.pending.insert(id, move dec)
+    c.pending_ids.push(id)
+    .Some(id)
+}
+
+/// Disconnects cleanly with `SSH_MSG_DISCONNECT` and closes the connection.
+pub fn ServerConnection.disconnect(
+    mut c: ServerConnection,
+    reason: core.transport.DisconnectReason,
+    description: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    if (c.phase == .Closed) {
+        return
+    }
+    c.close_reason = description.clone()
+    c.session.disconnect(reason, description, mut out)
+    c.phase = .Closed
+}
+
+/// Enqueues a control packet; on `ControlQueueFull`, disconnects with `ProtocolError`
+/// and appends `.Disconnected` to `events`. Returns `true` if queued.
+priv fn ServerConnection.enqueue_control_or_disconnect(
+    mut c: ServerConnection,
+    move pkt: Vec<u8>,
+    mut out: std.bytes.Bytes,
+    mut events: Vec<ServerEvent>,
+) -> bool needs { std.sys.Random } {
+    if ((try c.enqueue_control(move pkt)).is_ok()) {
+        return true
+    }
+    c.disconnect(.ProtocolError, "control queue overflow", mut out)
+    events.push(.Disconnected { reason: "control queue overflow" })
+    false
+}
+
+/// Records an authentication failure, disconnecting immediately if `max_auth_attempts` is reached.
+priv fn ServerConnection.record_auth_failure(
+    mut c: ServerConnection,
+    count_attempt: bool,
+    mut out: std.bytes.Bytes,
+    mut events: Vec<ServerEvent>,
+) needs { std.sys.Random } {
+    if (count_attempt) {
+        c.auth_attempts += 1
+    }
+    if (c.auth_attempts >= c.config.max_auth_attempts) {
+        c.disconnect(.NoMoreAuthMethodsAvailable, "too many authentication failures", mut out)
+        events.push(.Disconnected { reason: "too many authentication failures" })
+    } else {
+        c.send_or_queue_payload(core.auth.encode_userauth_failure(), mut out)
+    }
+}
+
+/// Sends an auth payload immediately if the session is established, or queues it as control.
+priv fn ServerConnection.send_or_queue_payload(
+    mut c: ServerConnection,
+    move payload: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    if (c.phase == .Closed) {
+        return
+    }
+    if (c.session.is_established() && c.pending_control_len() == 0) {
+        let sent = (try c.session.send_payload(payload.view_of(), mut out)).is_ok()
+        if (!sent) {
+            c.close_reason = "transport send failed"
+            c.phase = .Closed
+        }
+    } else {
+        let queued = (try c.enqueue_control(move payload)).is_ok()
+        if (!queued) {
+            c.disconnect(.ProtocolError, "control queue overflow", mut out)
+        }
+    }
+}
+
+/// Explicitly answers an `AuthCheck` event (`allow == true` approves; `false` denies).
+pub fn ServerConnection.decide_auth(
+    mut c: ServerConnection,
+    req_id: u64,
+    allow: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    let .Some(dec) = c.pending.remove(req_id) else {
+        fail .UnknownRequest { req_id: req_id }
+    }
+    c.remove_pending_id(req_id)
+    match (move dec) {
+        .Auth { username, key, is_probe } => {
+            if (c.phase != .Authenticating) {
+                return
+            }
+            if (!allow) {
+                if (!is_probe) {
+                    c.auth_attempts += 1
+                }
+                if (c.auth_attempts >= c.config.max_auth_attempts) {
+                    c.disconnect(.NoMoreAuthMethodsAvailable, "too many authentication failures", mut out)
+                } else {
+                    c.send_or_queue_payload(core.auth.encode_userauth_failure(), mut out)
+                }
+                return
+            }
+            if (is_probe) {
+                let pk_ok = match (try core.auth.encode_userauth_pk_ok(key)) {
+                    .Ok(p) => p
+                    .Err(_) => core.auth.encode_userauth_failure()
+                }
+                c.send_or_queue_payload(move pk_ok, mut out)
+            } else {
+                let fps = key.fingerprints()
+                c.authenticated_user = .Some(move username)
+                c.authenticated_key_alg = .Some(key.alg)
+                c.authenticated_fingerprint = .Some(move fps.sha256)
+                c.phase = .Authenticated
+                c.send_or_queue_payload(core.auth.encode_userauth_success(), mut out)
+            }
+        }
+        other => {
+            c.pending.insert(req_id, move other)
+            c.pending_ids.push(req_id)
+            fail .UnknownRequest { req_id: req_id }
+        }
+    }
+}
+
+/// Explicitly answers a `GlobalRequest` event.
+pub fn ServerConnection.decide_global_request(
+    mut c: ServerConnection,
+    req_id: u64,
+    allow: bool,
+) fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    let .Some(dec) = c.pending.remove(req_id) else {
+        fail .UnknownRequest { req_id: req_id }
+    }
+    c.remove_pending_id(req_id)
+    match (move dec) {
+        .GlobalReq { want_reply } => {
+            if (want_reply) {
+                if (allow) {
+                    let pkt = Vec.with_capacity<u8>(1)
+                    pkt.push(core.channel.MSG_REQUEST_SUCCESS)
+                    c.enqueue_control(move pkt)?
+                } else {
+                    c.enqueue_control(core.channel.encode_request_failure())?
+                }
+            }
+        }
+        other => {
+            c.pending.insert(req_id, move other)
+            c.pending_ids.push(req_id)
+            fail .UnknownRequest { req_id: req_id }
+        }
+    }
+}
+
+/// Explicitly approves a `ChannelOpen` event, allocating a local channel ID and queuing
+/// `SSH_MSG_CHANNEL_OPEN_CONFIRMATION`. Returns the allocated `local_id`.
+pub fn ServerConnection.approve_channel_open(
+    mut c: ServerConnection,
+    req_id: u64,
+) -> u32 fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    if (c.phase != .Authenticated) {
+        fail .InvalidState
+    }
+    let .Some(dec) = c.pending.remove(req_id) else {
+        fail .UnknownRequest { req_id: req_id }
+    }
+    c.remove_pending_id(req_id)
+    match (move dec) {
+        .ChanOpen { sender_channel, initial_window, max_packet_size } => {
+            if (c.channels.len() >= c.config.channel_limits.max_open_channels) {
+                let rej = core.channel.encode_channel_open_failure(
+                    sender_channel,
+                    core.channel.OPEN_RESOURCE_SHORTAGE,
+                    "channel limit reached",
+                    "",
+                ) catch { e => fail .ChannelFailed { err: e } }
+                c.enqueue_control(move rej)?
+                fail .TooManyChannels
+            }
+            if (max_packet_size == 0) {
+                let rej = core.channel.encode_channel_open_failure(
+                    sender_channel,
+                    core.channel.OPEN_ADMINISTRATIVELY_PROHIBITED,
+                    "invalid max packet size",
+                    "",
+                ) catch { e => fail .ChannelFailed { err: e } }
+                c.enqueue_control(move rej)?
+                fail .ChannelFailed { err: .PacketTooLarge }
+            }
+            let local_id = c.next_local_id
+            let tries: u64 = 0
+            while (c.channels.contains(local_id)) {
+                if (local_id == 0xffff_ffffu32) {
+                    local_id = 0
+                } else {
+                    local_id += 1
+                }
+                tries += 1
+                if (tries > c.config.channel_limits.max_open_channels + 1) {
+                    fail .TooManyChannels
+                }
+            }
+            c.next_local_id = if (local_id == 0xffff_ffffu32) { 0 } else { local_id + 1 }
+
+            let capped_pkt = if (max_packet_size.to_u64() > core.channel.MAX_CHANNEL_DATA_LEN) {
+                core.channel.MAX_CHANNEL_DATA_LEN.to_u32()
+            } else {
+                max_packet_size
+            }
+            let conf = core.channel.encode_channel_open_confirmation(
+                sender_channel,
+                local_id,
+                c.config.channel_limits.initial_local_window,
+                c.config.channel_limits.local_max_packet,
+            )
+            c.enqueue_control(move conf)?
+
+            let st = ServerChannelState {
+                local_id: local_id
+                remote_id: sender_channel
+                local_window: c.config.channel_limits.initial_local_window
+                unacked_rx: 0
+                consumed_since_adjust: 0
+                remote_window: initial_window
+                remote_max_packet: capped_pkt
+                local_eof: false
+                remote_eof: false
+                local_close_sent: false
+                remote_close_recv: false
+                pending_eof: false
+                pending_close: false
+                close_requested_at_secs: .None
+                outbound: []
+                outbound_bytes: 0
+            }
+            c.channels.insert(local_id, move st)
+            c.channel_ids.push(local_id)
+            local_id
+        }
+        other => {
+            c.pending.insert(req_id, move other)
+            c.pending_ids.push(req_id)
+            fail .UnknownRequest { req_id: req_id }
+        }
+    }
+}
+
+/// Explicitly denies a `ChannelOpen` event with `reason_code` and `description`.
+pub fn ServerConnection.deny_channel_open(
+    mut c: ServerConnection,
+    req_id: u64,
+    reason_code: u32,
+    description: str,
+) fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    let .Some(dec) = c.pending.remove(req_id) else {
+        fail .UnknownRequest { req_id: req_id }
+    }
+    c.remove_pending_id(req_id)
+    match (move dec) {
+        .ChanOpen { sender_channel, initial_window: _, max_packet_size: _ } => {
+            let rej = core.channel.encode_channel_open_failure(
+                sender_channel,
+                reason_code,
+                description,
+                "",
+            ) catch { e => fail .ChannelFailed { err: e } }
+            c.enqueue_control(move rej)?
+        }
+        other => {
+            c.pending.insert(req_id, move other)
+            c.pending_ids.push(req_id)
+            fail .UnknownRequest { req_id: req_id }
+        }
+    }
+}
+
+/// Explicitly answers a `PtyReq`, `Shell`, `Exec`, `Subsystem`, or `UnknownChannelRequest` event.
+pub fn ServerConnection.decide_channel_request(
+    mut c: ServerConnection,
+    req_id: u64,
+    allow: bool,
+) fails { ServerError } {
+    if (c.phase == .Closed) {
+        fail .AlreadyClosed
+    }
+    let .Some(dec) = c.pending.remove(req_id) else {
+        fail .UnknownRequest { req_id: req_id }
+    }
+    c.remove_pending_id(req_id)
+    match (move dec) {
+        .ChanReq { local_id, remote_id, want_reply } => {
+            if (!c.channels.contains(local_id)) {
+                return
+            }
+            if (want_reply) {
+                if (allow) {
+                    c.enqueue_control(core.channel.encode_channel_success(remote_id))?
+                } else {
+                    c.enqueue_control(core.channel.encode_channel_failure(remote_id))?
+                }
+            }
+        }
+        other => {
+            c.pending.insert(req_id, move other)
+            c.pending_ids.push(req_id)
+            fail .UnknownRequest { req_id: req_id }
+        }
+    }
+}
+
+/// Purges any pending `ChanReq` decisions targeting `channel_id`.
+priv fn ServerConnection.purge_pending_channel_requests(mut c: ServerConnection, channel_id: u32) {
+    let old_ids = std.mem.replace(mut c.pending_ids, [])
+    let kept: Vec<u64> = []
+    for i in 0..old_ids.len() {
+        let rid = old_ids[i]
+        let .Some(dec) = c.pending.remove(rid) else { continue }
+        match (move dec) {
+            .ChanReq { local_id, remote_id, want_reply } => {
+                if (local_id != channel_id) {
+                    c.pending.insert(rid, .ChanReq { local_id: local_id, remote_id: remote_id, want_reply: want_reply })
+                    kept.push(rid)
+                }
+            }
+            other => {
+                c.pending.insert(rid, move other)
+                kept.push(rid)
+            }
+        }
+    }
+    c.pending_ids = move kept
+}
+
+/// Auto-denies every unanswered pending decision (enforcing deny-by-default).
+pub fn ServerConnection.deny_all_pending(
+    mut c: ServerConnection,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    let ids = std.mem.replace(mut c.pending_ids, [])
+    for i in 0..ids.len() {
+        if (c.phase == .Closed) {
+            let _ = c.pending.remove(ids[i])
+            continue
+        }
+        let req_id = ids[i]
+        let .Some(dec) = c.pending.remove(req_id) else { continue }
+        match (move dec) {
+            .Auth { username: _, key: _, is_probe } => {
+                if (c.phase == .Authenticating) {
+                    if (!is_probe) {
+                        c.auth_attempts += 1
+                    }
+                    if (c.auth_attempts >= c.config.max_auth_attempts) {
+                        c.disconnect(.NoMoreAuthMethodsAvailable, "too many authentication failures", mut out)
+                    } else {
+                        c.send_or_queue_payload(core.auth.encode_userauth_failure(), mut out)
+                    }
+                }
+            }
+            .GlobalReq { want_reply } => {
+                if (want_reply && c.phase == .Authenticated) {
+                    if ((try c.enqueue_control(core.channel.encode_request_failure())).is_err()) {
+                        c.disconnect(.ProtocolError, "control queue overflow", mut out)
+                    }
+                }
+            }
+            .ChanOpen { sender_channel, initial_window: _, max_packet_size: _ } => {
+                if (c.phase == .Authenticated) {
+                    match (try core.channel.encode_channel_open_failure(
+                        sender_channel,
+                        core.channel.OPEN_ADMINISTRATIVELY_PROHIBITED,
+                        "channel open denied",
+                        "",
+                    )) {
+                        .Ok(rej) => {
+                            if ((try c.enqueue_control(move rej)).is_err()) {
+                                c.disconnect(.ProtocolError, "control queue overflow", mut out)
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .ChanReq { local_id, remote_id, want_reply } => {
+                if (want_reply && c.phase == .Authenticated && c.channels.contains(local_id)) {
+                    if ((try c.enqueue_control(core.channel.encode_channel_failure(remote_id))).is_err()) {
+                        c.disconnect(.ProtocolError, "control queue overflow", mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns how many additional outbound bytes can be buffered for `channel_id`.
+pub fn ServerConnection.channel_outbound_space(c: ServerConnection, channel_id: u32) -> u64 {
+    let .Some(st) = c.channels.get_view(channel_id) else { return 0 }
+    if (st.local_eof || st.pending_eof || st.local_close_sent || st.pending_close) {
+        return 0
+    }
+    let ch_cap = if (st.outbound_bytes >= c.config.channel_limits.max_outbound_per_channel) {
+        0
+    } else {
+        c.config.channel_limits.max_outbound_per_channel - st.outbound_bytes
+    }
+    let tot_cap = if (c.total_outbound_bytes >= c.config.channel_limits.max_total_outbound) {
+        0
+    } else {
+        c.config.channel_limits.max_total_outbound - c.total_outbound_bytes
+    }
+    if (ch_cap < tot_cap) { ch_cap } else { tot_cap }
+}
+
+/// Buffers outbound `SSH_MSG_CHANNEL_DATA` for `channel_id`, respecting buffer limits.
+/// Returns the number of bytes accepted (may be less than `data.len()` under backpressure).
+pub fn ServerConnection.write_channel_data(
+    mut c: ServerConnection,
+    channel_id: u32,
+    data: [u8],
+) -> u64 fails { ServerError } {
+    c.write_channel_chunk(channel_id, .None, data)?
+}
+
+/// Buffers outbound `SSH_MSG_CHANNEL_EXTENDED_DATA` (e.g. `EXTENDED_DATA_STDERR = 1`) for `channel_id`.
+pub fn ServerConnection.write_channel_extended_data(
+    mut c: ServerConnection,
+    channel_id: u32,
+    data_type: u32,
+    data: [u8],
+) -> u64 fails { ServerError } {
+    c.write_channel_chunk(channel_id, .Some(data_type), data)?
+}
+
+priv fn ServerConnection.write_channel_chunk(
+    mut c: ServerConnection,
+    channel_id: u32,
+    data_type: Option<u32>,
+    data: [u8],
+) -> u64 fails { ServerError } {
+    if (c.phase != .Authenticated) {
+        fail .InvalidState
+    }
+    let .Some(st) = c.channels.remove(channel_id) else {
+        fail .UnknownChannel { channel_id: channel_id }
+    }
+    if (st.local_eof || st.pending_eof || st.local_close_sent || st.pending_close) {
+        c.channels.insert(channel_id, move st)
+        fail .ChannelFailed { err: .InvalidChannelState }
+    }
+    let ch_cap = if (st.outbound_bytes >= c.config.channel_limits.max_outbound_per_channel) {
+        0
+    } else {
+        c.config.channel_limits.max_outbound_per_channel - st.outbound_bytes
+    }
+    let tot_cap = if (c.total_outbound_bytes >= c.config.channel_limits.max_total_outbound) {
+        0
+    } else {
+        c.config.channel_limits.max_total_outbound - c.total_outbound_bytes
+    }
+    let avail = if (ch_cap < tot_cap) { ch_cap } else { tot_cap }
+    let take = if (data.len() < avail) { data.len() } else { avail }
+    if (take > 0) {
+        let buf = Vec.with_capacity<u8>(take)
+        for i in 0..take {
+            buf.push(data[i])
+        }
+        st.outbound.push(OutChunk {
+            data_type: data_type
+            data: move buf
+            head: 0
+        })
+        st.outbound_bytes += take
+        c.total_outbound_bytes += take
+    }
+    c.channels.insert(channel_id, move st)
+    take
+}
+
+/// Enqueues `SSH_MSG_CHANNEL_REQUEST("exit-status")` on `channel_id`.
+pub fn ServerConnection.send_exit_status(
+    mut c: ServerConnection,
+    channel_id: u32,
+    code: u32,
+) fails { ServerError } {
+    let .Some(st) = c.channels.get_view(channel_id) else {
+        fail .UnknownChannel { channel_id: channel_id }
+    }
+    let pkt = core.channel.encode_channel_request(
+        st.remote_id,
+        false,
+        .ExitStatus { code: code },
+    ) catch { e => fail .ChannelFailed { err: e } }
+    c.enqueue_control(move pkt)?
+}
+
+/// Enqueues `SSH_MSG_CHANNEL_REQUEST("exit-signal")` on `channel_id`.
+pub fn ServerConnection.send_exit_signal(
+    mut c: ServerConnection,
+    channel_id: u32,
+    signal_name: str,
+    core_dumped: bool,
+    error_message: str,
+) fails { ServerError } {
+    let .Some(st) = c.channels.get_view(channel_id) else {
+        fail .UnknownChannel { channel_id: channel_id }
+    }
+    let pkt = core.channel.encode_channel_request(
+        st.remote_id,
+        false,
+        .ExitSignal {
+            signal_name: signal_name.clone()
+            core_dumped: core_dumped
+            error_message: error_message.clone()
+            language_tag: ""
+        },
+    ) catch { e => fail .ChannelFailed { err: e } }
+    c.enqueue_control(move pkt)?
+}
+
+/// Marks local EOF on `channel_id`; `SSH_MSG_CHANNEL_EOF` is sent once queued outbound data drains.
+pub fn ServerConnection.send_channel_eof(mut c: ServerConnection, channel_id: u32) fails { ServerError } {
+    let .Some(st) = c.channels.remove(channel_id) else {
+        fail .UnknownChannel { channel_id: channel_id }
+    }
+    if (st.local_close_sent) {
+        c.channels.insert(channel_id, move st)
+        return
+    }
+    st.pending_eof = true
+    c.channels.insert(channel_id, move st)
+}
+
+/// Marks `channel_id` for close; `SSH_MSG_CHANNEL_CLOSE` is sent once queued outbound data drains
+/// (or after `CHANNEL_CLOSE_DRAIN_SECS` if the peer stalls `remote_window == 0`).
+pub fn ServerConnection.close_channel(mut c: ServerConnection, channel_id: u32) {
+    let .Some(st) = c.channels.remove(channel_id) else {
+        return
+    }
+    if (st.local_close_sent) {
+        c.channels.insert(channel_id, move st)
+        return
+    }
+    st.pending_close = true
+    if (st.close_requested_at_secs.is_none()) {
+        st.close_requested_at_secs = .Some(c.last_now_secs)
+    }
+    c.channels.insert(channel_id, move st)
+}
+
+/// Immediately drops any stalled outbound data on `channel_id` and marks it for `SSH_MSG_CHANNEL_CLOSE`.
+pub fn ServerConnection.force_close_channel(mut c: ServerConnection, channel_id: u32) {
+    let .Some(st) = c.channels.remove(channel_id) else {
+        return
+    }
+    if (st.local_close_sent) {
+        c.channels.insert(channel_id, move st)
+        return
+    }
+    if (c.total_outbound_bytes >= st.outbound_bytes) {
+        c.total_outbound_bytes -= st.outbound_bytes
+    } else {
+        c.total_outbound_bytes = 0
+    }
+    st.outbound = []
+    st.outbound_bytes = 0
+    st.pending_close = true
+    st.close_requested_at_secs = .Some(c.last_now_secs)
+    c.channels.insert(channel_id, move st)
+}
+
+/// Acknowledges `bytes` of consumed inbound data on `channel_id`, emitting
+/// `SSH_MSG_CHANNEL_WINDOW_ADJUST` when the threshold is reached.
+pub fn ServerConnection.consume_channel_rx(
+    mut c: ServerConnection,
+    channel_id: u32,
+    bytes: u32,
+) fails { ServerError } {
+    if (bytes == 0) {
+        return
+    }
+    let .Some(st) = c.channels.remove(channel_id) else {
+        return
+    }
+    let ack = if (bytes > st.unacked_rx) { st.unacked_rx } else { bytes }
+    st.unacked_rx -= ack
+    if (c.total_unacked_rx >= ack.to_u64()) {
+        c.total_unacked_rx -= ack.to_u64()
+    } else {
+        c.total_unacked_rx = 0
+    }
+    if (!st.remote_eof && !st.remote_close_recv && !st.local_close_sent) {
+        let new_consumed = st.consumed_since_adjust.to_u64() + ack.to_u64()
+        let capped = if (new_consumed > core.channel.MAX_SSH_WINDOW) {
+            core.channel.MAX_SSH_WINDOW
+        } else {
+            new_consumed
+        }
+        st.consumed_since_adjust = capped.to_u32()
+        let should_send = st.consumed_since_adjust >= c.config.channel_limits.window_adjust_threshold
+            || st.local_window < c.config.channel_limits.local_max_packet
+        if (should_send && st.consumed_since_adjust > 0) {
+            let add = st.consumed_since_adjust
+            let sum = st.local_window.to_u64() + add.to_u64()
+            let max_allowed = c.config.channel_limits.initial_local_window.to_u64()
+            let actual_add = if (sum > max_allowed) {
+                if (max_allowed > st.local_window.to_u64()) {
+                    (max_allowed - st.local_window.to_u64()).to_u32()
+                } else {
+                    0u32
+                }
+            } else {
+                add
+            }
+            if (actual_add > 0) {
+                let pkt = core.channel.encode_window_adjust(st.remote_id, actual_add)
+                if ((try c.enqueue_control(move pkt)).is_ok()) {
+                    st.local_window += actual_add
+                    st.consumed_since_adjust -= actual_add
+                } else {
+                    c.channels.insert(channel_id, move st)
+                    fail .ChannelFailed { err: .ControlQueueFull }
+                }
+            }
+        }
+    }
+    c.channels.insert(channel_id, move st)
+}
+
+/// Pops the next ready outbound payload (control, channel data, or deferred EOF/CLOSE).
+priv fn ServerConnection.pop_next_outbound(mut c: ServerConnection) -> Option<Vec<u8>> {
+    if (c.pop_control() is .Some(ctrl)) {
+        return .Some(move ctrl)
+    }
+    let i: u64 = 0
+    while (i < c.channel_ids.len()) {
+        let id = c.channel_ids[i]
+        let .Some(st) = c.channels.remove(id) else {
+            i += 1
+            continue
+        }
+        if (st.outbound_bytes > 0 && st.remote_window > 0 && st.remote_max_packet > 0 && st.outbound.len() > 0) {
+            let chunk_rem = st.outbound[0].remaining()
+            if (chunk_rem == 0) {
+                let rest: Vec<OutChunk> = []
+                for k in 1..st.outbound.len() {
+                    rest.push(st.outbound[k].clone())
+                }
+                st.outbound = move rest
+                c.channels.insert(id, move st)
+                continue
+            }
+            let max_pkt = match (st.outbound[0].data_type) {
+                .None => {
+                    let lim = core.channel.MAX_CHANNEL_DATA_LEN
+                    if (st.remote_max_packet.to_u64() < lim) { st.remote_max_packet.to_u64() } else { lim }
+                }
+                .Some(_) => {
+                    let lim = core.channel.MAX_EXTENDED_DATA_LEN
+                    if (st.remote_max_packet.to_u64() < lim) { st.remote_max_packet.to_u64() } else { lim }
+                }
+            }
+            let max_chunk = if (st.remote_window.to_u64() < max_pkt) {
+                st.remote_window.to_u64()
+            } else {
+                max_pkt
+            }
+            let send_len = if (chunk_rem < max_chunk) { chunk_rem } else { max_chunk }
+            let start = st.outbound[0].head
+            let end = start + send_len
+            let slice = st.outbound[0].data.view_of()[start..end]
+            let pkt_res = match (st.outbound[0].data_type) {
+                .None => try core.channel.encode_channel_data(st.remote_id, slice)
+                .Some(dt) => try core.channel.encode_channel_extended_data(st.remote_id, dt, slice)
+            }
+            let pkt = match (pkt_res) {
+                .Ok(p) => p
+                .Err(_) => {
+                    c.channels.insert(id, move st)
+                    return .None
+                }
+            }
+            st.outbound[0].head = end
+            if (st.outbound[0].remaining() == 0) {
+                let rest: Vec<OutChunk> = []
+                for k in 1..st.outbound.len() {
+                    rest.push(st.outbound[k].clone())
+                }
+                st.outbound = move rest
+            }
+            st.remote_window -= send_len.to_u32()
+            if (st.outbound_bytes >= send_len) {
+                st.outbound_bytes -= send_len
+            } else {
+                st.outbound_bytes = 0
+            }
+            if (c.total_outbound_bytes >= send_len) {
+                c.total_outbound_bytes -= send_len
+            } else {
+                c.total_outbound_bytes = 0
+            }
+            if (st.pending_close) {
+                st.close_requested_at_secs = .Some(c.last_now_secs)
+            }
+            c.last_activity_secs = c.last_now_secs
+            c.channels.insert(id, move st)
+            return .Some(move pkt)
+        }
+        if (st.outbound_bytes == 0 && st.pending_eof && !st.local_eof) {
+            st.local_eof = true
+            st.pending_eof = false
+            let pkt = core.channel.encode_channel_eof(st.remote_id)
+            c.channels.insert(id, move st)
+            return .Some(move pkt)
+        }
+        if (st.outbound_bytes == 0 && st.pending_close && !st.local_close_sent) {
+            st.local_close_sent = true
+            st.pending_close = false
+            let pkt = core.channel.encode_channel_close(st.remote_id)
+            if (st.remote_close_recv) {
+                c.remove_channel_id(id)
+            } else {
+                c.channels.insert(id, move st)
+            }
+            return .Some(move pkt)
+        }
+        c.channels.insert(id, move st)
+        i += 1
+    }
+    .None
+}
+
+/// Auto-denies any unanswered pending decisions and flushes ready outbound SSH packets into `out`.
+pub fn ServerConnection.flush(
+    mut c: ServerConnection,
+    mut out: std.bytes.Bytes,
+    max_packets: u64,
+) -> u64 needs { std.sys.Random } {
+    if (c.phase == .Closed) {
+        return 0
+    }
+    c.deny_all_pending(mut out)
+    let sent: u64 = 0
+    while (sent < max_packets && c.phase != .Closed && c.session.is_established()) {
+        let .Some(pkt) = c.pop_next_outbound() else { break }
+        if ((try c.session.send_payload(pkt.view_of(), mut out)).is_err()) {
+            c.phase = .Closed
+            break
+        }
+        sent += 1
+    }
+    sent
+}
+
+/// Advances the monotonic clock (in seconds) and enforces handshake, auth, idle, and rekey timeouts.
+pub fn ServerConnection.tick(
+    mut c: ServerConnection,
+    now_secs: u64,
+    mut out: std.bytes.Bytes,
+) -> Vec<ServerEvent> needs { std.sys.Random } {
+    let events: Vec<ServerEvent> = []
+    if (c.phase == .Closed) {
+        return events
+    }
+    c.last_now_secs = now_secs
+
+    // Enforce bounded close-drain deadline on closing channels whose peer stalled remote_window == 0.
+    for ci in 0..c.channel_ids.len() {
+        let cid = c.channel_ids[ci]
+        let .Some(st) = c.channels.remove(cid) else { continue }
+        if (st.pending_close && !st.local_close_sent && st.outbound_bytes > 0) {
+            if (st.close_requested_at_secs is .Some(t0)) {
+                if (now_secs >= t0 && (now_secs - t0) >= CHANNEL_CLOSE_DRAIN_SECS) {
+                    if (c.total_outbound_bytes >= st.outbound_bytes) {
+                        c.total_outbound_bytes -= st.outbound_bytes
+                    } else {
+                        c.total_outbound_bytes = 0
+                    }
+                    st.outbound = []
+                    st.outbound_bytes = 0
+                }
+            }
+        }
+        c.channels.insert(cid, move st)
+    }
+
+    // Handshake timeout before initial NEWKEYS.
+    if (c.phase == .Handshake && c.config.handshake_timeout_secs > 0) {
+        if (now_secs >= c.started_at_secs && (now_secs - c.started_at_secs) >= c.config.handshake_timeout_secs) {
+            c.disconnect(.ByApplication, "handshake timeout exceeded", mut out)
+            events.push(.Disconnected { reason: "handshake timeout exceeded" })
+            return events
+        }
+    }
+
+    // Authentication timeout before USERAUTH_SUCCESS.
+    if ((c.phase == .WaitServiceRequest || c.phase == .Authenticating) && c.config.auth_timeout_secs > 0) {
+        if (now_secs >= c.auth_started_at_secs && (now_secs - c.auth_started_at_secs) >= c.config.auth_timeout_secs) {
+            c.disconnect(.ByApplication, "authentication timeout exceeded", mut out)
+            events.push(.Disconnected { reason: "authentication timeout exceeded" })
+            return events
+        }
+    }
+
+    // Idle timeout after authentication.
+    if (c.phase == .Authenticated && c.config.idle_timeout_secs > 0) {
+        if (now_secs >= c.last_activity_secs && (now_secs - c.last_activity_secs) >= c.config.idle_timeout_secs) {
+            c.disconnect(.ByApplication, "idle timeout exceeded", mut out)
+            events.push(.Disconnected { reason: "idle timeout exceeded" })
+            return events
+        }
+    }
+
+    // Transport rekey limits (KEX-12).
+    if ((try c.session.tick(now_secs, mut out)).is_err()) {
+        c.phase = .Closed
+        events.push(.Disconnected { reason: "rekey limit exceeded" })
+    }
+    events
+}
+
+/// Handles one decrypted payload while in `WaitServiceRequest` or `Authenticating`.
+/// Strictly rejects any RFC 4254 channel/global message before authentication completes.
+priv fn ServerConnection.handle_pre_auth_payload(
+    mut c: ServerConnection,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+    mut events: Vec<ServerEvent>,
+) needs { std.sys.Random } {
+    if (payload.len() == 0) {
+        c.disconnect(.ProtocolError, "empty payload before authentication", mut out)
+        events.push(.Disconnected { reason: "empty payload before authentication" })
+        return
+    }
+    let mtype = payload[0]
+
+    // Explicitly reject any connection-layer message (RFC 4254: 80..=100) before auth!
+    if (mtype >= 80 && mtype <= 100) {
+        c.disconnect(.ProtocolError, "channel message received before authentication", mut out)
+        events.push(.Disconnected { reason: "channel message received before authentication" })
+        return
+    }
+
+    if (c.phase == .WaitServiceRequest) {
+        if (mtype != core.auth.MSG_SERVICE_REQUEST) {
+            c.disconnect(.ProtocolError, "expected SSH_MSG_SERVICE_REQUEST", mut out)
+            events.push(.Disconnected { reason: "expected SSH_MSG_SERVICE_REQUEST" })
+            return
+        }
+        let svc = match (try core.auth.decode_service_request(payload)) {
+            .Ok(s) => s
+            .Err(_) => {
+                c.disconnect(.ProtocolError, "malformed SSH_MSG_SERVICE_REQUEST", mut out)
+                events.push(.Disconnected { reason: "malformed SSH_MSG_SERVICE_REQUEST" })
+                return
+            }
+        }
+        if (svc != core.auth.SERVICE_USERAUTH) {
+            c.disconnect(.ServiceNotAvailable, "only ssh-userauth service is supported", mut out)
+            events.push(.Disconnected { reason: "unsupported service requested" })
+            return
+        }
+        c.phase = .Authenticating
+        let accept = match (try core.auth.encode_service_accept(core.auth.SERVICE_USERAUTH)) {
+            .Ok(p) => p
+            .Err(_) => {
+                c.disconnect(.ProtocolError, "failed to encode service accept", mut out)
+                events.push(.Disconnected { reason: "failed to encode service accept" })
+                return
+            }
+        }
+        c.send_or_queue_payload(move accept, mut out)
+        return
+    }
+
+    // Phase == Authenticating
+    if (mtype != core.auth.MSG_USERAUTH_REQUEST) {
+        c.disconnect(.ProtocolError, "expected SSH_MSG_USERAUTH_REQUEST", mut out)
+        events.push(.Disconnected { reason: "expected SSH_MSG_USERAUTH_REQUEST" })
+        return
+    }
+
+    let max_total = c.config.max_auth_attempts * 4 + 8
+    if (c.auth_attempts >= c.config.max_auth_attempts || c.auth_total_requests >= max_total) {
+        c.disconnect(.NoMoreAuthMethodsAvailable, "too many authentication failures", mut out)
+        events.push(.Disconnected { reason: "too many authentication failures" })
+        return
+    }
+    c.auth_total_requests += 1
+
+    let cur = core.wire.Cursor.new()
+    let _mt = match (try cur.read_byte(payload)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.disconnect(.ProtocolError, "malformed userauth request", mut out)
+            events.push(.Disconnected { reason: "malformed userauth request" })
+            return
+        }
+    }
+    let username = match (try cur.read_string_utf8(payload, core.auth.MAX_USERNAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+    let service = match (try cur.read_string_utf8(payload, core.auth.MAX_SERVICE_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+    let method = match (try cur.read_string_utf8(payload, core.auth.MAX_METHOD_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+
+    // Reject usernames containing control characters before signature verification or AuthCheck.
+    if (core.transport.sanitize_peer_text(username) != username) {
+        c.record_auth_failure(true, mut out, mut events)
+        return
+    }
+
+    if (service != core.auth.SERVICE_CONNECTION || method != core.auth.METHOD_PUBLICKEY) {
+        // OpenSSH sends a "none" probe first; don't penalize a single "none" probe heavily,
+        // but count non-publickey methods like "password" against auth_attempts.
+        c.record_auth_failure(method != "none", mut out, mut events)
+        return
+    }
+
+    let has_sig = match (try cur.read_bool(payload)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.disconnect(.ProtocolError, "malformed publickey request", mut out)
+            events.push(.Disconnected { reason: "malformed publickey request" })
+            return
+        }
+    }
+    let alg_name = match (try cur.read_string_utf8(payload, core.wire.MAX_NAME_LEN)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+    let key_blob = match (try cur.read_string_slice(payload, core.kex.MAX_HOST_KEY_BLOB_LEN)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+    let sig_blob_opt: Option<[u8]> = if (has_sig) {
+        let sb = match (try cur.read_string_slice(payload, core.auth.MAX_SIGNATURE_BLOB_LEN)) {
+            .Ok(v) => v
+            .Err(_) => {
+                c.record_auth_failure(true, mut out, mut events)
+                return
+            }
+        }
+        .Some(sb)
+    } else {
+        .None
+    }
+    if ((try cur.finish(payload)).is_err()) {
+        c.disconnect(.ProtocolError, "trailing bytes in userauth request", mut out)
+        events.push(.Disconnected { reason: "trailing bytes in userauth request" })
+        return
+    }
+
+    // Enforce algorithm policy (only ssh-mldsa87-p384 / ecdsa-sha2-nistp384, or strict subset).
+    let .Some(alg) = core.kex.HostKeyAlg.from_wire_name(alg_name) else {
+        c.record_auth_failure(has_sig, mut out, mut events)
+        return
+    }
+    if (!c.config.policy.allows_host_key(alg)) {
+        c.record_auth_failure(has_sig, mut out, mut events)
+        return
+    }
+    let pk = match (try core.kex.decode_host_public_key(alg, key_blob)) {
+        .Ok(v) => v
+        .Err(_) => {
+            c.record_auth_failure(has_sig, mut out, mut events)
+            return
+        }
+    }
+
+    // If signed, verify cryptographic signature BEFORE asking the handler!
+    if (has_sig) {
+        let .Some(sig_blob) = sig_blob_opt else {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+        let verified = (try core.auth.verify_publickey_signature(
+            c.session.session_id(),
+            username,
+            service,
+            pk,
+            sig_blob,
+        )).is_ok()
+        if (!verified) {
+            c.record_auth_failure(true, mut out, mut events)
+            return
+        }
+    }
+
+    let fps = pk.fingerprints()
+    let safe_user = core.transport.sanitize_peer_text(username)
+    let pk_copy = pk.clone()
+    let .Some(req_id) = c.add_pending(.Auth {
+        username: safe_user.clone()
+        key: move pk_copy
+        is_probe: !has_sig
+    }) else {
+        c.send_or_queue_payload(core.auth.encode_userauth_failure(), mut out)
+        return
+    }
+    events.push(.AuthCheck {
+        req_id: req_id
+        username: move safe_user
+        key: move pk
+        fingerprints: move fps
+        is_probe: !has_sig
+    })
+}
+
+/// Handles one decrypted RFC 4254 payload after authentication has succeeded.
+priv fn ServerConnection.handle_post_auth_payload(
+    mut c: ServerConnection,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+    mut events: Vec<ServerEvent>,
+) needs { std.sys.Random } {
+    if (payload.len() == 0) {
+        c.disconnect(.ProtocolError, "empty payload", mut out)
+        events.push(.Disconnected { reason: "empty payload" })
+        return
+    }
+    let msg = match (try core.channel.decode_message(payload)) {
+        .Ok(m) => m
+        .Err(_) => {
+            c.disconnect(.ProtocolError, "malformed connection protocol message", mut out)
+            events.push(.Disconnected { reason: "malformed connection protocol message" })
+            return
+        }
+    }
+    match (move msg) {
+        .GlobalRequest { request_type, want_reply } => {
+            let .Some(req_id) = c.add_pending(.GlobalReq { want_reply: want_reply }) else {
+                if (want_reply) {
+                    let _ = c.enqueue_control_or_disconnect(core.channel.encode_request_failure(), mut out, mut events)
+                }
+                return
+            }
+            events.push(.GlobalRequest {
+                req_id: req_id
+                request_type: move request_type
+                want_reply: want_reply
+            })
+        }
+        .RequestSuccess { data: _ } | .RequestFailure => {}
+        .ChannelOpen { channel_type, sender_channel, initial_window, max_packet_size } => {
+            let .Some(req_id) = c.add_pending(.ChanOpen {
+                sender_channel: sender_channel
+                initial_window: initial_window
+                max_packet_size: max_packet_size
+            }) else {
+                match (try core.channel.encode_channel_open_failure(
+                    sender_channel,
+                    core.channel.OPEN_RESOURCE_SHORTAGE,
+                    "too many pending requests",
+                    "",
+                )) {
+                    .Ok(rej) => {
+                        let _ = c.enqueue_control_or_disconnect(move rej, mut out, mut events)
+                    }
+                    .Err(_) => {}
+                }
+                return
+            }
+            events.push(.ChannelOpen {
+                req_id: req_id
+                channel_type: move channel_type
+                sender_channel: sender_channel
+                initial_window: initial_window
+                max_packet_size: max_packet_size
+            })
+        }
+        .ChannelOpenConfirmation { .. } | .ChannelOpenFailure { .. } => {
+            // Server does not open channels toward client in S5.
+            c.disconnect(.ProtocolError, "unexpected channel open reply from client", mut out)
+            events.push(.Disconnected { reason: "unexpected channel open reply from client" })
+        }
+        .ChannelWindowAdjust { recipient_channel, bytes_to_add } => {
+            let .Some(st) = c.channels.remove(recipient_channel) else {
+                c.disconnect(.ProtocolError, "window adjust for unknown channel", mut out)
+                events.push(.Disconnected { reason: "window adjust for unknown channel" })
+                return
+            }
+            let sum = st.remote_window.to_u64() + bytes_to_add.to_u64()
+            if (sum > core.channel.MAX_SSH_WINDOW) {
+                c.channels.insert(recipient_channel, move st)
+                c.disconnect(.ProtocolError, "channel window overflow", mut out)
+                events.push(.Disconnected { reason: "channel window overflow" })
+                return
+            }
+            st.remote_window = sum.to_u32()
+            c.channels.insert(recipient_channel, move st)
+        }
+        .ChannelData { recipient_channel, data } => {
+            let .Some(st) = c.channels.remove(recipient_channel) else {
+                c.disconnect(.ProtocolError, "data for unknown channel", mut out)
+                events.push(.Disconnected { reason: "data for unknown channel" })
+                return
+            }
+            if (st.remote_eof || st.remote_close_recv) {
+                c.channels.insert(recipient_channel, move st)
+                c.disconnect(.ProtocolError, "data received after EOF/close", mut out)
+                events.push(.Disconnected { reason: "data received after EOF/close" })
+                return
+            }
+            let dlen = data.len()
+            if (dlen > c.config.channel_limits.local_max_packet.to_u64() || dlen > st.local_window.to_u64()) {
+                c.channels.insert(recipient_channel, move st)
+                c.disconnect(.ProtocolError, "channel data exceeded window or max packet", mut out)
+                events.push(.Disconnected { reason: "channel data exceeded window or max packet" })
+                return
+            }
+            st.local_window -= dlen.to_u32()
+            st.unacked_rx += dlen.to_u32()
+            c.total_unacked_rx += dlen
+            c.channels.insert(recipient_channel, move st)
+            events.push(.ChannelData { channel_id: recipient_channel, data: move data })
+        }
+        .ChannelExtendedData { recipient_channel, data_type, data } => {
+            let .Some(st) = c.channels.remove(recipient_channel) else {
+                c.disconnect(.ProtocolError, "extended data for unknown channel", mut out)
+                events.push(.Disconnected { reason: "extended data for unknown channel" })
+                return
+            }
+            if (st.remote_eof || st.remote_close_recv) {
+                c.channels.insert(recipient_channel, move st)
+                c.disconnect(.ProtocolError, "extended data after EOF/close", mut out)
+                events.push(.Disconnected { reason: "extended data after EOF/close" })
+                return
+            }
+            let dlen = data.len()
+            if (dlen > c.config.channel_limits.local_max_packet.to_u64() || dlen > st.local_window.to_u64()) {
+                c.channels.insert(recipient_channel, move st)
+                c.disconnect(.ProtocolError, "channel extended data exceeded window", mut out)
+                events.push(.Disconnected { reason: "channel extended data exceeded window" })
+                return
+            }
+            st.local_window -= dlen.to_u32()
+            st.unacked_rx += dlen.to_u32()
+            c.total_unacked_rx += dlen
+            c.channels.insert(recipient_channel, move st)
+            events.push(.ChannelExtendedData {
+                channel_id: recipient_channel
+                data_type: data_type
+                data: move data
+            })
+        }
+        .ChannelEof { recipient_channel } => {
+            let .Some(st) = c.channels.remove(recipient_channel) else {
+                return
+            }
+            st.remote_eof = true
+            c.channels.insert(recipient_channel, move st)
+            events.push(.ChannelEof { channel_id: recipient_channel })
+        }
+        .ChannelClose { recipient_channel } => {
+            let .Some(st) = c.channels.remove(recipient_channel) else {
+                return
+            }
+            let remote_id = st.remote_id
+            let already_sent = st.local_close_sent
+            if (c.total_outbound_bytes >= st.outbound_bytes) {
+                c.total_outbound_bytes -= st.outbound_bytes
+            } else {
+                c.total_outbound_bytes = 0
+            }
+            if (c.total_unacked_rx >= st.unacked_rx.to_u64()) {
+                c.total_unacked_rx -= st.unacked_rx.to_u64()
+            } else {
+                c.total_unacked_rx = 0
+            }
+            c.remove_channel_id(recipient_channel)
+            c.purge_pending_channel_requests(recipient_channel)
+            if (!already_sent) {
+                if (!c.enqueue_control_or_disconnect(core.channel.encode_channel_close(remote_id), mut out, mut events)) {
+                    return
+                }
+            }
+            events.push(.ChannelClose { channel_id: recipient_channel })
+        }
+        .ChannelRequest { recipient_channel, want_reply, kind } => {
+            let .Some(st) = c.channels.get_view(recipient_channel) else {
+                c.disconnect(.ProtocolError, "channel request for unknown channel", mut out)
+                events.push(.Disconnected { reason: "channel request for unknown channel" })
+                return
+            }
+            let remote_id = st.remote_id
+            match (move kind) {
+                .WindowChange { width_chars, height_rows, width_px, height_px } => {
+                    if (want_reply) {
+                        if (!c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)) {
+                            return
+                        }
+                    }
+                    events.push(.WindowChange {
+                        channel_id: recipient_channel
+                        width_chars: width_chars
+                        height_rows: height_rows
+                        width_px: width_px
+                        height_px: height_px
+                    })
+                }
+                .Signal { signal_name } => {
+                    if (want_reply) {
+                        if (!c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)) {
+                            return
+                        }
+                    }
+                    events.push(.Signal {
+                        channel_id: recipient_channel
+                        signal_name: move signal_name
+                    })
+                }
+                .PtyReq { term, width_chars, height_rows, width_px, height_px, modes } => {
+                    let .Some(req_id) = c.add_pending(.ChanReq {
+                        local_id: recipient_channel
+                        remote_id: remote_id
+                        want_reply: want_reply
+                    }) else {
+                        if (want_reply) {
+                            let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                        }
+                        return
+                    }
+                    events.push(.PtyReq {
+                        req_id: req_id
+                        channel_id: recipient_channel
+                        term: move term
+                        width_chars: width_chars
+                        height_rows: height_rows
+                        width_px: width_px
+                        height_px: height_px
+                        modes: move modes
+                        want_reply: want_reply
+                    })
+                }
+                .Shell => {
+                    let .Some(req_id) = c.add_pending(.ChanReq {
+                        local_id: recipient_channel
+                        remote_id: remote_id
+                        want_reply: want_reply
+                    }) else {
+                        if (want_reply) {
+                            let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                        }
+                        return
+                    }
+                    events.push(.Shell {
+                        req_id: req_id
+                        channel_id: recipient_channel
+                        want_reply: want_reply
+                    })
+                }
+                .Exec { command } => {
+                    let .Some(req_id) = c.add_pending(.ChanReq {
+                        local_id: recipient_channel
+                        remote_id: remote_id
+                        want_reply: want_reply
+                    }) else {
+                        if (want_reply) {
+                            let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                        }
+                        return
+                    }
+                    events.push(.Exec {
+                        req_id: req_id
+                        channel_id: recipient_channel
+                        command: move command
+                        want_reply: want_reply
+                    })
+                }
+                .Subsystem { name } => {
+                    let .Some(req_id) = c.add_pending(.ChanReq {
+                        local_id: recipient_channel
+                        remote_id: remote_id
+                        want_reply: want_reply
+                    }) else {
+                        if (want_reply) {
+                            let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                        }
+                        return
+                    }
+                    events.push(.Subsystem {
+                        req_id: req_id
+                        channel_id: recipient_channel
+                        name: move name
+                        want_reply: want_reply
+                    })
+                }
+                .Unknown { request_type } => {
+                    let .Some(req_id) = c.add_pending(.ChanReq {
+                        local_id: recipient_channel
+                        remote_id: remote_id
+                        want_reply: want_reply
+                    }) else {
+                        if (want_reply) {
+                            let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                        }
+                        return
+                    }
+                    events.push(.UnknownChannelRequest {
+                        req_id: req_id
+                        channel_id: recipient_channel
+                        request_type: move request_type
+                        want_reply: want_reply
+                    })
+                }
+                .ExitStatus { .. } | .ExitSignal { .. } => {
+                    if (want_reply) {
+                        let _ = c.enqueue_control_or_disconnect(core.channel.encode_channel_failure(remote_id), mut out, mut events)
+                    }
+                }
+            }
+        }
+        .ChannelSuccess { .. } | .ChannelFailure { .. } => {}
+    }
+}
+
+/// Feeds inbound TCP wire bytes into the server connection, emitting `ServerEvent`s
+/// and writing transport/auth response bytes into `out`.
+pub fn ServerConnection.feed(
+    mut c: ServerConnection,
+    chunk: [u8],
+    now_secs: u64,
+    mut out: std.bytes.Bytes,
+) -> Vec<ServerEvent> needs { std.sys.Random } {
+    let events: Vec<ServerEvent> = []
+    if (c.phase == .Closed) {
+        return events
+    }
+    c.last_now_secs = now_secs
+
+    // Any unanswered decisions from a previous feed are automatically denied.
+    c.deny_all_pending(mut out)
+    if (c.phase == .Closed) {
+        let reason = if (c.close_reason.is_empty()) { "connection closed" } else { c.close_reason.clone() }
+        events.push(.Disconnected { reason: move reason })
+        return events
+    }
+
+    if (chunk.len() > 0 && now_secs >= c.last_activity_secs) {
+        c.last_activity_secs = now_secs
+    }
+
+    // Keep session clock up to date.
+    if ((try c.session.tick(now_secs, mut out)).is_err()) {
+        c.phase = .Closed
+        events.push(.Disconnected { reason: "rekey limit exceeded" })
+        return events
+    }
+
+    let feed_res = match (try c.session.feed(chunk, mut out)) {
+        .Ok(r) => r
+        .Err(.PeerDisconnected { reason: _, description }) => {
+            c.phase = .Closed
+            events.push(.Disconnected { reason: move description })
+            return events
+        }
+        .Err(.NegotiationFailed { err }) => {
+            c.phase = .Closed
+            events.push(.Disconnected { reason: err.message })
+            return events
+        }
+        .Err(e) => {
+            c.phase = .Closed
+            events.push(.Disconnected { reason: "transport error: ${std.text.show(e)}" })
+            return events
+        }
+    }
+
+    for i in 0..feed_res.events.len() {
+        if (c.phase == .Closed) {
+            break
+        }
+        match (feed_res.events[i].clone()) {
+            .PeerBanner { banner } => {
+                c.peer_banner = move banner
+            }
+            .HostKeyVerify { .. } => {}
+            .Established { kex, host_key, key_generation: _ } => {
+                c.phase = .WaitServiceRequest
+                c.auth_started_at_secs = now_secs
+                let strict_kex = match (c.session.negotiated()) {
+                    .Some(n) => n.strict_kex
+                    .None => false
+                }
+                events.push(.HandshakeComplete {
+                    kex: kex
+                    host_key: host_key
+                    strict_kex: strict_kex
+                    peer_banner: c.peer_banner.clone()
+                })
+            }
+            .RekeyComplete { kex, host_key, key_generation } => {
+                events.push(.RekeyComplete {
+                    kex: kex
+                    host_key: host_key
+                    key_generation: key_generation
+                })
+            }
+            .ExtInfo { payload: _ } => {
+                // Client EXT_INFO ignored safely.
+            }
+            .PeerDisconnected { reason: _, description } => {
+                c.phase = .Closed
+                events.push(.Disconnected { reason: move description })
+            }
+            .Payload { data } => {
+                if (c.phase == .WaitServiceRequest || c.phase == .Authenticating) {
+                    c.handle_pre_auth_payload(data.view_of(), mut out, mut events)
+                } else if (c.phase == .Authenticated) {
+                    c.handle_post_auth_payload(data.view_of(), mut out, mut events)
+                } else {
+                    c.disconnect(.ProtocolError, "unexpected payload in current state", mut out)
+                    events.push(.Disconnected { reason: "unexpected payload in current state" })
+                }
+            }
+        }
+    }
+
+    events
+}

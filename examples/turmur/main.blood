@@ -1,0 +1,334 @@
+/// Runnable app-serving SSH example inspired by `thevilledev/turmur`.
+///
+/// Visitors connect over SSH (OpenSSH 10.7 or `noshor`) and see a live ANSI
+/// terminal animation rendered entirely in-process. No shell is spawned; this
+/// package does not even declare the `.Process` capability.
+///
+/// Usage:
+///   noshor key new -f /tmp/turmur_host_key
+///   blood run --package turmur_example -- --host-key /tmp/turmur_host_key --authorized-keys /tmp/authorized_keys -p 2223
+namespace turmur_example
+
+priv struct AnimSession {
+    conn_id: u64
+    channel_id: u32
+    frame: u64
+    max_frames: u64
+    last_frame_ns: u64
+    width: u32
+    height: u32
+    user: str
+}
+
+priv fn parse_u64_val(s: str) -> Option<u64> {
+    if (s.is_empty() || s.len() > 12) { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 0x30 || b > 0x39) { return .None }
+        v = v * 10 + (b - 0x30).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn is_key_authorized(
+    authorized: [core.auth.AuthorizedKey],
+    key: core.kex.HostPublicKey,
+) -> bool {
+    let ok = false
+    for i in 0..authorized.len() {
+        if (authorized[i].key.alg == key.alg && authorized[i].key.blob.len() == key.blob.len()) {
+            if (std.crypto.ct_eq(authorized[i].key.blob.view_of(), key.blob.view_of())) {
+                ok = true
+            }
+        }
+    }
+    ok
+}
+
+/// Renders one ANSI frame of a calm rippling plasma wave banner (no shell involved).
+priv fn render_frame(frame: u64, max_frames: u64, user: str) -> str {
+    let safe_user = core.transport.sanitize_peer_text(user)
+    let out = "\x1b[2J\x1b[H"
+    out.push("\x1b[1;36m  noshor // turmur-inspired SSH app example (no shell)\x1b[0m\r\n")
+    out.push("\x1b[2m  visitor: $safe_user   frame: ${frame + 1}/$max_frames   press 'q' to quit\x1b[0m\r\n\r\n")
+
+    let palette = " .:-=+*#%@"
+    let rows: u64 = 10
+    let cols: u64 = 52
+    for r in 0..rows {
+        out.push("  ")
+        for c in 0..cols {
+            let phase = (c + frame * 2 + r * 3) % 18
+            let wave = if (phase < 9) { phase } else { 18 - phase }
+            let shade = (wave + (r % 3)) % palette.len()
+            let color = if (shade >= 7) {
+                "\x1b[95m"
+            } else if (shade >= 4) {
+                "\x1b[36m"
+            } else {
+                "\x1b[34m"
+            }
+            out.push(color)
+            out.push(palette[shade..(shade + 1)])
+        }
+        out.push("\x1b[0m\r\n")
+    }
+    out.push("\r\n\x1b[32m  hybrid post-quantum SSH transport active\x1b[0m\r\n")
+    move out
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let args = std.os.args()
+    let bind_addr = "127.0.0.1"
+    let port: u16 = 2223
+    let host_key_path = ""
+    let auth_keys_path = ""
+    let strict = false
+    let max_frames: u64 = 20
+    let max_sessions: u64 = 0
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "-h" || a == "--help") {
+            std.sys.Stdio.write_out(std.bytes.of_str(
+                "usage: turmur_example --host-key PATH --authorized-keys PATH [--listen ADDR] [-p PORT] [--strict] [--frames N]\n"
+            ))?
+            return 0
+        } else if (a == "--listen" || a == "--bind") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing address"); return 2 }
+            bind_addr = args[i + 1].clone()
+            i += 2
+        } else if (a == "-p" || a == "--port") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing port"); return 2 }
+            let .Some(p) = parse_u64_val(args[i + 1]) else { std.sys.Stdio.eprintln("invalid port"); return 2 }
+            if (p > 65535) { std.sys.Stdio.eprintln("invalid port"); return 2 }
+            port = p.to_u16()
+            i += 2
+        } else if (a == "--host-key") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing --host-key"); return 2 }
+            host_key_path = args[i + 1].clone()
+            i += 2
+        } else if (a == "--authorized-keys") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing --authorized-keys"); return 2 }
+            auth_keys_path = args[i + 1].clone()
+            i += 2
+        } else if (a == "--frames") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing --frames"); return 2 }
+            let .Some(f) = parse_u64_val(args[i + 1]) else { std.sys.Stdio.eprintln("invalid --frames"); return 2 }
+            if (f == 0 || f > 1000) { std.sys.Stdio.eprintln("--frames must be 1..1000"); return 2 }
+            max_frames = f
+            i += 2
+        } else if (a == "--max-sessions") {
+            if (i + 1 >= args.len()) { std.sys.Stdio.eprintln("missing --max-sessions"); return 2 }
+            let .Some(ms) = parse_u64_val(args[i + 1]) else { std.sys.Stdio.eprintln("invalid --max-sessions"); return 2 }
+            max_sessions = ms
+            i += 2
+        } else if (a == "--strict") {
+            strict = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("turmur_example: unknown argument '$a'")
+            return 2
+        }
+    }
+
+    if (host_key_path.is_empty() || auth_keys_path.is_empty()) {
+        std.sys.Stdio.eprintln("turmur_example: --host-key PATH and --authorized-keys PATH are required")
+        return 2
+    }
+
+    let hk_raw = std.sys.Fs.read_regular_bounded_nofollow(host_key_path, core.keyfile.MAX_KEY_FILE_BYTES) catch {
+        _ => {
+            std.sys.Stdio.eprintln("turmur_example: failed to read host key '$host_key_path' (create with: noshor key new -f '$host_key_path')")
+            return 2
+        }
+    }
+    let hk_secret = std.crypto.Secret.new<Vec<u8>>(hk_raw.into_vec())
+    let hk_bundle = server.HostKeyBundle.single_pem(move hk_secret) catch {
+        e => {
+            std.sys.Stdio.eprintln("turmur_example: invalid host key: $e")
+            return 2
+        }
+    }
+    if (strict && !hk_bundle.has_alg(.SshMldsa87P384)) {
+        hk_bundle.wipe()
+        std.sys.Stdio.eprintln("turmur_example: --strict requires an ssh-mldsa87-p384 host key")
+        return 2
+    }
+
+    let ak_raw = std.sys.Fs.read_regular_bounded_nofollow(auth_keys_path, core.auth.MAX_AUTHORIZED_KEYS_BYTES) catch {
+        _ => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("turmur_example: failed to read authorized_keys '$auth_keys_path'")
+            return 2
+        }
+    }
+    let ak_text = std.text.from_utf8(ak_raw.view_of().to_vec()) catch {
+        _ => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("turmur_example: authorized_keys '$auth_keys_path' is not valid UTF-8")
+            return 2
+        }
+    }
+    let ak_parsed = core.auth.parse_authorized_keys(ak_text) catch {
+        e => {
+            hk_bundle.wipe()
+            std.sys.Stdio.eprintln("turmur_example: invalid authorized_keys: $e")
+            return 2
+        }
+    }
+    if (ak_parsed.keys.is_empty()) {
+        hk_bundle.wipe()
+        std.sys.Stdio.eprintln("turmur_example: no approved keys in '$auth_keys_path'")
+        return 2
+    }
+
+    let policy = if (strict) { core.kex.Policy.strict() } else { core.kex.Policy.default() }
+    let cfg = server.ListenConfig.default("0.1.0", policy)
+    cfg.bind_addr = bind_addr.clone()
+    cfg.port = port
+
+    let srv = server.ServerLoop.bind(cfg, move hk_bundle) catch {
+        e => {
+            std.sys.Stdio.eprintln("turmur_example: listen failed: $e")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("turmur_example: listening on $bind_addr:${srv.local_port()} (no shell; ANSI animation app)")
+
+    let sessions: Vec<AnimSession> = []
+    let frame_interval_ns: u64 = 80_000_000
+    let completed_sessions: u64 = 0
+    let running = true
+
+    while (running) {
+        let batch = srv.poll(30)
+        for i in 0..batch.events.len() {
+            let cid = batch.events[i].conn_id
+            match (batch.events[i].event.clone()) {
+                .AuthCheck { req_id, username: _, key, fingerprints: _, is_probe: _ } => {
+                    let alg_ok = if (strict) { key.alg == .SshMldsa87P384 } else { true }
+                    let allow = alg_ok && is_key_authorized(ak_parsed.keys.view_of(), key)
+                    let _ok = (try srv.decide_auth(cid, req_id, allow)).is_ok()
+                }
+                .ChannelOpen { req_id, channel_type, sender_channel: _, initial_window: _, max_packet_size: _ } => {
+                    if (channel_type == "session") {
+                        let _ok = (try srv.approve_channel_open(cid, req_id)).is_ok()
+                    } else {
+                        let _ok = (try srv.deny_channel_open(cid, req_id, core.channel.OPEN_UNKNOWN_CHANNEL_TYPE, "only session allowed")).is_ok()
+                    }
+                }
+                .PtyReq { req_id, channel_id: _, term: _, width_chars: _, height_rows: _, width_px: _, height_px: _, modes: _, want_reply: _ } => {
+                    let _ok = (try srv.decide_channel_request(cid, req_id, true)).is_ok()
+                }
+                .Shell { req_id, channel_id, want_reply: _ } => {
+                    let dup = for s_i in 0..sessions.len() {
+                        if (sessions[s_i].conn_id == cid && sessions[s_i].channel_id == channel_id) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if (dup) {
+                        let _ok = (try srv.decide_channel_request(cid, req_id, false)).is_ok()
+                    } else {
+                        let _ok = (try srv.decide_channel_request(cid, req_id, true)).is_ok()
+                        let user = match (srv.authenticated_user(cid)) {
+                            .Some(u) => u
+                            .None => "guest"
+                        }
+                        sessions.push(AnimSession {
+                            conn_id: cid
+                            channel_id: channel_id
+                            frame: 0
+                            max_frames: max_frames
+                            last_frame_ns: 0
+                            width: 80
+                            height: 24
+                            user: move user
+                        })
+                    }
+                }
+                // Exec, Subsystem, GlobalRequest, UnknownChannelRequest are all denied by default!
+                .ChannelData { channel_id, data } => {
+                    let _ok = (try srv.consume_channel_rx(cid, channel_id, data.len())).is_ok()
+                    let quit = false
+                    for b_i in 0..data.len() {
+                        let b = data[b_i]
+                        if (b == 0x71 || b == 0x51 || b == 0x03 || b == 0x04) {
+                            quit = true
+                        }
+                    }
+                    if (quit) {
+                        let next: Vec<AnimSession> = []
+                        for s_i in 0..sessions.len() {
+                            if (sessions[s_i].conn_id == cid && sessions[s_i].channel_id == channel_id) {
+                                let _w = (try srv.write_channel_data(cid, channel_id, std.bytes.of_str("\x1b[0m\r\ngoodbye!\r\n"))).is_ok()
+                                let _e = (try srv.send_exit_status(cid, channel_id, 0)).is_ok()
+                                let _eof = (try srv.send_channel_eof(cid, channel_id)).is_ok()
+                                let _cl = (try srv.close_channel(cid, channel_id)).is_ok()
+                            } else {
+                                next.push(sessions[s_i].clone())
+                            }
+                        }
+                        sessions = move next
+                    }
+                }
+                .ChannelClose { channel_id } => {
+                    let next: Vec<AnimSession> = []
+                    for s_i in 0..sessions.len() {
+                        if (!(sessions[s_i].conn_id == cid && sessions[s_i].channel_id == channel_id)) {
+                            next.push(sessions[s_i].clone())
+                        }
+                    }
+                    sessions = move next
+                }
+                .Disconnected { reason: _ } => {
+                    let next: Vec<AnimSession> = []
+                    for s_i in 0..sessions.len() {
+                        if (sessions[s_i].conn_id != cid) {
+                            next.push(sessions[s_i].clone())
+                        }
+                    }
+                    sessions = move next
+                }
+                _ => {}
+            }
+        }
+
+        // Advance active animations.
+        let now_ns = std.sys.Clock.now()
+        let next_sessions: Vec<AnimSession> = []
+        for s_i in 0..sessions.len() {
+            let sess = sessions[s_i].clone()
+            if (sess.last_frame_ns == 0 || now_ns >= sess.last_frame_ns + frame_interval_ns) {
+                if (sess.frame >= sess.max_frames) {
+                    let _w = (try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str("\x1b[0m\r\nend of animation.\r\n"))).is_ok()
+                    let _e = (try srv.send_exit_status(sess.conn_id, sess.channel_id, 0)).is_ok()
+                    let _eof = (try srv.send_channel_eof(sess.conn_id, sess.channel_id)).is_ok()
+                    let _cl = (try srv.close_channel(sess.conn_id, sess.channel_id)).is_ok()
+                    completed_sessions += 1
+                    continue
+                }
+                let txt = render_frame(sess.frame, sess.max_frames, sess.user)
+                let _w = (try srv.write_channel_data(sess.conn_id, sess.channel_id, std.bytes.of_str(txt))).is_ok()
+                sess.frame += 1
+                sess.last_frame_ns = now_ns
+            }
+            next_sessions.push(move sess)
+        }
+        sessions = move next_sessions
+
+        srv.flush_all()
+        if (max_sessions > 0 && completed_sessions >= max_sessions && sessions.is_empty() && srv.connection_count() == 0) {
+            running = false
+        }
+    }
+    srv.close()
+    0
+}

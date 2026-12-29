@@ -1,0 +1,13 @@
+// Example SSH application server built on `core.server` + `server.ServerLoop`.
+// Serves a pure in-process ANSI terminal animation (inspired by thevilledev/turmur)
+// with NO shell and NO `.Process` capability.
+Package {
+    name: "turmur_example"
+    version: "0.1.0"
+    entry: "turmur_example.main"
+    caps: [.Stdio, .Env, .Random, .Net, .Fs, .Clock]
+    deps: [
+        Dep { name: "core", caps: [.Random, .Fs] }
+        Dep { name: "server", caps: [.Net, .Clock, .Random, .Fs, .Stdio] }
+    ]
+}
